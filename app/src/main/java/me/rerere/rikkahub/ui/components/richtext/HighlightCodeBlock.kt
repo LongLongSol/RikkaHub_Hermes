@@ -2,10 +2,10 @@ package me.rerere.rikkahub.ui.components.richtext
 
 import android.content.ClipData
 import android.net.Uri
-import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,13 +20,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
@@ -54,9 +61,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import me.rerere.bettertext.highlight.CodeHighlighter
 import me.rerere.bettertext.highlight.HighlightTextColorPalette
 import me.rerere.bettertext.highlight.buildHighlightText
-import me.rerere.bettertext.highlight.CodeHighlighter
 import me.rerere.bettertext.highlight.rememberHighlightedCode
 import me.rerere.bettertext.text.BetterText
 import me.rerere.hugeicons.HugeIcons
@@ -66,17 +73,19 @@ import me.rerere.hugeicons.stroke.Code
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
 import me.rerere.hugeicons.stroke.Eye
+import me.rerere.hugeicons.stroke.Fullscreen
+import me.rerere.hugeicons.stroke.Sun01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalSettings
-import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.AtomOneDarkPalette
 import me.rerere.rikkahub.ui.theme.AtomOneLightPalette
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.utils.toCssHex
 import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
@@ -96,6 +105,7 @@ fun HighlightCodeBlock(
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
+    isStreaming: Boolean = !completeCodeBlock,
 ) {
     val darkMode = LocalDarkMode.current
     val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
@@ -106,10 +116,16 @@ fun HighlightCodeBlock(
     val context = LocalContext.current
     val settings = LocalSettings.current
     val normalizedLanguage = remember(language) { language.lowercase() }
-    val canInlinePreview = completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES
-    var previewMode by remember(canInlinePreview, code, normalizedLanguage) {
-        mutableStateOf(false)
-    }
+    val isSvg = normalizedLanguage == "svg"
+    val previewComplete = if (isSvg) isCodeBlockComplete(completeCodeBlock, isStreaming) else completeCodeBlock
+    val canInlinePreview = previewComplete && normalizedLanguage in PREVIEWABLE_LANGUAGES
+    var manualPreviewMode by remember(code, normalizedLanguage) { mutableStateOf<Boolean?>(null) }
+    val previewMode = manualPreviewMode ?: shouldAutoPreviewCodeBlock(
+        normalizedLanguage = normalizedLanguage,
+        autoPreviewSvg = settings.displaySetting.autoPreviewSvg,
+        completeCodeBlock = previewComplete,
+    )
+    var useWhiteBackground by remember(code, normalizedLanguage) { mutableStateOf(false) }
 
     var isExpanded by remember(settings.displaySetting.codeBlockAutoCollapse) {
         mutableStateOf(!settings.displaySetting.codeBlockAutoCollapse)
@@ -133,6 +149,54 @@ fun HighlightCodeBlock(
         }
     }
 
+    fun downloadCode() {
+        val extension = when (normalizedLanguage) {
+            "kotlin" -> "kt"
+            "java" -> "java"
+            "python" -> "py"
+            "javascript" -> "js"
+            "typescript" -> "ts"
+            "cpp", "c++" -> "cpp"
+            "c" -> "c"
+            "html" -> "html"
+            "css" -> "css"
+            "xml" -> "xml"
+            "json" -> "json"
+            "yaml", "yml" -> "yml"
+            "markdown", "md" -> "md"
+            "sql" -> "sql"
+            "sh", "bash" -> "sh"
+            "svg" -> "svg"
+            else -> "txt"
+        }
+        val timestamp = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+        createDocumentLauncher.launch("code_$timestamp.$extension")
+    }
+
+    val themeBackground = MaterialTheme.colorScheme.background
+    fun openFullscreenPreview() {
+        val content = buildCodePreviewHtml(
+            code = code,
+            language = normalizedLanguage,
+            background = if (useWhiteBackground) "#FFFFFF" else themeBackground.toCssHex(),
+        )
+        val contentId = WebViewContentCache.store(context.cacheDir, content)
+        navController.navigate(Screen.WebView(contentId = contentId))
+    }
+
+    if (isSvg && canInlinePreview && previewMode) {
+        SvgCodeBlockPreview(
+            code = code,
+            modifier = modifier,
+            useWhiteBackground = useWhiteBackground,
+            onViewSource = { manualPreviewMode = false },
+            onFullscreen = ::openFullscreenPreview,
+            onDownload = ::downloadCode,
+            onWhiteBackgroundChange = { useWhiteBackground = it },
+        )
+        return
+    }
+
     Column(
         modifier = modifier
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
@@ -150,13 +214,12 @@ fun HighlightCodeBlock(
                 scope = scope,
                 clipboardManager = clipboardManager,
                 code = code,
-                createDocumentLauncher = createDocumentLauncher,
-                navController = navController,
-                completeCodeBlock = completeCodeBlock,
+                onDownload = ::downloadCode,
+                onFullscreen = ::openFullscreenPreview,
                 previewMode = previewMode,
                 canInlinePreview = canInlinePreview,
                 onTogglePreviewMode = {
-                    previewMode = !previewMode
+                    manualPreviewMode = !previewMode
                 },
             )
         }
@@ -357,14 +420,12 @@ private fun HighlightCodeActions(
     scope: CoroutineScope,
     clipboardManager: Clipboard,
     code: String,
-    createDocumentLauncher: ManagedActivityResultLauncher<String, Uri?>,
-    navController: Navigator,
-    completeCodeBlock: Boolean = true,
-    previewMode: Boolean = false,
-    canInlinePreview: Boolean = false,
-    onTogglePreviewMode: () -> Unit = {},
+    onDownload: () -> Unit,
+    onFullscreen: () -> Unit,
+    previewMode: Boolean,
+    canInlinePreview: Boolean,
+    onTogglePreviewMode: () -> Unit,
 ) {
-    val context = LocalContext.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -391,32 +452,7 @@ private fun HighlightCodeActions(
                 tint = iconTint,
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
-                    .onClick {
-                        val extension = when (language.lowercase()) {
-                            "kotlin" -> "kt"
-                            "java" -> "java"
-                            "python" -> "py"
-                            "javascript" -> "js"
-                            "typescript" -> "ts"
-                            "cpp", "c++" -> "cpp"
-                            "c" -> "c"
-                            "html" -> "html"
-                            "css" -> "css"
-                            "xml" -> "xml"
-                            "json" -> "json"
-                            "yaml", "yml" -> "yml"
-                            "markdown", "md" -> "md"
-                            "sql" -> "sql"
-                            "sh", "bash" -> "sh"
-                            "svg" -> "svg"
-                            else -> "txt"
-                        }
-                        createDocumentLauncher.launch(
-                            "code_${
-                                Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                            }.$extension"
-                        )
-                    }
+                    .onClick { onDownload() }
                     .padding(4.dp)
                     .size(iconSize)
             )
@@ -436,11 +472,12 @@ private fun HighlightCodeActions(
                     .size(iconSize)
             )
 
-            val normalizedLanguage = language.lowercase()
             if (canInlinePreview) {
                 Icon(
                     imageVector = if (previewMode) HugeIcons.Code else HugeIcons.View,
-                    contentDescription = if (previewMode) "Code" else stringResource(id = R.string.code_block_preview),
+                    contentDescription = stringResource(
+                        if (previewMode) R.string.code_block_view_source else R.string.code_block_preview
+                    ),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -450,23 +487,85 @@ private fun HighlightCodeActions(
                         .padding(4.dp)
                         .size(iconSize)
                 )
-            }
 
-            if (completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES) {
                 Icon(
                     imageVector = HugeIcons.Eye,
-                    contentDescription = stringResource(id = R.string.code_block_preview),
+                    contentDescription = stringResource(R.string.code_block_fullscreen_preview),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            val content = buildCodePreviewHtml(code = code, language = normalizedLanguage)
-                            val contentId = WebViewContentCache.store(context.cacheDir, content)
-                            navController.navigate(Screen.WebView(contentId = contentId))
-                        }
+                        .onClick { onFullscreen() }
                         .padding(4.dp)
                         .size(iconSize)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SvgCodeBlockPreview(
+    code: String,
+    modifier: Modifier,
+    useWhiteBackground: Boolean,
+    onViewSource: () -> Unit,
+    onFullscreen: () -> Unit,
+    onDownload: () -> Unit,
+    onWhiteBackgroundChange: (Boolean) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .background(if (useWhiteBackground) Color.White else Color.Transparent),
+    ) {
+        CodeBlockPreview(
+            code = code,
+            language = "svg",
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 40.dp)
+                .height(200.dp),
+        )
+        Surface(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(4.dp),
+            shape = CircleShape,
+            color = colors.surfaceContainerHigh.copy(alpha = 0.72f),
+            contentColor = colors.onSurfaceVariant,
+            border = BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.5f)),
+        ) {
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val buttonModifier = Modifier.size(32.dp)
+                    val iconModifier = Modifier.size(16.dp)
+                    IconButton(onClick = onViewSource, modifier = buttonModifier) {
+                        Icon(HugeIcons.Code, stringResource(R.string.code_block_view_source), iconModifier)
+                    }
+                    IconButton(onClick = onFullscreen, modifier = buttonModifier) {
+                        Icon(HugeIcons.Fullscreen, stringResource(R.string.code_block_fullscreen_preview), iconModifier)
+                    }
+                    IconButton(onClick = onDownload, modifier = buttonModifier) {
+                        Icon(HugeIcons.Download04, stringResource(R.string.chat_page_save), iconModifier)
+                    }
+                    IconToggleButton(
+                        checked = useWhiteBackground,
+                        onCheckedChange = onWhiteBackgroundChange,
+                        modifier = buttonModifier,
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Sun01,
+                            contentDescription = stringResource(R.string.code_block_toggle_white_background),
+                            modifier = iconModifier,
+                            tint = if (useWhiteBackground) colors.primary else colors.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }
@@ -478,8 +577,9 @@ private fun CodeBlockPreview(
     language: String,
     modifier: Modifier = Modifier,
 ) {
+    val content = remember(code, language) { buildCodePreviewHtml(code = code, language = language) }
     val state = rememberWebViewState(
-        data = buildCodePreviewHtml(code = code, language = language),
+        data = content,
         baseUrl = "https://rikkahub.local",
         mimeType = "text/html",
         settings = {
@@ -493,15 +593,68 @@ private fun CodeBlockPreview(
     WebView(
         state = state,
         modifier = modifier.clip(RoundedCornerShape(4.dp)),
+        onCreated = {
+            if (language == "svg") it.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        },
+        onUpdated = {
+            if (language == "svg") it.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        },
     )
 }
 
-private fun buildCodePreviewHtml(code: String, language: String): String {
-    return if (language == "svg") {
-        """<!DOCTYPE html><html><body style="margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;">$code</body></html>"""
-    } else {
-        code
-    }
+internal fun isCodeBlockComplete(fenceClosed: Boolean, streaming: Boolean): Boolean =
+    fenceClosed || !streaming
+
+internal fun shouldAutoPreviewCodeBlock(
+    normalizedLanguage: String,
+    autoPreviewSvg: Boolean,
+    completeCodeBlock: Boolean,
+): Boolean = normalizedLanguage == "svg" && autoPreviewSvg && completeCodeBlock
+
+internal fun buildCodePreviewHtml(
+    code: String,
+    language: String,
+    background: String = "transparent",
+): String {
+    if (language != "svg") return code
+
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+            html, body { background: $background; }
+            body {
+              margin: 0;
+              display: grid;
+              grid-template-columns: minmax(0, 1fr);
+              place-items: center;
+              min-height: 100vh;
+            }
+            body > svg { display: block; max-width: 100%; max-height: 100vh; }
+          </style>
+        </head>
+        <body>
+        $code
+        <script>
+          {
+            // SVGs with only absolute dimensions need a viewBox to scale their drawing.
+            const svg = document.querySelector("body > svg");
+            if (svg && !svg.hasAttribute("viewBox") && svg.hasAttribute("width") && svg.hasAttribute("height")) {
+              const width = svg.width.baseVal;
+              const height = svg.height.baseVal;
+              if (width.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
+                  height.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
+                  width.value > 0 && height.value > 0) {
+                svg.setAttribute("viewBox", [0, 0, width.value, height.value].join(" "));
+              }
+            }
+          }
+        </script>
+        </body>
+        </html>
+    """.trimIndent()
 }
 
 class HighlightCodeVisualTransformation(

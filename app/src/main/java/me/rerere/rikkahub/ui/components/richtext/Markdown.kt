@@ -162,6 +162,7 @@ fun MarkdownBlock(
     }
 
     val currentOnClickCitation by rememberUpdatedState(onClickCitation)
+    val currentStreaming by rememberUpdatedState(streaming)
     val components = remember(enableLatexRendering) {
         MarkdownComponents(
             codeBlock = { block ->
@@ -170,6 +171,7 @@ fun MarkdownBlock(
                     language = block.language ?: "plaintext",
                     modifier = Modifier.fillMaxWidth(),
                     completeCodeBlock = block.closed,
+                    isStreaming = !block.closed && currentStreaming,
                 )
             },
             image = { image, _ ->
