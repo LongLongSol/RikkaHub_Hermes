@@ -370,7 +370,10 @@
   <string name="code_block_collapse">طي</string>
   <string name="code_block_copy">نسخ الكود</string>
   <string name="code_block_expand">توسيع</string>
+  <string name="code_block_fullscreen_preview">معاينة بملء الشاشة</string>
   <string name="code_block_preview">معاينة</string>
+  <string name="code_block_toggle_white_background">تبديل الخلفية البيضاء</string>
+  <string name="code_block_view_source">عرض الكود المصدري</string>
   <string name="collapse_translation">طي الترجمة</string>
   <string name="common_cancel">إلغاء</string>
   <string name="common_confirm">موافق</string>
@@ -749,6 +752,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">الطي التلقائي للتفكير</string>
   <string name="setting_display_page_auto_play_tts_desc">تشغيل TTS تلقائيًا بعد اكتمال إنشاء رسالة المساعد</string>
   <string name="setting_display_page_auto_play_tts_title">تشغيل TTS تلقائيًا بعد الإنشاء</string>
+  <string name="setting_display_page_auto_preview_svg_desc">معاينة كتل كود SVG تلقائيًا عند إغلاق كتلة الكود أو اكتمال الرد.</string>
+  <string name="setting_display_page_auto_preview_svg_title">معاينة SVG تلقائيًا</string>
   <string name="setting_display_page_background_effect_blur">تمويه</string>
   <string name="setting_display_page_background_effect_desc">تمكين تأثير التمويه أو الزجاج على شريط إدخال الدردشة</string>
   <string name="setting_display_page_background_effect_glass">زجاجي</string>

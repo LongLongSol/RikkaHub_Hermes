@@ -291,7 +291,10 @@
   <string name="code_block_collapse">접기</string>
   <string name="code_block_copy">코드 복사</string>
   <string name="code_block_expand">펼치기</string>
+  <string name="code_block_fullscreen_preview">전체 화면 미리보기</string>
   <string name="code_block_preview">미리보기</string>
+  <string name="code_block_toggle_white_background">흰색 배경 전환</string>
+  <string name="code_block_view_source">소스 코드 보기</string>
   <string name="collapse_translation">번역 접기</string>
   <string name="confirm">확인</string>
   <string name="confirm_delete">삭제 확인</string>
@@ -615,6 +618,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">사고 자동 접기</string>
   <string name="setting_display_page_auto_play_tts_desc">어시스턴트 메시지 생성 완료 후 TTS 자동 재생</string>
   <string name="setting_display_page_auto_play_tts_title">생성 후 TTS 자동 재생</string>
+  <string name="setting_display_page_auto_preview_svg_desc">코드 블록이 닫히거나 응답 생성이 끝나면 SVG 미리보기를 자동으로 표시합니다.</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG 자동 미리보기</string>
   <string name="setting_display_page_chat_font_family_default">기본</string>
   <string name="setting_display_page_chat_font_family_monospace">고정폭</string>
   <string name="setting_display_page_chat_font_family_serif">명조체</string>

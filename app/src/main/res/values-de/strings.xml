@@ -284,7 +284,10 @@
   <string name="code_block_collapse">Einklappen</string>
   <string name="code_block_copy">Code kopieren</string>
   <string name="code_block_expand">Ausklappen</string>
+  <string name="code_block_fullscreen_preview">Vollbildvorschau</string>
   <string name="code_block_preview">Vorschau</string>
+  <string name="code_block_toggle_white_background">Weißen Hintergrund umschalten</string>
+  <string name="code_block_view_source">Quellcode anzeigen</string>
   <string name="collapse_translation">Übersetzung einklappen</string>
   <string name="confirm">Bestätigen</string>
   <string name="confirm_delete">Löschen bestätigen</string>
@@ -692,6 +695,8 @@
   <string name="setting_display_page_voice_listen_while_replying_title">Im Sprachmodus während Antworten weiter zuhören</string>
   <string name="setting_display_page_voice_listen_while_replying_desc">Spracheingaben während der Antwort des Modells werden in die Warteschlange gestellt und anschließend gesendet. Deaktiviere diese Option, um das Mikrofon bis zum Ende der Antwort (und deren Vorlesen) zu pausieren – für Gespräche mit einer Frage und einer Antwort.</string>
   <string name="setting_display_page_auto_play_tts_title">TTS nach Generierung automatisch abspielen</string>
+  <string name="setting_display_page_auto_preview_svg_desc">SVG-Codeblöcke automatisch als Vorschau anzeigen, sobald der Codeblock geschlossen oder die Antwort fertig ist.</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG automatisch als Vorschau anzeigen</string>
   <string name="setting_display_page_chat_font_family_default">Standard</string>
   <string name="setting_display_page_chat_font_family_custom">Benutzerdefiniert</string>
   <string name="setting_display_page_chat_font_family_monospace">Monospace</string>

@@ -80,6 +80,16 @@ class SettingsFieldsTest {
     }
 
     @Test
+    fun `SVG auto preview defaults to off in new and existing display settings`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"showLineNumbers":true}""",
+        )
+
+        assertFalse(DisplaySetting().autoPreviewSvg)
+        assertEquals(DisplaySetting(showLineNumbers = true), preferences.toSettings().displaySetting)
+    }
+
+    @Test
     fun `unknown reasoning level reads as auto`() {
         val preferences = mutablePreferencesOf(SettingsStore.FAST_MODEL_REASONING_LEVEL to "REMOVED_LEVEL")
 
@@ -117,7 +127,7 @@ private val SAMPLE = Settings(
     themeId = "custom",
     customThemes = listOf(CustomTheme(id = "theme", name = "Theme")),
     developerMode = true,
-    displaySetting = DisplaySetting(userNickname = "me"),
+    displaySetting = DisplaySetting(userNickname = "me", autoPreviewSvg = true),
     networkSetting = NetworkSetting(userAgent = "agent"),
     favoriteModels = listOf(id(30)),
     chatModelId = id(1),
