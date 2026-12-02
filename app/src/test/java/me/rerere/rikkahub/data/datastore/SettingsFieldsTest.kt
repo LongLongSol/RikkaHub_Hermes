@@ -90,6 +90,17 @@ class SettingsFieldsTest {
     }
 
     @Test
+    fun `compact preview borders default to on for existing display settings`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"autoPreviewSvg":false}""",
+        )
+
+        assertEquals(true, emptyPreferences().toSettings().displaySetting.enableCompactPreviewBorder)
+        assertEquals(true, preferences.toSettings().displaySetting.enableCompactPreviewBorder)
+        assertEquals(false, preferences.toSettings().displaySetting.autoPreviewSvg)
+    }
+
+    @Test
     fun `unknown reasoning level reads as auto`() {
         val preferences = mutablePreferencesOf(SettingsStore.FAST_MODEL_REASONING_LEVEL to "REMOVED_LEVEL")
 
@@ -127,7 +138,11 @@ private val SAMPLE = Settings(
     themeId = "custom",
     customThemes = listOf(CustomTheme(id = "theme", name = "Theme")),
     developerMode = true,
-    displaySetting = DisplaySetting(userNickname = "me", autoPreviewSvg = false),
+    displaySetting = DisplaySetting(
+        userNickname = "me",
+        autoPreviewSvg = false,
+        enableCompactPreviewBorder = false,
+    ),
     networkSetting = NetworkSetting(userAgent = "agent"),
     favoriteModels = listOf(id(30)),
     chatModelId = id(1),

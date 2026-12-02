@@ -656,7 +656,7 @@
   <string name="setting_display_page_voice_listen_while_replying_desc">เสียงพูดระหว่างที่โมเดลกำลังตอบกลับจะถูกจัดคิวไว้และส่งหลังจากนั้น ปิดตัวเลือกนี้เพื่อหยุดไมโครโฟนชั่วคราวจนกว่าการตอบกลับจะเสร็จสิ้น (และอ่านออกเสียงแล้ว) สำหรับบทสนทนาแบบหนึ่งคำถามหนึ่งคำตอบ</string>
   <string name="setting_display_page_auto_play_tts_title">เล่น TTS อัตโนมัติหลังการสร้าง</string>
   <string name="setting_display_page_auto_preview_svg_desc">แสดงตัวอย่างบล็อกโค้ด SVG และ HTML อัตโนมัติเมื่อบล็อกโค้ดปิดแล้วหรือเมื่อสร้างคำตอบเสร็จสิ้น</string>
-  <string name="setting_display_page_auto_preview_svg_title">แสดงตัวอย่าง SVG และ HTML อัตโนมัติ</string>
+  <string name="setting_display_page_auto_preview_svg_title">เปิดใช้การเรนเดอร์ SVG และ HTML อัตโนมัติ</string>
   <string name="setting_display_page_chat_font_family_default">ค่าเริ่มต้น</string>
   <string name="setting_display_page_chat_font_family_custom">กำหนดเอง</string>
   <string name="setting_display_page_chat_font_family_monospace">Monospace</string>
@@ -1940,4 +1940,6 @@
   <string name="setting_display_page_chat_scroll_mode_desc">ให้ข้อความของคุณอยู่ด้านบน หรือเลื่อนตามการตอบกลับ</string>
   <string name="setting_display_page_chat_scroll_mode_pin">ปักหมุดข้อความของฉัน</string>
   <string name="setting_display_page_chat_scroll_mode_follow">ติดตามการตอบกลับ</string>
+  <string name="setting_display_page_compact_preview_border_title">เปิดใช้โหมดฝังแบบไร้ขอบ</string>
+  <string name="setting_display_page_compact_preview_border_desc">แสดงตัวอย่าง SVG, HTML และ Mermaid โดยไม่มีกรอบการ์ดหรือแถบหัวเรื่อง และแสดงตาราง Markdown โดยไม่มีเส้นขอบด้านนอก</string>
 </resources>

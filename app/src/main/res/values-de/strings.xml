@@ -695,7 +695,7 @@
   <string name="setting_display_page_voice_listen_while_replying_desc">Spracheingaben während der Antwort des Modells werden in die Warteschlange gestellt und anschließend gesendet. Deaktiviere diese Option, um das Mikrofon bis zum Ende der Antwort (und deren Vorlesen) zu pausieren – für Gespräche mit einer Frage und einer Antwort.</string>
   <string name="setting_display_page_auto_play_tts_title">TTS nach Generierung automatisch abspielen</string>
   <string name="setting_display_page_auto_preview_svg_desc">SVG- und HTML-Codeblöcke automatisch als Vorschau anzeigen, sobald der Codeblock geschlossen oder die Antwort fertig ist.</string>
-  <string name="setting_display_page_auto_preview_svg_title">SVG &amp; HTML automatisch als Vorschau anzeigen</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG und HTML automatisch rendern</string>
   <string name="setting_display_page_chat_font_family_default">Standard</string>
   <string name="setting_display_page_chat_font_family_custom">Benutzerdefiniert</string>
   <string name="setting_display_page_chat_font_family_monospace">Monospace</string>
@@ -1938,4 +1938,8 @@
   <string name="setting_display_page_chat_scroll_mode_desc">Deine Nachricht oben halten oder mit der Antwort mitscrollen</string>
   <string name="setting_display_page_chat_scroll_mode_pin">Meine Nachricht anheften</string>
   <string name="setting_display_page_chat_scroll_mode_follow">Antwort folgen</string>
+  <string name="setting_display_page_compact_preview_border_title">Eingebetteten rahmenlosen Modus aktivieren</string>
+  <string name="setting_display_page_compact_preview_border_desc">SVG-, HTML- und Mermaid-Vorschauen ohne Kartenrahmen und Kopfzeile und Markdown-Tabellen ohne Außenrahmen anzeigen.</string>
+  <string name="assistant_page_local_tools_phone_use_service_stopped">Das System hat den Bedienungshilfedienst beendet, obwohl er in den Systemeinstellungen weiterhin als aktiviert angezeigt wird (bei manchen Geräten passiert das, wenn die App aus der Übersicht der zuletzt verwendeten Apps gewischt wird). Schalte diesen Schalter aus und wieder ein, um die Einstellungen zu öffnen. Schalte dort „RikkaHub Phone Use“ aus und wieder ein. Du kannst dies künftig verhindern, indem du RikkaHub in der App-Übersicht sperrst und den automatischen Start erlaubst.</string>
+  <string name="assistant_page_local_tools_phone_use_restart_service">Schalte „RikkaHub Phone Use“ in den Bedienungshilfeeinstellungen aus und wieder ein</string>
 </resources>

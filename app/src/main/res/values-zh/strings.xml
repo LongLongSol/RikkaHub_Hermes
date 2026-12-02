@@ -651,7 +651,7 @@
   <string name="setting_display_page_voice_listen_while_replying_desc">模型回复期间说的话会加入队列，回复结束后自动发送。关闭后，回复（及朗读）结束前麦克风保持关闭，适合一问一答的对话</string>
   <string name="setting_display_page_auto_play_tts_title">生成后自动播放TTS</string>
   <string name="setting_display_page_auto_preview_svg_desc">SVG 或 HTML 代码块闭合或回复结束后自动渲染预览。</string>
-  <string name="setting_display_page_auto_preview_svg_title">自动预览 SVG 和 HTML</string>
+  <string name="setting_display_page_auto_preview_svg_title">启用 SVG 与 HTML 自渲染</string>
   <string name="setting_display_page_chat_font_family_default">默认</string>
   <string name="setting_display_page_chat_font_family_custom">自定义</string>
   <string name="setting_display_page_chat_font_family_monospace">等宽字体</string>
@@ -1942,4 +1942,6 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_display_page_chat_scroll_mode_desc">将你的消息固定在顶部，或跟随回复一起滚动</string>
   <string name="setting_display_page_chat_scroll_mode_pin">置顶我的消息</string>
   <string name="setting_display_page_chat_scroll_mode_follow">跟随回复</string>
+  <string name="setting_display_page_compact_preview_border_title">启用嵌入式无边框</string>
+  <string name="setting_display_page_compact_preview_border_desc">SVG、HTML 和 Mermaid 预览不显示卡片边框和工具栏，Markdown 表格不显示外边框。</string>
 </resources>

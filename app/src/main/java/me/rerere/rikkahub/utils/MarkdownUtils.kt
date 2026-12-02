@@ -59,23 +59,19 @@ private fun StringBuilder.appendInlines(nodes: List<MarkdownInline>) {
     }
 }
 
+private val BOLD_THINKING_TITLE = Regex("""\*\*(.+?)\*\*""")
+
 fun String.extractThinkingTitle(): String? {
-    // 按行分割文本
-    val lines = this.lines()
-
-    // 从后往前查找最后一个符合条件的加粗文本行
-    for (i in lines.indices.reversed()) {
-        val line = lines[i].trim()
-
-        // 检查是否为加粗格式且独占一整行
-        val boldPattern = Regex("^\\*\\*(.+?)\\*\\*$")
-        val match = boldPattern.find(line)
-
-        if (match != null) {
-            // 返回加粗标记内的文本内容
-            return match.groupValues[1].trim().takeUnless { it.isBlank() }
+    var end = length
+    while (end > 0) {
+        val lineEnd = end
+        while (end > 0 && this[end - 1] != '\n' && this[end - 1] != '\r') end--
+        val line = subSequence(end, lineEnd).trim()
+        if (line.length >= 5 && line.startsWith("**") && line.endsWith("**")) {
+            val match = BOLD_THINKING_TITLE.matchEntire(line)
+            if (match != null) return match.groupValues[1].trim().takeIf { it.isNotBlank() }
         }
+        end--
     }
-
     return null
 }

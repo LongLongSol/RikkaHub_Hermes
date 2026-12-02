@@ -618,7 +618,7 @@
   <string name="setting_display_page_auto_play_tts_desc">Автоматически воспроизводить TTS после завершения генерации ответа ассистента</string>
   <string name="setting_display_page_auto_play_tts_title">Автовоспроизведение TTS после генерации</string>
   <string name="setting_display_page_auto_preview_svg_desc">Автоматически отображать предпросмотр SVG- и HTML-блоков после закрытия блока кода или завершения ответа.</string>
-  <string name="setting_display_page_auto_preview_svg_title">Автопредпросмотр SVG и HTML</string>
+  <string name="setting_display_page_auto_preview_svg_title">Включить автоматический рендеринг SVG и HTML</string>
   <string name="setting_display_page_chat_font_family_default">По умолчанию</string>
   <string name="setting_display_page_chat_font_family_monospace">Моноширинный</string>
   <string name="setting_display_page_chat_font_family_serif">С засечками</string>
@@ -1940,4 +1940,8 @@
   <string name="setting_display_page_chat_scroll_mode_desc">Оставляйте сообщение вверху или прокручивайте вместе с ответом</string>
   <string name="setting_display_page_chat_scroll_mode_pin">Закрепить моё сообщение</string>
   <string name="setting_display_page_chat_scroll_mode_follow">Следовать за ответом</string>
+  <string name="setting_display_page_compact_preview_border_title">Включить встроенный режим без рамок</string>
+  <string name="setting_display_page_compact_preview_border_desc">Показывать предпросмотр SVG, HTML и Mermaid без рамки и заголовка, а таблицы Markdown — без внешней рамки.</string>
+  <string name="assistant_page_local_tools_phone_use_service_stopped">Система остановила службу специальных возможностей, хотя в системных настройках она всё ещё отображается как включённая (на некоторых телефонах это происходит, если смахнуть приложение из списка недавних). Выключите и снова включите этот переключатель, чтобы открыть настройки, затем выключите и снова включите «RikkaHub Phone Use». Чтобы это не повторялось, закрепите RikkaHub в списке недавних приложений и разрешите автозапуск.</string>
+  <string name="assistant_page_local_tools_phone_use_restart_service">Выключите и снова включите «RikkaHub Phone Use» в настройках специальных возможностей</string>
 </resources>

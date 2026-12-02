@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import me.rerere.bettertext.markdown.MarkdownBlock
+import me.rerere.bettertext.markdown.MarkdownStreamParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -29,6 +31,79 @@ class CodeBlockPreviewTest {
     }
 
     @Test
+    fun `compact borders change preview layout for SVG HTML and Mermaid`() {
+        for (language in listOf("svg", "html", "mermaid")) {
+            assertEquals(
+                CodeBlockPresentation.InlinePreview,
+                codeBlockPresentation(
+                    language,
+                    completeCodeBlock = true,
+                    autoPreviewSvg = true,
+                    compactPreviewBorder = true
+                ),
+            )
+            assertEquals(
+                CodeBlockPresentation.CardPreview,
+                codeBlockPresentation(
+                    language,
+                    completeCodeBlock = true,
+                    autoPreviewSvg = true,
+                    compactPreviewBorder = false
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `unclosed streaming fences stay in source mode even when preview was selected manually`() {
+        for (language in listOf("svg", "html", "mermaid")) {
+            val parser = MarkdownStreamParser()
+            val text = "```$language\npreview content"
+            val openBlock = parser.parse(text, true).blocks.single() as MarkdownBlock.CodeBlock
+            assertFalse(openBlock.closed)
+
+            for (compact in listOf(true, false)) {
+                assertEquals(
+                    CodeBlockPresentation.StreamingSource,
+                    codeBlockPresentation(
+                        language,
+                        completeCodeBlock = isCodeBlockComplete(fenceClosed = openBlock.closed, streaming = true),
+                        autoPreviewSvg = true,
+                        compactPreviewBorder = compact,
+                        manualPreviewMode = true,
+                    ),
+                )
+            }
+
+            val closedBlock = parser.parse("$text\n```", true).blocks.single() as MarkdownBlock.CodeBlock
+            assertTrue(closedBlock.closed)
+        }
+    }
+
+    @Test
+    fun `manual preview and Mermaid work with SVG and HTML auto preview disabled`() {
+        assertEquals(
+            CodeBlockPresentation.CardPreview,
+            codeBlockPresentation(
+                "svg",
+                completeCodeBlock = true,
+                autoPreviewSvg = false,
+                compactPreviewBorder = false,
+                manualPreviewMode = true,
+            ),
+        )
+        assertEquals(
+            CodeBlockPresentation.InlinePreview,
+            codeBlockPresentation(
+                "mermaid",
+                completeCodeBlock = true,
+                autoPreviewSvg = false,
+                compactPreviewBorder = true
+            ),
+        )
+    }
+
+    @Test
     fun `inline SVG uses transparent background and content-fitted layout without 100vh`() {
         val svg = """<svg viewBox="0 0 640 260"></svg>"""
         val document = buildCodePreviewHtml(svg, "svg", inline = true)
@@ -36,6 +111,7 @@ class CodeBlockPreviewTest {
         assertTrue(document.contains("background: transparent;"))
         assertFalse(document.contains("min-height: 100vh"))
         assertTrue(document.contains("AndroidPreviewBridge"))
+        assertTrue(document.contains("setInteractiveTouch(true)"))
         assertTrue(document.contains(svg))
     }
 
@@ -50,13 +126,16 @@ class CodeBlockPreviewTest {
     }
 
     @Test
-    fun `inline HTML injects viewport and interactive touch bridge while fullscreen keeps raw HTML`() {
+    fun `inline HTML injects viewport and DOM touch negotiation bridge while fullscreen keeps raw HTML`() {
         val html = "<html><body><input type=\"range\"></body></html>"
 
         val inlineDoc = buildCodePreviewHtml(html, "html", inline = true)
         assertTrue(inlineDoc.contains("""name="viewport""""))
         assertTrue(inlineDoc.contains("AndroidPreviewBridge"))
-        assertTrue(inlineDoc.contains("setInteractiveTouch"))
+        assertTrue(inlineDoc.contains("setInteractiveTouch(true)"))
+        assertTrue(inlineDoc.contains("touchAction"))
+        assertTrue(inlineDoc.contains("-resize"))
+        assertTrue(inlineDoc.contains("overflowX"))
 
         assertEquals(html, buildCodePreviewHtml(html, "html", background = "#121212FF", inline = false))
     }
