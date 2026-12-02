@@ -751,8 +751,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">الطي التلقائي للتفكير</string>
   <string name="setting_display_page_auto_play_tts_desc">تشغيل TTS تلقائيًا بعد اكتمال إنشاء رسالة المساعد</string>
   <string name="setting_display_page_auto_play_tts_title">تشغيل TTS تلقائيًا بعد الإنشاء</string>
-  <string name="setting_display_page_auto_preview_svg_desc">معاينة كتل كود SVG وHTML تلقائيًا عند إغلاق كتلة الكود أو اكتمال الرد.</string>
-  <string name="setting_display_page_auto_preview_svg_title">تفعيل العرض التلقائي لـ SVG وHTML</string>
+  <string name="setting_display_page_auto_preview_svg_desc">عرض معاينة كتل كود SVG تلقائيًا أثناء إنشاء الرد.</string>
+  <string name="setting_display_page_auto_preview_svg_title">تفعيل العرض التلقائي لـ SVG</string>
   <string name="setting_display_page_background_effect_blur">تمويه</string>
   <string name="setting_display_page_background_effect_desc">تمكين تأثير التمويه أو الزجاج على شريط إدخال الدردشة</string>
   <string name="setting_display_page_background_effect_glass">زجاجي</string>
@@ -1942,4 +1942,6 @@
   <string name="setting_display_page_compact_preview_border_desc">عرض معاينات SVG وHTML وMermaid بلا إطار أو شريط علوي، وجداول Markdown بلا حدود خارجية.</string>
   <string name="assistant_page_local_tools_phone_use_service_stopped">أوقف النظام خدمة تسهيل الاستخدام، مع أن إعدادات النظام ما زالت تعرضها على أنها مفعّلة (يحدث ذلك على بعض الهواتف عند إغلاق التطبيق بالسحب من قائمة التطبيقات الأخيرة). أوقف تشغيل هذا الخيار ثم أعد تشغيله لفتح الإعدادات، ثم أوقف تشغيل «RikkaHub Phone Use» وأعد تشغيله فيها. لتجنّب تكرار ذلك، ثبّت RikkaHub في قائمة التطبيقات الأخيرة واسمح له بالتشغيل التلقائي.</string>
   <string name="assistant_page_local_tools_phone_use_restart_service">أوقف تشغيل «RikkaHub Phone Use» ثم أعد تشغيله في إعدادات تسهيل الاستخدام</string>
+  <string name="setting_display_page_auto_preview_html_svg_title">تفعيل العرض التلقائي لـ HTML</string>
+  <string name="setting_display_page_auto_preview_html_svg_desc">عرض معاينة كتل كود HTML تلقائيًا أثناء إنشاء الرد.</string>
 </resources>

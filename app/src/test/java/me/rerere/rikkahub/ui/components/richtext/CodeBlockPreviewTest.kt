@@ -186,6 +186,7 @@ class CodeBlockPreviewTest {
                     language,
                     completeCodeBlock = true,
                     autoPreviewSvg = true,
+                    autoPreviewHtmlSvg = true,
                     compactPreviewBorder = true
                 ),
             )
@@ -195,6 +196,7 @@ class CodeBlockPreviewTest {
                     language,
                     completeCodeBlock = true,
                     autoPreviewSvg = true,
+                    autoPreviewHtmlSvg = true,
                     compactPreviewBorder = false
                 ),
             )
@@ -219,7 +221,8 @@ class CodeBlockPreviewTest {
                     codeBlockPresentation(
                         language,
                         completeCodeBlock = isCodeBlockComplete(fenceClosed = openBlock.closed, streaming = true),
-                        autoPreviewSvg = true,
+                        autoPreviewSvg = language == "svg",
+                        autoPreviewHtmlSvg = language == "html",
                         compactPreviewBorder = compact,
                     ),
                 )
@@ -232,25 +235,31 @@ class CodeBlockPreviewTest {
 
     @Test
     fun `streaming code stays in source mode when preview is disabled or unavailable`() {
-        for ((language, autoPreview) in listOf("kotlin" to true, "svg" to false, "html" to false)) {
+        for (language in listOf("kotlin", "svg", "html")) {
             assertEquals(
                 CodeBlockPresentation.StreamingSource,
-                codeBlockPresentation(language, false, autoPreview, compactPreviewBorder = true),
+                codeBlockPresentation(
+                    language,
+                    completeCodeBlock = false,
+                    autoPreviewSvg = language != "svg",
+                    autoPreviewHtmlSvg = language != "html",
+                    compactPreviewBorder = true,
+                ),
             )
         }
         for (language in listOf("svg", "html")) {
             assertEquals(
                 CodeBlockPresentation.StreamingSource,
-                codeBlockPresentation(language, false, true, compactPreviewBorder = true, manualPreviewMode = false),
+                codeBlockPresentation(language, false, true, true, compactPreviewBorder = true, manualPreviewMode = false),
             )
             assertEquals(
                 CodeBlockPresentation.Source,
-                codeBlockPresentation(language, true, true, compactPreviewBorder = true, manualPreviewMode = false),
+                codeBlockPresentation(language, true, true, true, compactPreviewBorder = true, manualPreviewMode = false),
             )
         }
         assertEquals(
             CodeBlockPresentation.StreamingPlaceholder,
-            codeBlockPresentation("mermaid", false, false, compactPreviewBorder = true),
+            codeBlockPresentation("mermaid", false, false, false, compactPreviewBorder = true),
         )
     }
 
@@ -262,6 +271,7 @@ class CodeBlockPreviewTest {
                 "svg",
                 completeCodeBlock = true,
                 autoPreviewSvg = false,
+                autoPreviewHtmlSvg = false,
                 compactPreviewBorder = false,
                 manualPreviewMode = true,
             ),
@@ -272,6 +282,7 @@ class CodeBlockPreviewTest {
                 "mermaid",
                 completeCodeBlock = true,
                 autoPreviewSvg = false,
+                autoPreviewHtmlSvg = false,
                 compactPreviewBorder = true
             ),
         )

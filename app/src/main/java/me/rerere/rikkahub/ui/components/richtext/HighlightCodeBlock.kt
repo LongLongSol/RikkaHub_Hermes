@@ -132,6 +132,7 @@ fun HighlightCodeBlock(
         normalizedLanguage = normalizedLanguage,
         completeCodeBlock = complete,
         autoPreviewSvg = settings.autoPreviewSvg,
+        autoPreviewHtmlSvg = settings.autoPreviewHtmlSvg,
         compactPreviewBorder = settings.enableCompactPreviewBorder,
         manualPreviewMode = manualPreviewMode,
     )
@@ -905,20 +906,22 @@ internal fun codeBlockPresentation(
     normalizedLanguage: String,
     completeCodeBlock: Boolean,
     autoPreviewSvg: Boolean,
+    autoPreviewHtmlSvg: Boolean,
     compactPreviewBorder: Boolean,
     manualPreviewMode: Boolean? = null,
 ): CodeBlockPresentation {
+    val autoPreview = if (normalizedLanguage == "html") autoPreviewHtmlSvg else autoPreviewSvg
     if (!completeCodeBlock) {
-        val autoPreview = autoPreviewSvg && manualPreviewMode != false
+        val preview = autoPreview && manualPreviewMode != false
         return when {
-            normalizedLanguage == "svg" && autoPreview -> CodeBlockPresentation.ProgressiveSvg
-            normalizedLanguage == "html" && autoPreview -> CodeBlockPresentation.ProgressiveHtml
+            normalizedLanguage == "svg" && preview -> CodeBlockPresentation.ProgressiveSvg
+            normalizedLanguage == "html" && preview -> CodeBlockPresentation.ProgressiveHtml
             normalizedLanguage == "mermaid" -> CodeBlockPresentation.StreamingPlaceholder
             else -> CodeBlockPresentation.StreamingSource
         }
     }
     val preview = normalizedLanguage == "mermaid" ||
-        (normalizedLanguage in PREVIEWABLE_LANGUAGES && (manualPreviewMode ?: autoPreviewSvg))
+        (normalizedLanguage in PREVIEWABLE_LANGUAGES && (manualPreviewMode ?: autoPreview))
     return when {
         !preview -> CodeBlockPresentation.Source
         compactPreviewBorder -> CodeBlockPresentation.InlinePreview

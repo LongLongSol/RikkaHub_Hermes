@@ -617,8 +617,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">思考を自動折りたたむ</string>
   <string name="setting_display_page_auto_play_tts_desc">アシスタントのメッセージ生成完了後にTTSを自動再生</string>
   <string name="setting_display_page_auto_play_tts_title">生成後にTTSを自動再生</string>
-  <string name="setting_display_page_auto_preview_svg_desc">コードブロックが閉じたとき、または応答の生成完了時に SVG と HTML を自動でプレビューします。</string>
-  <string name="setting_display_page_auto_preview_svg_title">SVG と HTML の自動レンダリングを有効にする</string>
+  <string name="setting_display_page_auto_preview_svg_desc">応答の生成中に SVG コードブロックを自動でプレビューします。</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG の自動レンダリングを有効にする</string>
   <string name="setting_display_page_chat_font_family_default">デフォルト</string>
   <string name="setting_display_page_chat_font_family_monospace">等幅</string>
   <string name="setting_display_page_chat_font_family_serif">明朝体</string>
@@ -1944,4 +1944,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_display_page_compact_preview_border_desc">SVG、HTML、Mermaid のプレビューをカード枠やヘッダーなしで表示し、Markdown 表の外枠を非表示にします。</string>
   <string name="assistant_page_local_tools_phone_use_service_stopped">システムがユーザー補助サービスを停止しましたが、システム設定ではまだオンと表示されています（一部の端末では、最近使ったアプリの一覧からアプリをスワイプして閉じると発生します）。このスイッチをオフにしてからオンに戻して設定を開き、設定画面で「RikkaHub Phone Use」をオフにしてからオンに戻してください。最近使ったアプリの一覧で RikkaHub をロックし、自動起動を許可すると、再発を防げます。</string>
   <string name="assistant_page_local_tools_phone_use_restart_service">ユーザー補助設定で「RikkaHub Phone Use」をオフにしてからオンに戻してください</string>
+  <string name="setting_display_page_auto_preview_html_svg_title">HTML の自動レンダリングを有効にする</string>
+  <string name="setting_display_page_auto_preview_html_svg_desc">応答の生成中に HTML コードブロックを自動でプレビューします。</string>
 </resources>

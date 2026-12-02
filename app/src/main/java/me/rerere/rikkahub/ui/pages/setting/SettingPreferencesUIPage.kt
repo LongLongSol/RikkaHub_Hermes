@@ -228,6 +228,12 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_display_page_auto_preview_svg_title)) },
                     )
                     switchItem(
+                        checked = displaySetting.autoPreviewHtmlSvg,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoPreviewHtmlSvg = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_preview_html_svg_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_preview_html_svg_title)) },
+                    )
+                    switchItem(
                         checked = displaySetting.enableCompactPreviewBorder,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableCompactPreviewBorder = it)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_compact_preview_border_desc)) },

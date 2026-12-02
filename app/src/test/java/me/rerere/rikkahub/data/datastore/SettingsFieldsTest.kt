@@ -86,7 +86,19 @@ class SettingsFieldsTest {
         )
 
         assertEquals(true, DisplaySetting().autoPreviewSvg)
+        assertEquals(true, DisplaySetting().autoPreviewHtmlSvg)
         assertEquals(DisplaySetting(showLineNumbers = true), preferences.toSettings().displaySetting)
+    }
+
+    @Test
+    fun `HTML inherits the previous combined preview preference when unset`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"autoPreviewSvg":false}""",
+        )
+
+        val displaySetting = preferences.toSettings().displaySetting
+        assertEquals(false, displaySetting.autoPreviewSvg)
+        assertEquals(false, displaySetting.autoPreviewHtmlSvg)
     }
 
     @Test
@@ -141,6 +153,7 @@ private val SAMPLE = Settings(
     displaySetting = DisplaySetting(
         userNickname = "me",
         autoPreviewSvg = false,
+        autoPreviewHtmlSvg = true,
         enableCompactPreviewBorder = false,
     ),
     networkSetting = NetworkSetting(userAgent = "agent"),

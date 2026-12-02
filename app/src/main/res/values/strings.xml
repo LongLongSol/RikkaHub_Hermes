@@ -657,8 +657,8 @@
   <string name="setting_display_page_voice_listen_while_replying_title">Keep listening during replies in voice mode</string>
   <string name="setting_display_page_voice_listen_while_replying_desc">Speech while the model is replying is queued and sent afterward. Turn off to pause the microphone until the reply finishes (and is read aloud), for one-question-one-answer conversations.</string>
   <string name="setting_display_page_auto_play_tts_title">Auto-play TTS After Generation</string>
-  <string name="setting_display_page_auto_preview_svg_desc">Automatically render SVG and HTML code blocks when the code fence closes or the reply finishes.</string>
-  <string name="setting_display_page_auto_preview_svg_title">Enable automatic SVG and HTML rendering</string>
+  <string name="setting_display_page_auto_preview_svg_desc">Preview SVG code blocks automatically as the reply streams.</string>
+  <string name="setting_display_page_auto_preview_svg_title">Enable automatic SVG rendering</string>
   <string name="setting_display_page_chat_font_family_default">Default</string>
   <string name="setting_display_page_chat_font_family_custom">Custom</string>
   <string name="setting_display_page_chat_font_family_monospace">Monospace</string>
@@ -1942,4 +1942,6 @@
   <string name="setting_display_page_chat_scroll_mode_follow">Follow reply</string>
   <string name="setting_display_page_compact_preview_border_title">Enable embedded borderless mode</string>
   <string name="setting_display_page_compact_preview_border_desc">Show SVG, HTML and Mermaid previews without a card or header, and Markdown tables without an outer border.</string>
+  <string name="setting_display_page_auto_preview_html_svg_title">Enable automatic HTML rendering</string>
+  <string name="setting_display_page_auto_preview_html_svg_desc">Preview HTML code blocks automatically as the reply streams.</string>
 </resources>
