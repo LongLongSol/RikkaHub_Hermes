@@ -704,6 +704,8 @@
   <string name="setting_display_page_show_line_numbers_title">Zeilennummern anzeigen</string>
   <string name="setting_display_page_show_message_jumper_desc">Zeigt beim Scrollen der Chatliste Schnellsprung-Schaltflächen am rechten Rand an</string>
   <string name="setting_display_page_show_message_jumper_title">Nachrichtensprung anzeigen</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">Zeigt Schnellspring- und Scroll-Schaltflächen am rechten Rand des Chatbildschirms an</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">Schnellscroll-Schaltflächen anzeigen</string>
   <string name="setting_display_page_show_model_name_desc">Ob Modellnamen in Chatnachrichten angezeigt werden</string>
   <string name="setting_display_page_show_model_name_title">Modellnamen anzeigen</string>
   <string name="setting_display_page_show_thinking_content_desc">Ob der Denkprozess während der Generierung standardmäßig aufgeklappt angezeigt wird</string>

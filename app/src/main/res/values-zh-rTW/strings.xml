@@ -658,6 +658,8 @@
   <string name="setting_display_page_show_line_numbers_title">顯示行號</string>
   <string name="setting_display_page_show_message_jumper_desc">在捲動聊天列表時，在右側顯示快速跳轉按鈕</string>
   <string name="setting_display_page_show_message_jumper_title">消息導航按鈕</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">在聊天介面右側顯示快速跳轉與上下捲動按鈕</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">顯示快捷捲動按鈕</string>
   <string name="setting_display_page_show_model_name_desc">是否在聊天消息中顯示模型名稱</string>
   <string name="setting_display_page_show_model_name_title">顯示模型名稱</string>
   <string name="setting_display_page_show_thinking_content_desc">是否在生成時預設展開並顯示思考過程</string>

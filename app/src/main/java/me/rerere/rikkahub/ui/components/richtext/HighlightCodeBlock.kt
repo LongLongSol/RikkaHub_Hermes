@@ -6,7 +6,6 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
-import android.view.ViewConfiguration
 import android.webkit.JavascriptInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -87,7 +88,7 @@ import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.ui.webview.rememberWebViewState
-import kotlin.math.abs
+import java.lang.ref.WeakReference
 import kotlin.time.Clock
 
 private const val COLLAPSE_LINES = 10
@@ -493,6 +494,8 @@ private fun CodeBlockPreview(
     modifier: Modifier = Modifier,
 ) {
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
+    val currentMaxPreviewHeightInt by rememberUpdatedState(maxPreviewHeightDp.value.toInt().coerceAtLeast(120))
     val content = remember(code, language) {
         buildCodePreviewHtml(code = code, language = language, inline = true)
     }
@@ -501,24 +504,34 @@ private fun CodeBlockPreview(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val initialHeightDp = remember(maxWidth, svgAspectRatio, language) {
+        val initialHeightDp = remember(maxWidth, svgAspectRatio, language, maxPreviewHeightDp) {
             if (language == "svg" && svgAspectRatio != null && maxWidth > 0.dp) {
-                (maxWidth / svgAspectRatio).coerceIn(24.dp, 600.dp)
+                (maxWidth / svgAspectRatio).coerceIn(24.dp, maxPreviewHeightDp)
             } else {
-                120.dp
+                120.dp.coerceAtMost(maxPreviewHeightDp)
             }
         }
         var contentHeightDp by remember(code, language, initialHeightDp) {
             mutableStateOf(initialHeightDp)
         }
+        var webViewRef by remember(code, language) {
+            mutableStateOf<WeakReference<android.webkit.WebView>?>(null)
+        }
         val bridge = remember(code, language) {
             InlinePreviewBridge(
                 onContentHeight = { heightCssPx ->
-                    val clamped = heightCssPx.coerceIn(24, 1200)
+                    val clamped = heightCssPx.coerceIn(24, currentMaxPreviewHeightInt)
                     mainHandler.post {
                         contentHeightDp = clamped.dp
                     }
-                }
+                },
+                onInteractiveTouch = { interactive ->
+                    if (interactive) {
+                        mainHandler.post {
+                            webViewRef?.get()?.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+                },
             )
         }
         val state = rememberWebViewState(
@@ -540,49 +553,31 @@ private fun CodeBlockPreview(
             state = state,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(contentHeightDp),
+                .height(contentHeightDp.coerceAtMost(maxPreviewHeightDp)),
             onCreated = { webView ->
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                if (language == "html") {
-                    val touchSlop = ViewConfiguration.get(webView.context).scaledTouchSlop
-                    var downX = 0f
-                    var downY = 0f
-                    var gestureDecided = false
-                    webView.setOnTouchListener { v, event ->
-                        when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                downX = event.x
-                                downY = event.y
-                                gestureDecided = false
+                webViewRef = WeakReference(webView)
+                webView.setOnTouchListener { v, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            bridge.isInteractiveTouch = false
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (bridge.isInteractiveTouch) {
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
                             }
-                            MotionEvent.ACTION_MOVE -> {
-                                if (bridge.isInteractiveTouch) {
-                                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                                } else if (!gestureDecided) {
-                                    val dx = abs(event.x - downX)
-                                    val dy = abs(event.y - downY)
-                                    if (dx > touchSlop || dy > touchSlop) {
-                                        gestureDecided = true
-                                        val isHorizontal = dx >= dy
-                                        val verticalDir = if (event.y - downY > 0f) -1 else 1
-                                        val keepTouch = isHorizontal || v.canScrollVertically(verticalDir)
-                                        v.parent?.requestDisallowInterceptTouchEvent(keepTouch)
-                                    }
-                                }
-                            }
-                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                bridge.isInteractiveTouch = false
-                                gestureDecided = false
-                                v.parent?.requestDisallowInterceptTouchEvent(false)
-                            }
                         }
-                        false
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            bridge.isInteractiveTouch = false
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                        }
                     }
+                    false
                 }
             },
             onUpdated = { webView ->
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                webViewRef = WeakReference(webView)
             },
         )
     }
@@ -590,6 +585,7 @@ private fun CodeBlockPreview(
 
 private class InlinePreviewBridge(
     private val onContentHeight: (Int) -> Unit,
+    private val onInteractiveTouch: (Boolean) -> Unit,
 ) {
     @Volatile
     @JvmField
@@ -603,6 +599,7 @@ private class InlinePreviewBridge(
     @JavascriptInterface
     fun setInteractiveTouch(interactive: Boolean) {
         isInteractiveTouch = interactive
+        onInteractiveTouch.invoke(interactive)
     }
 }
 
@@ -636,6 +633,36 @@ internal fun shouldAutoPreviewCodeBlock(
     completeCodeBlock: Boolean,
 ): Boolean = normalizedLanguage in PREVIEWABLE_LANGUAGES && autoPreviewSvg && completeCodeBlock
 
+private const val INLINE_TOUCH_NEGOTIATION_JS = """
+  function isInteractiveTarget(startNode) {
+    var el = startNode;
+    if (el && el.nodeType !== 1) el = el.parentElement;
+    while (el && el !== document && el !== document.body && el !== document.documentElement) {
+      var tag = (el.tagName || '').toUpperCase();
+      if (tag === 'CANVAS' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT' && (el.type || '').toLowerCase() === 'range') return true;
+      var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs) {
+        var ta = (cs.touchAction || '').toLowerCase();
+        if (ta && ta !== 'auto') return true;
+        var cursor = (cs.cursor || '').toLowerCase();
+        if (cursor === 'grab' || cursor === 'grabbing' || cursor === 'move' || /-resize$/.test(cursor)) return true;
+        var ox = cs.overflowX;
+        if ((ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 1) return true;
+        var oy = cs.overflowY;
+        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1) return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+  document.addEventListener('touchstart', function(e) {
+    if (isInteractiveTarget(e.target)) {
+      bridge.setInteractiveTouch(true);
+    }
+  }, { capture: true, passive: true });
+"""
+
 private const val INLINE_HTML_BRIDGE_SCRIPT = """
 <script>
 (function() {
@@ -667,11 +694,7 @@ private const val INLINE_HTML_BRIDGE_SCRIPT = """
       bridge.onContentHeight(h);
     }
   }
-  document.addEventListener('touchstart', function(e) {
-    var el = e.target;
-    var interactive = !!(el && el.closest && el.closest('input, textarea, select, button, a, canvas, [role="slider"], [draggable="true"], .slider'));
-    bridge.setInteractiveTouch(interactive);
-  }, { capture: true, passive: true });
+$INLINE_TOUCH_NEGOTIATION_JS
   window.addEventListener('DOMContentLoaded', measure);
   window.addEventListener('load', function() {
     measure();
@@ -820,6 +843,7 @@ internal fun buildCodePreviewHtml(
               const ro = new ResizeObserver(measure);
               ro.observe(svg || document.body);
             }
+            $INLINE_TOUCH_NEGOTIATION_JS
             window.addEventListener("load", measure);
             measure();
           })();

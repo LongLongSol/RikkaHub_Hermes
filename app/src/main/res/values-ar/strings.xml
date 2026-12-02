@@ -805,6 +805,8 @@
   <string name="setting_display_page_show_line_numbers_title">إظهار أرقام الأسطر</string>
   <string name="setting_display_page_show_message_jumper_desc">عرض أزرار الانتقال السريع على اليمين عند التمرير في قائمة المحادثات</string>
   <string name="setting_display_page_show_message_jumper_title">إظهار أداة الانتقال السريع بين الرسائل</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">عرض أزرار الانتقال والتمرير السريع على يمين شاشة المحادثة</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">إظهار أزرار التمرير السريع</string>
   <string name="setting_display_page_show_model_name_desc">ما إذا كان سيتم عرض أسماء النماذج في رسائل الدردشة</string>
   <string name="setting_display_page_show_model_name_title">إظهار اسم النموذج</string>
   <string name="setting_display_page_show_thinking_content_desc">ما إذا كان سيتم توسيع عملية التفكير وعرضها افتراضيًا أثناء التوليد</string>

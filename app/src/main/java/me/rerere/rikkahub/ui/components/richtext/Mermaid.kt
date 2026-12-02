@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.escapeHtml
@@ -30,12 +31,16 @@ fun Mermaid(
     val colorScheme = MaterialTheme.colorScheme
     val darkMode = LocalDarkMode.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    var contentHeightDp by remember(code, colorScheme, darkMode) { mutableStateOf(120.dp) }
+    val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
+    val maxPreviewHeightInt = maxPreviewHeightDp.value.toInt().coerceAtLeast(120)
+    var contentHeightDp by remember(code, colorScheme, darkMode) {
+        mutableStateOf(120.dp.coerceAtMost(maxPreviewHeightDp))
+    }
 
-    val jsInterface = remember(code, colorScheme, darkMode) {
+    val jsInterface = remember(code, colorScheme, darkMode, maxPreviewHeightInt) {
         MermaidInterface(
             onContentHeight = { heightCssPx ->
-                val clamped = heightCssPx.coerceIn(24, 1200)
+                val clamped = heightCssPx.coerceIn(24, maxPreviewHeightInt)
                 mainHandler.post {
                     contentHeightDp = clamped.dp
                 }
@@ -70,7 +75,7 @@ fun Mermaid(
         state = webViewState,
         modifier = modifier
             .fillMaxWidth()
-            .height(contentHeightDp),
+            .height(contentHeightDp.coerceAtMost(maxPreviewHeightDp)),
         onCreated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
         onUpdated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
     )

@@ -227,6 +227,12 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_quote_highlight_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_display_page_enable_quote_highlight_title)) },
                     )
+                    switchItem(
+                        checked = displaySetting.showMessageJumper,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showMessageJumper = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_quick_scroll_buttons_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_quick_scroll_buttons_title)) },
+                    )
                 }
             }
 

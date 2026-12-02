@@ -658,6 +658,8 @@
   <string name="setting_display_page_show_line_numbers_title">줄 번호 표시</string>
   <string name="setting_display_page_show_message_jumper_desc">채팅 목록을 스크롤할 때 오른쪽에 빠른 점프 버튼 표시</string>
   <string name="setting_display_page_show_message_jumper_title">메시지 점프 버튼 표시</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">채팅 화면 오른쪽에 빠른 이동 및 위아래 스크롤 버튼을 표시합니다</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">빠른 스크롤 버튼 표시</string>
   <string name="setting_display_page_show_model_name_desc">채팅 메시지에 모델 이름을 표시할지 여부</string>
   <string name="setting_display_page_show_model_name_title">모델 이름 표시</string>
   <string name="setting_display_page_show_thinking_content_desc">생성 중 기본적으로 사고 과정을 펼쳐서 표시할지 여부</string>

@@ -36,6 +36,7 @@ class CodeBlockPreviewTest {
         assertTrue(document.contains("background: transparent;"))
         assertFalse(document.contains("min-height: 100vh"))
         assertTrue(document.contains("AndroidPreviewBridge"))
+        assertTrue(document.contains("setInteractiveTouch(true)"))
         assertTrue(document.contains(svg))
     }
 
@@ -50,13 +51,16 @@ class CodeBlockPreviewTest {
     }
 
     @Test
-    fun `inline HTML injects viewport and interactive touch bridge while fullscreen keeps raw HTML`() {
+    fun `inline HTML injects viewport and DOM touch negotiation bridge while fullscreen keeps raw HTML`() {
         val html = "<html><body><input type=\"range\"></body></html>"
 
         val inlineDoc = buildCodePreviewHtml(html, "html", inline = true)
         assertTrue(inlineDoc.contains("""name="viewport""""))
         assertTrue(inlineDoc.contains("AndroidPreviewBridge"))
-        assertTrue(inlineDoc.contains("setInteractiveTouch"))
+        assertTrue(inlineDoc.contains("setInteractiveTouch(true)"))
+        assertTrue(inlineDoc.contains("touchAction"))
+        assertTrue(inlineDoc.contains("-resize"))
+        assertTrue(inlineDoc.contains("overflowX"))
 
         assertEquals(html, buildCodePreviewHtml(html, "html", background = "#121212FF", inline = false))
     }

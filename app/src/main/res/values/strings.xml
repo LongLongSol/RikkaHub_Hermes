@@ -705,6 +705,8 @@
   <string name="setting_display_page_show_line_numbers_title">Show Line Numbers</string>
   <string name="setting_display_page_show_message_jumper_desc">Display quick jump buttons on the right when scrolling the chat list</string>
   <string name="setting_display_page_show_message_jumper_title">Show Message Jumper</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">Show quick jump and scroll buttons on the right side of the chat screen</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">Show Quick Scroll Buttons</string>
   <string name="setting_display_page_show_model_name_desc">Whether to display model names in chat messages</string>
   <string name="setting_display_page_show_model_name_title">Show Model Name</string>
   <string name="setting_display_page_show_thinking_content_desc">Whether to expand and show the thinking process by default during generation</string>

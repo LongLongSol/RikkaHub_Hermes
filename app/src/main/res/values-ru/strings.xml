@@ -658,6 +658,8 @@
   <string name="setting_display_page_show_line_numbers_title">Показывать номера строк</string>
   <string name="setting_display_page_show_message_jumper_desc">Отображать кнопки быстрого перехода справа при прокрутке списка чатов</string>
   <string name="setting_display_page_show_message_jumper_title">Показывать переходчик к сообщению</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">Показывать кнопки быстрого перехода и прокрутки справа на экране чата</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">Показывать кнопки быстрой прокрутки</string>
   <string name="setting_display_page_show_model_name_desc">Отображать ли названия моделей в сообщениях чата</string>
   <string name="setting_display_page_show_model_name_title">Показывать название модели</string>
   <string name="setting_display_page_show_thinking_content_desc">Расширять и показывать процесс мышления по умолчанию во время генерации</string>

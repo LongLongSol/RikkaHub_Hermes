@@ -685,6 +685,8 @@
   <string name="setting_display_page_show_line_numbers_title">แสดงหมายเลขบรรทัด</string>
   <string name="setting_display_page_show_message_jumper_desc">แสดงปุ่มกระโดดอย่างรวดเร็วทางด้านขวาเมื่อเลื่อนรายการแชท</string>
   <string name="setting_display_page_show_message_jumper_title">แสดงปุ่มกระโดดไปยังข้อความ</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">แสดงปุ่มกระโดดและเลื่อนขึ้นลงอย่างรวดเร็วทางด้านขวาของหน้าจอแชท</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">แสดงปุ่มเลื่อนอย่างรวดเร็ว</string>
   <string name="setting_display_page_show_model_name_desc">เลือกว่าจะแสดงชื่อโมเดลในข้อความแชทหรือไม่</string>
   <string name="setting_display_page_show_model_name_title">แสดงชื่อโมเดล</string>
   <string name="setting_display_page_show_thinking_content_desc">เลือกว่าจะขยายและแสดงกระบวนการคิดโดยค่าเริ่มต้นระหว่างการสร้างคำตอบหรือไม่</string>

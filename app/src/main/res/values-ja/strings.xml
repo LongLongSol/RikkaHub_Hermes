@@ -658,6 +658,8 @@
   <string name="setting_display_page_show_line_numbers_title">行番号を表示</string>
   <string name="setting_display_page_show_message_jumper_desc">チャットリストをスクロールすると、右側にクイックジャンプボタンが表示されます。</string>
   <string name="setting_display_page_show_message_jumper_title">メッセージナビゲーションボタン</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_desc">チャット画面の右側にクイックジャンプと上下スクロールボタンを表示します</string>
+  <string name="setting_display_page_show_quick_scroll_buttons_title">クイックスクロールボタンを表示</string>
   <string name="setting_display_page_show_model_name_desc">チャットメッセージにモデル名を表示するかどうか</string>
   <string name="setting_display_page_show_model_name_title">モデル名を表示</string>
   <string name="setting_display_page_show_thinking_content_desc">生成中に思考プロセスをデフォルトで展開して表示するかどうか</string>
