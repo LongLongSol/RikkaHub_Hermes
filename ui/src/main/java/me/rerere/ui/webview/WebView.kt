@@ -3,10 +3,14 @@ package me.rerere.ui.webview
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.webkit.ConsoleMessage
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -28,6 +32,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 
 private const val TAG = "WebView"
+private val mainHandler = Handler(Looper.getMainLooper())
+private val releasedWebViewClient = object : WebViewClient() {
+    // A shared renderer can exit while this view is waiting for deferred destruction.
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean = true
+}
 
 private fun WebView?.isInactive(state: WebViewState): Boolean =
     (this as? ComposeWebView)?.let { it.isDestroyed || it.boundState !== state } ?: true
@@ -61,6 +70,12 @@ private class MyWebChromeClient(
 }
 
 private class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        Log.w(TAG, "WebView renderer exited (crashed=${detail?.didCrash()})")
+        (view as? ComposeWebView)?.release(rendererGone = true)
+        return true
+    }
+
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest
@@ -112,6 +127,37 @@ private class ComposeWebView(context: Context) : WebView(context) {
         }
         boundState = null
     }
+
+    fun release(rendererGone: Boolean = false) {
+        if (isDestroyed) return
+        isDestroyed = true
+        if (!rendererGone) {
+            stopLoading()
+            onPause()
+            registeredInterfaces.keys.forEach(::removeJavascriptInterface)
+            webChromeClient = null
+            webViewClient = releasedWebViewClient
+        }
+        registeredInterfaces = emptyMap()
+        setOnTouchListener(null)
+        if (rendererGone) {
+            boundState?.isLoading = false
+            boundState?.loadingProgress = 0f
+        }
+        detachState()
+        loadedContent = null
+        tag = null
+        visibility = View.GONE
+
+        // Offscreen composition can still be drawing this view's RenderNode.
+        mainHandler.postDelayed({
+            runCatching {
+                (parent as? ViewGroup)?.removeView(this)
+                removeAllViews()
+                destroy()
+            }.onFailure { Log.w(TAG, "Failed to destroy released WebView", it) }
+        }, 64L)
+    }
 }
 
 @Composable
@@ -140,25 +186,9 @@ fun WebView(
                 }
             },
             modifier = Modifier.fillMaxWidth(),
-            onRelease = { webView ->
-                if (webView.isDestroyed) return@AndroidView
-                webView.isDestroyed = true
-                webView.stopLoading()
-                webView.onPause()
-                webView.registeredInterfaces.keys.forEach(webView::removeJavascriptInterface)
-                webView.registeredInterfaces = emptyMap()
-                webView.webChromeClient = null
-                webView.webViewClient = WebViewClient()
-                webView.setOnTouchListener(null)
-                webView.detachState()
-                webView.loadedContent = null
-                webView.tag = null
-                // WebView must be removed from the view hierarchy before synchronous destruction.
-                (webView.parent as? ViewGroup)?.removeView(webView)
-                webView.removeAllViews()
-                webView.destroy()
-            },
+            onRelease = { it.release() },
             update = { webView ->
+                if (webView.isDestroyed) return@AndroidView
                 if (webView.boundState !== state) {
                     val previousState = webView.boundState
                     webView.detachState()

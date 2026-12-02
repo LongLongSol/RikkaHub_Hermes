@@ -77,6 +77,107 @@ class CodeBlockPreviewTest {
     }
 
     @Test
+    fun `progressive HTML waits for visible static content`() {
+        for (code in listOf(
+            """<div class="opt""",
+            "<div>still writing",
+            "<html><head><title>Quiz</title><style>body { color: red; }</style></head>",
+            "<div> \n <div></div></div>",
+            "<!-- <button>Start</button> -->",
+            "<body><div><canvas></canvas></div><script>drawMap()</script>",
+            "<div><svg><rect /></div>",
+        )) {
+            assertNull(code, extractProgressiveHtml(code))
+        }
+    }
+
+    @Test
+    fun `progressive HTML keeps completed quiz blocks and styles before a partial tag`() {
+        val heading = """<div class="card" data-label="a > b"><h2>Quiz</h2><p>What is 2 + 2?</p>"""
+        val buttons = "<button>A. 3</button><button>B. 4</button>"
+        val markup = """<!doctype html><HTML><HEAD><STYLE media="all">.card { padding: 1em; }</STYLE></HEAD>""" +
+            """<BODY class="quiz">$heading$buttons<style>button { display: block; }</style><button class="opt"""
+
+        assertEquals(
+            ProgressiveHtmlSnapshot(
+                styles = ".card { padding: 1em; }\nbutton { display: block; }",
+                bodyHtml = "$heading$buttons</div>",
+                hasScript = false,
+            ),
+            extractProgressiveHtml(markup),
+        )
+    }
+
+    @Test
+    fun `progressive HTML excludes executable scripts and stops at unfinished raw text or comments`() {
+        val heading = "<h2>Quiz</h2>"
+        val option = "<button>Answer</button>"
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "$heading$option", true),
+            extractProgressiveHtml("""$heading<SCRIPT type="module">const html = "<div>";</SCRIPT>$option<script"""),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", heading, true),
+            extractProgressiveHtml("$heading<script>const html = '$option'"),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", heading, false),
+            extractProgressiveHtml("$heading<style>.card { color: red; "),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", heading, false),
+            extractProgressiveHtml("$heading<!-- $option"),
+        )
+    }
+
+    @Test
+    fun `progressive HTML publishes completed lines and void tags while leaving unfinished text out`() {
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<h2>Quiz</h2>", false),
+            extractProgressiveHtml("<h2>Quiz</h2><p>\nStill adding the question"),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<section><p>First line\n</p></section>", false),
+            extractProgressiveHtml("<section><p>First line\nSecond line"),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", """<div><img src="picture.png"><br/><input><custom-widget/></div>""", false),
+            extractProgressiveHtml("""<div><img src="picture.png"><br/><input><custom-widget/><button"""),
+        )
+    }
+
+    @Test
+    fun `progressive HTML keeps nested inline SVG atomic`() {
+        val heading = "<h2>Chart</h2>"
+        val svg = "<svg><svg><rect/></svg><title>Chart</title><circle/>"
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<div>$heading</div>", false),
+            extractProgressiveHtml("<div>$heading$svg"),
+        )
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<div>$heading$svg</svg></div>", false),
+            extractProgressiveHtml("<div>$heading$svg</svg><p"),
+        )
+    }
+
+    @Test
+    fun `HTML completion flushes final text and respects document boundaries`() {
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<p>Body</p>", false),
+            extractProgressiveHtml("<html><head><title>Title</title></head><p>Body</p></html><p>Ignored</p>"),
+        )
+        val withoutEndTag = "<html><body><p>Last line"
+        assertNull(extractProgressiveHtml(withoutEndTag))
+        assertEquals(
+            ProgressiveHtmlSnapshot("", "<p>Last line</p>", false),
+            completeProgressiveHtml(withoutEndTag),
+        )
+        val canvas = "<body><canvas></canvas><script>drawMap()</script></body>"
+        assertNull(extractProgressiveHtml(canvas))
+        assertTrue(completeProgressiveHtml(canvas).hasScript)
+    }
+
+    @Test
     fun `compact borders change preview layout for SVG HTML and Mermaid`() {
         for (language in listOf("svg", "html", "mermaid")) {
             assertEquals(
@@ -101,10 +202,10 @@ class CodeBlockPreviewTest {
     }
 
     @Test
-    fun `streaming preview fences select progressive SVG or a hidden loading placeholder`() {
+    fun `streaming preview fences select progressive SVG or HTML and keep Mermaid hidden`() {
         for ((language, expected) in mapOf(
             "svg" to CodeBlockPresentation.ProgressiveSvg,
-            "html" to CodeBlockPresentation.StreamingPlaceholder,
+            "html" to CodeBlockPresentation.ProgressiveHtml,
             "mermaid" to CodeBlockPresentation.StreamingPlaceholder,
         )) {
             val parser = MarkdownStreamParser()
@@ -186,7 +287,23 @@ class CodeBlockPreviewTest {
         assertTrue(document.contains("setInteractiveTouch(true)"))
         assertTrue(document.contains("window.__updateSvg"))
         assertTrue(document.contains("ResizeObserver"))
+        assertTrue(document.contains("requestAnimationFrame(measure)"))
         assertTrue(document.contains("rikkaSvgFadeIn 180ms"))
+    }
+
+    @Test
+    fun `streaming HTML shell reconciles DOM and coalesces height reports`() {
+        val document = buildStreamingHtmlShellHtml()
+
+        assertTrue(document.contains("""name="viewport""""))
+        assertTrue(document.contains("background: transparent;"))
+        assertTrue(document.contains("setInteractiveTouch(true)"))
+        assertTrue(document.contains("window.__updateHtml"))
+        assertTrue(document.contains("rikka-streaming-styles"))
+        assertTrue(document.contains("rikkaHtmlFadeIn 180ms ease-out"))
+        assertTrue(document.contains("ResizeObserver(scheduleMeasure)"))
+        assertTrue(document.contains("requestAnimationFrame"))
+        assertTrue(document.contains("Math.abs(height - lastHeight) >= 2"))
     }
 
     @Test

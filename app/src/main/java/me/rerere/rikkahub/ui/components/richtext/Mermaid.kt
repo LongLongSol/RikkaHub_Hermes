@@ -52,7 +52,7 @@ fun Mermaid(
         }
     )
 
-    FadingInlinePreview(isMeasured = contentHeightDp != null, timeoutMillis = 600) { fadeModifier ->
+    FadingInlinePreview(isMeasured = contentHeightDp != null) { fadeModifier ->
         WebView(
             state = webViewState,
             modifier = modifier
