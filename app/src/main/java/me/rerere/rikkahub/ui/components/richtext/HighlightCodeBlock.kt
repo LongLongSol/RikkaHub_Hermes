@@ -11,6 +11,7 @@ import android.webkit.JavascriptInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
@@ -29,7 +30,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -38,6 +38,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,7 +71,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.bettertext.highlight.CodeHighlighter
@@ -96,15 +100,16 @@ import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.toCssHex
 import me.rerere.rikkahub.utils.toDp
+import me.rerere.ui.webview.WebContent
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.ui.webview.WebViewState
-import me.rerere.ui.webview.rememberWebViewState
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import kotlin.time.Clock
 
 private const val COLLAPSE_LINES = 10
+private const val HTML_PREVIEW_UPDATE_INTERVAL_MS = 120L
 private val PREVIEWABLE_LANGUAGES = setOf("html", "svg")
 
 @Composable
@@ -148,7 +153,6 @@ fun HighlightCodeBlock(
     }
 
     if (presentation == CodeBlockPresentation.StreamingPlaceholder) {
-        InlinePreviewLoadingPlaceholder(modifier)
         return
     }
 
@@ -159,7 +163,6 @@ fun HighlightCodeBlock(
         null
     }
     if (presentation == CodeBlockPresentation.ProgressiveSvg && targetSvg == null) {
-        InlinePreviewLoadingPlaceholder(modifier)
         return
     }
 
@@ -172,7 +175,7 @@ fun HighlightCodeBlock(
     } else {
         Modifier
     }
-    // Keep the SVG at the same composition slot when the fence closes and the card header appears.
+    // Keep previews at the same composition slot when the fence closes and the card header appears.
     Column(modifier = modifier.then(cardModifier)) {
         if (showCard) {
             CodeBlockHeader(
@@ -194,7 +197,7 @@ fun HighlightCodeBlock(
                 autoCollapse = settings.codeBlockAutoCollapse,
             )
             normalizedLanguage == "mermaid" -> Mermaid(code)
-            else -> CodeBlockPreview(code)
+            normalizedLanguage == "html" -> ProgressiveHtmlPreview(code, complete)
         }
     }
 }
@@ -551,37 +554,90 @@ private fun HighlightCodeActions(
 }
 
 @Composable
-internal fun InlinePreviewLoadingPlaceholder(modifier: Modifier = Modifier) {
-    Row(modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-        ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
-    }
-}
-
-@Composable
 internal fun FadingInlinePreview(
     isMeasured: Boolean,
-    timeoutMillis: Long,
+    timeoutMillis: Long? = null,
     content: @Composable (Modifier) -> Unit,
 ) {
     var timedOut by remember { mutableStateOf(false) }
-    LaunchedEffect(isMeasured) {
-        if (!isMeasured) {
+    if (timeoutMillis != null) {
+        LaunchedEffect(isMeasured, timeoutMillis) {
+            if (isMeasured) return@LaunchedEffect
             delay(timeoutMillis)
             timedOut = true
         }
     }
     val ready = isMeasured || timedOut
-    val previewAlpha by animateFloatAsState(if (ready) 1f else 0f, tween(220), label = "Inline preview")
-    Box(Modifier.fillMaxWidth()) {
-        if (!ready) InlinePreviewLoadingPlaceholder()
-        content(Modifier.graphicsLayer { alpha = previewAlpha })
-    }
+    val previewAlpha by animateFloatAsState(
+        if (ready) 1f else 0f,
+        tween(260, easing = LinearOutSlowInEasing),
+        label = "Inline preview",
+    )
+    val needsLayer by remember { derivedStateOf { previewAlpha < 0.999f } }
+    val fadeModifier = if (needsLayer) Modifier.graphicsLayer { alpha = previewAlpha } else Modifier
+    content(fadeModifier)
 }
 
 @Composable
-private fun CodeBlockPreview(code: String) {
-    val content = remember(code) { injectInlineHtmlBridge(code) }
-    InlinePreviewWebView(content, timeoutMillis = 600)
+private fun ProgressiveHtmlPreview(code: String, complete: Boolean) {
+    val currentCode by rememberUpdatedState(code)
+    val currentComplete by rememberUpdatedState(complete)
+    var streamingSnapshot by remember { mutableStateOf<ProgressiveHtmlSnapshot?>(null) }
+    var shellMounted by remember { mutableStateOf(false) }
+    var finalSnapshot by remember { mutableStateOf<ProgressiveHtmlSnapshot?>(null) }
+
+    LaunchedEffect(complete) {
+        if (complete) {
+            if (shellMounted) {
+                snapshotFlow { currentCode }.collectLatest { markup ->
+                    finalSnapshot = withContext(Dispatchers.Default) { completeProgressiveHtml(markup) }
+                }
+            }
+        } else {
+            var lastParsed: String? = null
+            var nextUpdateAt = 0L
+            snapshotFlow { currentCode }.conflate().collect {
+                delay((nextUpdateAt - SystemClock.uptimeMillis()).coerceAtLeast(0))
+                val markup = currentCode
+                if (markup == lastParsed) return@collect
+                lastParsed = markup
+                val snapshot = withContext(Dispatchers.Default) { extractProgressiveHtml(markup) }
+                if (snapshot != null) streamingSnapshot = snapshot
+                nextUpdateAt = SystemClock.uptimeMillis() + HTML_PREVIEW_UPDATE_INTERVAL_MS
+            }
+        }
+    }
+
+    if (!complete && streamingSnapshot == null) return
+
+    // Keep the shell while the final snapshot is parsed. Changing documents keeps the measured height.
+    val useShell = if (complete) shellMounted && finalSnapshot?.hasScript != true else true
+    val content = if (useShell) {
+        SideEffect { shellMounted = true }
+        remember { buildStreamingHtmlShellHtml() }
+    } else {
+        remember(code) { injectInlineHtmlBridge(code) }
+    }
+    val state = InlinePreviewWebView(content)
+    LaunchedEffect(state) {
+        var nextUpdateAt = 0L
+        snapshotFlow {
+            when {
+                !state.isPageFinished -> null
+                currentComplete -> finalSnapshot?.takeUnless { it.hasScript }?.let { it to true }
+                else -> streamingSnapshot?.let { it to false }
+            }
+        }.collectLatest { update ->
+            val (snapshot, finished) = update ?: return@collectLatest
+            // New snapshots replace the pending update without moving its deadline.
+            if (!finished) delay((nextUpdateAt - SystemClock.uptimeMillis()).coerceAtLeast(0))
+            val script = withContext(Dispatchers.Default) {
+                "window.__updateHtml(${JSONObject.quote(snapshot.styles)}, ${JSONObject.quote(snapshot.bodyHtml)});"
+            }
+            state.evaluateJavascript(script)
+            nextUpdateAt = SystemClock.uptimeMillis() + HTML_PREVIEW_UPDATE_INTERVAL_MS
+        }
+    }
 }
 
 @Composable
@@ -620,30 +676,33 @@ private fun StreamingSvgPreview(svg: String, complete: Boolean) {
 @Composable
 private fun InlinePreviewWebView(
     content: String,
-    timeoutMillis: Long,
+    timeoutMillis: Long? = null,
     initialHeight: Dp = 120.dp,
 ): WebViewState {
     val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
-    var measuredHeight by remember(content) { mutableStateOf<Int?>(null) }
-    val bridge = remember(content) {
+    var measuredHeight by remember { mutableStateOf<Int?>(null) }
+    val bridge = remember {
         InlinePreviewBridge { measuredHeight = it.coerceAtLeast(24) }
     }
-    val currentBridge by rememberUpdatedState(bridge)
     DisposableEffect(bridge) {
         onDispose { bridge.dispose() }
     }
-    val state = rememberWebViewState(
-        data = content,
-        baseUrl = "https://rikkahub.local",
-        mimeType = "text/html",
-        interfaces = remember(bridge) { mapOf("AndroidPreviewBridge" to bridge) },
-        settings = {
-            builtInZoomControls = false
-            displayZoomControls = false
-            useWideViewPort = true
-            loadWithOverviewMode = true
-        },
-    )
+    val document = remember(content) {
+        WebContent.Data(data = content, baseUrl = "https://rikkahub.local", mimeType = "text/html")
+    }
+    val state = remember(bridge) {
+        WebViewState(
+            initialContent = document,
+            interfaces = mapOf("AndroidPreviewBridge" to bridge),
+            settings = {
+                builtInZoomControls = false
+                displayZoomControls = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            },
+        )
+    }
+    SideEffect { state.content = document }
 
     FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
         WebView(
@@ -656,14 +715,14 @@ private fun InlinePreviewWebView(
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 webView.setOnTouchListener { v, event ->
                     when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> currentBridge.isInteractiveTouch = false
+                        MotionEvent.ACTION_DOWN -> bridge.isInteractiveTouch = false
                         MotionEvent.ACTION_MOVE -> {
-                            if (currentBridge.isInteractiveTouch) {
+                            if (bridge.isInteractiveTouch) {
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            currentBridge.isInteractiveTouch = false
+                            bridge.isInteractiveTouch = false
                             v.parent?.requestDisallowInterceptTouchEvent(false)
                         }
                     }
@@ -773,7 +832,7 @@ internal fun extractProgressiveSvg(rawCode: String): String? {
             continue
         }
         val name = tag.groupValues[1]
-        val end = findSvgTagEnd(rawCode, tag.range.last + 1)
+        val end = findMarkupTagEnd(rawCode, tag.range.last + 1)
         if (end < 0) break
         cursor = end + 1
         val closing = rawCode[start + 1] == '/'
@@ -813,23 +872,6 @@ internal fun extractProgressiveSvg(rawCode: String): String? {
     }
 }
 
-private fun findSvgTagEnd(code: String, start: Int): Int {
-    var quote: Char? = null
-    for (index in start until code.length) {
-        val char = code[index]
-        if (quote != null) {
-            if (char == quote) quote = null
-        } else {
-            when (char) {
-                '\'', '"' -> quote = char
-                '>' -> return index
-                '<' -> return -1
-            }
-        }
-    }
-    return -1
-}
-
 internal fun estimateSvgAspectRatio(code: String): Float? {
     val attrs = SVG_TAG_REGEX.find(code)?.groupValues?.getOrNull(1) ?: return null
     SVG_VIEWBOX_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.let { viewBox ->
@@ -853,6 +895,7 @@ internal enum class CodeBlockPresentation {
     StreamingSource,
     StreamingPlaceholder,
     ProgressiveSvg,
+    ProgressiveHtml,
     Source,
     InlinePreview,
     CardPreview,
@@ -869,8 +912,8 @@ internal fun codeBlockPresentation(
         val autoPreview = autoPreviewSvg && manualPreviewMode != false
         return when {
             normalizedLanguage == "svg" && autoPreview -> CodeBlockPresentation.ProgressiveSvg
-            normalizedLanguage == "mermaid" || (normalizedLanguage == "html" && autoPreview) ->
-                CodeBlockPresentation.StreamingPlaceholder
+            normalizedLanguage == "html" && autoPreview -> CodeBlockPresentation.ProgressiveHtml
+            normalizedLanguage == "mermaid" -> CodeBlockPresentation.StreamingPlaceholder
             else -> CodeBlockPresentation.StreamingSource
         }
     }
@@ -937,8 +980,10 @@ internal fun buildStreamingSvgShellHtml(): String = """
         const parser = new DOMParser();
         let svg = null;
         let lastHeight = 0;
+        let measurePending = false;
 
         function measure() {
+          measurePending = false;
           if (!svg) return;
           const height = Math.ceil(svg.getBoundingClientRect().height);
           if (height > 0 && height !== lastHeight) {
@@ -946,8 +991,13 @@ internal fun buildStreamingSvgShellHtml(): String = """
             bridge.onContentHeight(height);
           }
         }
-        const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
-        window.addEventListener('resize', measure);
+        function scheduleMeasure() {
+          if (measurePending) return;
+          measurePending = true;
+          requestAnimationFrame(measure);
+        }
+        const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleMeasure) : null;
+        window.addEventListener('resize', scheduleMeasure);
         $INLINE_TOUCH_NEGOTIATION_JS
 
         function fadeGraphic(node) {
@@ -1026,11 +1076,120 @@ internal fun buildStreamingSvgShellHtml(): String = """
             document.body.appendChild(svg);
             if (observer) observer.observe(svg);
           }
-          measure();
+          scheduleMeasure();
         };
       })();
     </script>
     </body>
+    </html>
+""".trimIndent()
+
+internal fun buildStreamingHtmlShellHtml(): String = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>
+        html, body { margin: 0; padding: 0; background: transparent; }
+        body { display: flow-root; }
+        @keyframes rikkaHtmlFadeIn {
+          from { opacity: 0; transform: translateY(4px); }
+          to { opacity: 1; transform: none; }
+        }
+        .rikka-html-enter { animation: rikkaHtmlFadeIn 180ms ease-out both; }
+      </style>
+      <style id="rikka-streaming-styles"></style>
+      <script>
+        document.addEventListener('DOMContentLoaded', function() {
+          const bridge = window.AndroidPreviewBridge;
+          if (!bridge) return;
+          const root = document.getElementById('rikka-root');
+          const styles = document.getElementById('rikka-streaming-styles');
+          const template = document.createElement('template');
+          const enterClass = 'rikka-html-enter';
+          const animated = new WeakSet();
+          let lastStyles = '';
+          let lastBody = '';
+          let lastHeight = 0;
+          let measurePending = false;
+
+          function scheduleMeasure() {
+            if (measurePending) return;
+            measurePending = true;
+            requestAnimationFrame(function() {
+              measurePending = false;
+              const height = Math.ceil(root.getBoundingClientRect().height);
+              if (height > 0 && Math.abs(height - lastHeight) >= 2) {
+                lastHeight = height;
+                bridge.onContentHeight(height);
+              }
+            });
+          }
+          if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(scheduleMeasure).observe(root);
+          }
+          window.addEventListener('resize', scheduleMeasure);
+          $INLINE_TOUCH_NEGOTIATION_JS
+
+          root.addEventListener('animationend', function(event) {
+            if (event.animationName === 'rikkaHtmlFadeIn' && animated.delete(event.target)) {
+              event.target.classList.remove(enterClass);
+            }
+          });
+
+          function reconcileChildren(parent, incoming) {
+            while (parent.childNodes.length > incoming.childNodes.length) parent.lastChild.remove();
+            for (let i = 0; i < incoming.childNodes.length; i++) {
+              const child = parent.childNodes[i];
+              const next = incoming.childNodes[i];
+              if (child && child.nodeType === next.nodeType &&
+                  child.nodeName === next.nodeName && child.namespaceURI === next.namespaceURI) {
+                if (child.nodeType === 1) {
+                  if (animated.has(child)) next.classList.add(enterClass);
+                  for (const attr of Array.from(child.attributes)) {
+                    if (!next.hasAttributeNS(attr.namespaceURI, attr.localName)) {
+                      child.removeAttributeNS(attr.namespaceURI, attr.localName);
+                    }
+                  }
+                  for (const attr of next.attributes) {
+                    if (child.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) {
+                      child.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+                    }
+                  }
+                  reconcileChildren(child, next);
+                } else if (child.nodeValue !== next.nodeValue) {
+                  child.nodeValue = next.nodeValue;
+                }
+              } else {
+                const added = document.importNode(next, true);
+                if (added.nodeType === 1) {
+                  animated.add(added);
+                  added.classList.add(enterClass);
+                }
+                if (child) parent.replaceChild(added, child);
+                else parent.appendChild(added);
+              }
+            }
+          }
+
+          window.__updateHtml = function(stylesCss, bodyHtml) {
+            if (stylesCss !== lastStyles) {
+              styles.textContent = stylesCss;
+              lastStyles = stylesCss;
+            }
+            if (bodyHtml !== lastBody) {
+              template.innerHTML = bodyHtml;
+              reconcileChildren(root, template.content);
+              template.innerHTML = '';
+              lastBody = bodyHtml;
+            }
+            scheduleMeasure();
+          };
+        });
+      </script>
+    </head>
+    <body id="rikka-root"></body>
     </html>
 """.trimIndent()
 
@@ -1040,7 +1199,9 @@ private const val INLINE_HTML_BRIDGE_SCRIPT = """
   var bridge = window.AndroidPreviewBridge;
   if (!bridge) return;
   var lastHeight = 0;
+  var measurePending = false;
   function measure() {
+    measurePending = false;
     var body = document.body;
     if (!body) return;
     var maxBottom = 0;
@@ -1059,20 +1220,25 @@ private const val INLINE_HTML_BRIDGE_SCRIPT = """
     var padBottom = parseFloat(style.paddingBottom) || 0;
     var h = maxBottom > 0
       ? Math.ceil(maxBottom + padBottom)
-      : Math.ceil(body.scrollHeight || document.documentElement.scrollHeight || 0);
+      : Math.ceil(bodyRect.height);
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       bridge.onContentHeight(h);
     }
   }
+  function scheduleMeasure() {
+    if (measurePending) return;
+    measurePending = true;
+    requestAnimationFrame(measure);
+  }
 $INLINE_TOUCH_NEGOTIATION_JS
-  window.addEventListener('DOMContentLoaded', measure);
+  window.addEventListener('DOMContentLoaded', scheduleMeasure);
   window.addEventListener('load', function() {
-    measure();
-    setTimeout(measure, 120);
+    scheduleMeasure();
+    setTimeout(scheduleMeasure, 120);
   });
   if (typeof ResizeObserver !== 'undefined') {
-    var ro = new ResizeObserver(measure);
+    var ro = new ResizeObserver(scheduleMeasure);
     if (document.body) {
       ro.observe(document.body);
     } else {
@@ -1081,7 +1247,7 @@ $INLINE_TOUCH_NEGOTIATION_JS
       });
     }
   }
-  measure();
+  scheduleMeasure();
 })();
 </script>
 """
