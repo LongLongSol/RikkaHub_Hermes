@@ -3,21 +3,25 @@ package me.rerere.ui.webview
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Choreographer
+import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LinearProgressIndicator
@@ -35,11 +39,14 @@ private const val TAG = "WebView"
 private val mainHandler = Handler(Looper.getMainLooper())
 private val releasedWebViewClient = object : WebViewClient() {
     // A shared renderer can exit while this view is waiting for deferred destruction.
-    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean = true
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        (view as? ComposeWebView)?.release(rendererGone = true)
+        return true
+    }
 }
 
 private fun WebView?.isInactive(state: WebViewState): Boolean =
-    (this as? ComposeWebView)?.let { it.isDestroyed || it.boundState !== state } ?: true
+    (this as? ComposeWebView)?.let { it.isReleased || it.boundState !== state } ?: true
 
 private class MyWebChromeClient(
     private val state: WebViewState,
@@ -93,6 +100,15 @@ private class MyWebViewClient(private val state: WebViewState) : WebViewClient()
         state.currentUrl = url // Update current URL
     }
 
+    override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError) {
+        if (view.isInactive(state)) return
+        if (request.isForMainFrame) {
+            state.isLoading = false
+            state.loadingProgress = 0f
+        }
+        super.onReceivedError(view, request, error)
+    }
+
     override fun onPageFinished(view: WebView?, url: String?) {
         if (view.isInactive(state)) return
         super.onPageFinished(view, url)
@@ -105,17 +121,46 @@ private class MyWebViewClient(private val state: WebViewState) : WebViewClient()
     }
 }
 
+private class WebViewHost(context: Context, child: ComposeWebView) : FrameLayout(context) {
+    val webView: ComposeWebView?
+        get() = getChildAt(0) as? ComposeWebView
+
+    init {
+        addView(child, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+}
+
 private class ComposeWebView(context: Context) : WebView(context) {
     @Volatile
-    var isDestroyed: Boolean = false
+    var isReleased: Boolean = false
+        private set
 
     @Volatile
     var boundState: WebViewState? = null
     var loadedContent: WebContent? = null
     var registeredInterfaces: Map<String, Any> = emptyMap()
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        !isReleased && super.dispatchTouchEvent(event)
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (isReleased) {
+            setMeasuredDimension(0, 0)
+        } else {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        if (!isReleased) super.onLayout(changed, left, top, right, bottom)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!isReleased) super.onDraw(canvas)
+    }
+
     override fun evaluateJavascript(script: String, resultCallback: ValueCallback<String>?) {
-        if (!isDestroyed) super.evaluateJavascript(script, resultCallback)
+        if (!isReleased) super.evaluateJavascript(script, resultCallback)
     }
 
     fun detachState() {
@@ -129,34 +174,39 @@ private class ComposeWebView(context: Context) : WebView(context) {
     }
 
     fun release(rendererGone: Boolean = false) {
-        if (isDestroyed) return
-        isDestroyed = true
+        if (isReleased) return
+        isReleased = true
+        visibility = View.GONE
+        isFocusable = false
+        clearFocus()
+        setOnTouchListener(null)
+
         if (!rendererGone) {
+            webViewClient = releasedWebViewClient
             stopLoading()
             onPause()
             registeredInterfaces.keys.forEach(::removeJavascriptInterface)
             webChromeClient = null
-            webViewClient = releasedWebViewClient
         }
         registeredInterfaces = emptyMap()
-        setOnTouchListener(null)
-        if (rendererGone) {
-            boundState?.isLoading = false
-            boundState?.loadingProgress = 0f
+        boundState?.takeIf { it.webView === this }?.let { state ->
+            state.isLoading = false
+            state.loadingProgress = 0f
         }
         detachState()
         loadedContent = null
         tag = null
-        visibility = View.GONE
 
-        // Offscreen composition can still be drawing this view's RenderNode.
-        mainHandler.postDelayed({
-            runCatching {
-                (parent as? ViewGroup)?.removeView(this)
-                removeAllViews()
-                destroy()
-            }.onFailure { Log.w(TAG, "Failed to destroy released WebView", it) }
-        }, 64L)
+        // Remove only our child, outside the current Compose layout or WebView callback.
+        mainHandler.post {
+            (parent as? WebViewHost)?.removeView(this)
+            Choreographer.getInstance().postFrameCallback {
+                // The frame callback runs before traversal. Post back after the frame.
+                mainHandler.post {
+                    if (parent == null && !isAttachedToWindow) destroy()
+                }
+            }
+        }
     }
 }
 
@@ -180,15 +230,19 @@ fun WebView(
     Box(modifier = modifier) {
         AndroidView(
             factory = { context ->
-                ComposeWebView(context).apply {
-                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+                val webView = ComposeWebView(context).apply {
+                    webViewClient = releasedWebViewClient
                     onCreated(this)
+                }
+                WebViewHost(context, webView).apply {
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
                 }
             },
             modifier = Modifier.fillMaxWidth(),
-            onRelease = { it.release() },
-            update = { webView ->
-                if (webView.isDestroyed) return@AndroidView
+            onRelease = { it.webView?.release() },
+            update = { host ->
+                val webView = host.webView ?: return@AndroidView
+                if (webView.isReleased) return@AndroidView
                 if (webView.boundState !== state) {
                     val previousState = webView.boundState
                     webView.detachState()
@@ -328,10 +382,7 @@ class WebViewState(
     // --- Public Actions ---
 
     fun evaluateJavascript(script: String) {
-        val view = webView as? ComposeWebView ?: return
-        if (!view.isDestroyed) {
-            view.evaluateJavascript(script, null)
-        }
+        webView?.evaluateJavascript(script, null)
     }
 
     fun loadUrl(
