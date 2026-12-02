@@ -266,7 +266,6 @@
   <string name="code_block_expand">ขยาย</string>
   <string name="code_block_fullscreen_preview">ดูตัวอย่างแบบเต็มหน้าจอ</string>
   <string name="code_block_preview">ดูตัวอย่าง</string>
-  <string name="code_block_toggle_white_background">สลับพื้นหลังสีขาว</string>
   <string name="code_block_view_source">ดูซอร์สโค้ด</string>
   <string name="collapse_translation">ย่อคำแปล</string>
   <string name="confirm">ยืนยัน</string>
@@ -656,8 +655,8 @@
   <string name="setting_display_page_voice_listen_while_replying_title">ฟังต่อเนื่องระหว่างการตอบกลับในโหมดเสียง</string>
   <string name="setting_display_page_voice_listen_while_replying_desc">เสียงพูดระหว่างที่โมเดลกำลังตอบกลับจะถูกจัดคิวไว้และส่งหลังจากนั้น ปิดตัวเลือกนี้เพื่อหยุดไมโครโฟนชั่วคราวจนกว่าการตอบกลับจะเสร็จสิ้น (และอ่านออกเสียงแล้ว) สำหรับบทสนทนาแบบหนึ่งคำถามหนึ่งคำตอบ</string>
   <string name="setting_display_page_auto_play_tts_title">เล่น TTS อัตโนมัติหลังการสร้าง</string>
-  <string name="setting_display_page_auto_preview_svg_desc">แสดงตัวอย่างบล็อกโค้ด SVG อัตโนมัติเมื่อบล็อกโค้ดปิดแล้วหรือเมื่อสร้างคำตอบเสร็จสิ้น</string>
-  <string name="setting_display_page_auto_preview_svg_title">แสดงตัวอย่าง SVG อัตโนมัติ</string>
+  <string name="setting_display_page_auto_preview_svg_desc">แสดงตัวอย่างบล็อกโค้ด SVG และ HTML อัตโนมัติเมื่อบล็อกโค้ดปิดแล้วหรือเมื่อสร้างคำตอบเสร็จสิ้น</string>
+  <string name="setting_display_page_auto_preview_svg_title">แสดงตัวอย่าง SVG และ HTML อัตโนมัติ</string>
   <string name="setting_display_page_chat_font_family_default">ค่าเริ่มต้น</string>
   <string name="setting_display_page_chat_font_family_custom">กำหนดเอง</string>
   <string name="setting_display_page_chat_font_family_monospace">Monospace</string>
