@@ -414,6 +414,17 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Text -> {
                         // 只有正在生成的最后一段文字可能停在没写完的语法上
                         val streamingText = loading && block.index == parts.lastIndex
+                        val content = remember(part.text, assistant, role) {
+                            part.text.replaceRegexes(
+                                assistant = assistant,
+                                scope = if (role == MessageRole.USER) {
+                                    AssistantAffectScope.USER
+                                } else {
+                                    AssistantAffectScope.ASSISTANT
+                                },
+                                visual = true,
+                            )
+                        }
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 ChatMessageBubble(
@@ -426,21 +437,12 @@ private fun MessagePartsBlock(
                                         .animateContentSize(),
                                 ) {
                                     MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.USER,
-                                            visual = true,
-                                        ),
+                                        content = content,
                                         onClickCitation = handleClickCitation
                                     )
                                 }
                             } else {
                                 if (settings.displaySetting.showAssistantBubble) {
-                                    val content = part.text.replaceRegexes(
-                                        assistant = assistant,
-                                        scope = AssistantAffectScope.ASSISTANT,
-                                        visual = true,
-                                    )
                                     val splitByParagraph = settings.displaySetting.splitAssistantBubbleByParagraph
                                     // 拆成多个气泡只影响显示，消息本身还是一条
                                     val paragraphs = remember(content, splitByParagraph) {
@@ -453,14 +455,15 @@ private fun MessagePartsBlock(
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         paragraphs.fastForEachIndexed { index, paragraph ->
                                             key(index) {
+                                                val paragraphStreaming = streamingText && index == paragraphs.lastIndex
                                                 ChatMessageBubble(
                                                     role = role,
                                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                                    modifier = Modifier.animateContentSize(),
+                                                    modifier = if (paragraphStreaming) Modifier else Modifier.animateContentSize(),
                                                 ) {
                                                     MarkdownBlock(
                                                         content = paragraph,
-                                                        streaming = streamingText && index == paragraphs.lastIndex,
+                                                        streaming = paragraphStreaming,
                                                         onClickCitation = handleClickCitation,
                                                     )
                                                 }
@@ -469,15 +472,10 @@ private fun MessagePartsBlock(
                                     }
                                 } else {
                                     MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.ASSISTANT,
-                                            visual = true,
-                                        ),
+                                        content = content,
                                         streaming = streamingText,
                                         onClickCitation = handleClickCitation,
-                                        modifier = Modifier
-                                            .animateContentSize()
+                                        modifier = if (streamingText) Modifier else Modifier.animateContentSize(),
                                     )
                                 }
                             }

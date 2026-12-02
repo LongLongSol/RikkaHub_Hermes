@@ -1,6 +1,7 @@
 package me.rerere.ui.webview
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import android.view.ViewGroup.LayoutParams
@@ -44,7 +45,7 @@ internal class MyWebChromeClient(private val state: WebViewState) : WebChromeCli
                 "onConsoleMessage:  ${consoleMessage.message()}  ${consoleMessage.lineNumber()}  ${consoleMessage.sourceId()}"
             )
         }
-        return super.onConsoleMessage(consoleMessage);
+        return super.onConsoleMessage(consoleMessage)
     }
 }
 
@@ -73,26 +74,17 @@ internal class MyWebViewClient(private val state: WebViewState) : WebViewClient(
     }
 }
 
-private fun WebView.resetState(
-    interfaces: Map<String, Any>,
-    clearClients: Boolean = false,
-) {
-    stopLoading()
-    interfaces.forEach { (name, _) ->
-        removeJavascriptInterface(name)
-    }
-    if (clearClients) {
-        webChromeClient = null
-        webViewClient = WebViewClient()
-    }
-}
+private class ComposeWebView(context: Context) : WebView(context) {
+    var boundState: WebViewState? = null
+    var loadedContent: WebContent? = null
+    var registeredInterfaces: Map<String, Any> = emptyMap()
 
-private fun WebView.release(interfaces: Map<String, Any>) {
-    resetState(interfaces, clearClients = true)
-    loadUrl("about:blank")
-    clearHistory()
-    removeAllViews()
-    destroy()
+    fun detachState() {
+        boundState?.let { state ->
+            if (state.webView === this) state.webView = null
+        }
+        boundState = null
+    }
 }
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
@@ -103,78 +95,74 @@ fun WebView(
     onCreated: (WebView) -> Unit = {},
     onUpdated: (WebView) -> Unit = {},
 ) {
-    // Remember the clients based on the state
-    val webChromeClient = remember { MyWebChromeClient(state) }
-    val webViewClient = remember { MyWebViewClient(state) }
-
-    Box(
-        modifier = modifier
-    ) {
+    Box(modifier = modifier) {
         AndroidView(
             factory = { context ->
-                WebView(context).apply {
-                    layoutParams = LayoutParams(
-                        LayoutParams.MATCH_PARENT,
-                        LayoutParams.MATCH_PARENT
-                    )
-
-                    state.webView = this // Assign the WebView instance to the state
-
+                ComposeWebView(context).apply {
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
                     onCreated(this)
-
-                    settings.javaScriptEnabled = true // Enable JavaScript
-                    settings.domStorageEnabled = true
-                    settings.allowContentAccess = true
-                    settings.apply(state.settings)
-
-                    // Use the created clients
-                    this.webChromeClient = webChromeClient
-                    this.webViewClient = webViewClient
-
-                    state.interfaces.forEach { (name, obj) ->
-                        addJavascriptInterface(obj, name)
-                    }
                 }
             },
-            modifier = Modifier.fillMaxWidth(), // Make WebView fill the width
-            onReset = {
-                it.resetState(state.interfaces)
-                Log.d(TAG, "AndroidView: Resetting WebView")
-            },
-            onRelease = {
-                if (state.webView === it) {
-                    state.webView = null
-                }
-                it.release(state.interfaces)
-                Log.d(TAG, "AndroidView: Releasing WebView")
+            modifier = Modifier.fillMaxWidth(),
+            onRelease = { webView ->
+                webView.stopLoading()
+                webView.registeredInterfaces.keys.forEach(webView::removeJavascriptInterface)
+                webView.registeredInterfaces = emptyMap()
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
+                webView.setOnTouchListener(null)
+                webView.detachState()
+                webView.loadedContent = null
+                webView.tag = null
+                webView.loadUrl("about:blank")
+                webView.clearHistory()
+                webView.removeAllViews()
+                webView.destroy()
             },
             update = { webView ->
-                state.webView = webView
-                state.interfaces.forEach { (name, obj) ->
-                    webView.addJavascriptInterface(obj, name)
+                if (webView.boundState !== state) {
+                    val previousState = webView.boundState
+                    webView.detachState()
+                    webView.boundState = state
+                    state.webView = webView
+                    webView.webChromeClient = MyWebChromeClient(state)
+                    webView.webViewClient = MyWebViewClient(state)
+                    if (previousState == null || previousState.settings !== state.settings) {
+                        webView.settings.allowContentAccess = true
+                        webView.settings.domStorageEnabled = true
+                        webView.settings.apply(state.settings)
+                    }
                 }
-                Log.d(TAG, "AndroidView: Updating WebView")
-                // Ensure clients are updated if state changes (though unlikely here)
-                // webView.webChromeClient = webChromeClient
-                // webView.webViewClient = webViewClient
 
-                // Update settings that might change
-                webView.settings.javaScriptEnabled = state.javaScriptEnabled
+                val interfaces = state.interfaces
+                if (webView.registeredInterfaces !== interfaces) {
+                    for ((name, instance) in webView.registeredInterfaces) {
+                        if (interfaces[name] !== instance) webView.removeJavascriptInterface(name)
+                    }
+                    for ((name, instance) in interfaces) {
+                        if (webView.registeredInterfaces[name] !== instance) webView.addJavascriptInterface(instance, name)
+                    }
+                    webView.registeredInterfaces = interfaces
+                }
 
-                when (val content = state.content) {
+                val javaScriptEnabled = state.javaScriptEnabled
+                if (webView.settings.javaScriptEnabled != javaScriptEnabled) {
+                    webView.settings.javaScriptEnabled = javaScriptEnabled
+                }
+
+                val content = state.content
+                val forceReload = state.forceReload
+                when (content) {
                     is WebContent.Url -> {
-                        val url = content.url
-                        // Only load new URL if it's different from the current one or if the state forces reload
-                        // Also check if the webView's url is null or blank, which might happen initially
-                        val currentWebViewUrl = webView.url
-                        if (url.isNotEmpty() && (currentWebViewUrl.isNullOrBlank() || url != currentWebViewUrl || state.forceReload)) {
+                        if (content.url.isNotEmpty() && (content != webView.loadedContent || forceReload)) {
                             webView.loadUrl(content.url, content.additionalHttpHeaders)
-                            state.forceReload = false // Reset force reload flag
+                            webView.loadedContent = content
+                            state.forceReload = false
                         }
                     }
 
                     is WebContent.Data -> {
-                        if (content != state.lastLoadedData || state.forceReload) {
+                        if (content != webView.loadedContent || forceReload) {
                             webView.loadDataWithBaseURL(
                                 content.baseUrl,
                                 content.data,
@@ -182,20 +170,18 @@ fun WebView(
                                 content.encoding,
                                 content.historyUrl
                             )
-                            state.lastLoadedData = content
+                            webView.loadedContent = content
                             state.forceReload = false
                         }
+                        state.lastLoadedData = content
                     }
 
-                    WebContent.NavigatorOnly -> {
-                        // NO-OP: State changes related to navigation are handled by the methods in WebViewState
-                    }
+                    WebContent.NavigatorOnly -> Unit
                 }
                 onUpdated(webView)
             }
         )
 
-        // Loading Progress Indicator
         if (state.isLoading) {
             LinearProgressIndicator(
                 progress = { state.loadingProgress },
@@ -298,16 +284,11 @@ class WebViewState(
     }
 
     fun reload() {
-        // Set forceReload flag for URL content type to ensure `update` block reloads
-        forceReload = true
-        // Trigger recomposition/update by changing the content reference slightly,
-        // even if the URL is the same. Assigning the same Url object might not trigger update.
-        // Or simply call webView?.reload() directly.
-        webView?.reload()
-        // If content is Data, reloading might mean re-setting the data.
-        if (content is WebContent.Data) {
-            // Re-assign to trigger update block if necessary
-            content = (content as WebContent.Data).copy()
+        val view = webView
+        if (content is WebContent.Data || view == null) {
+            forceReload = true
+        } else {
+            view.reload()
         }
     }
 
@@ -333,7 +314,7 @@ fun rememberWebViewState(
     additionalHttpHeaders: Map<String, String> = emptyMap(),
     interfaces: Map<String, Any> = emptyMap(),
     settings: WebSettings.() -> Unit = {},
-) = remember(url, additionalHttpHeaders) { // Use keys for better recomposition control
+) = remember(url, additionalHttpHeaders, interfaces) {
     WebViewState(
         initialContent = WebContent.Url(url, additionalHttpHeaders),
         interfaces = interfaces,
@@ -350,7 +331,7 @@ fun rememberWebViewState(
     historyUrl: String? = null,
     interfaces: Map<String, Any> = emptyMap(),
     settings: WebSettings.() -> Unit = {},
-) = remember(data, baseUrl, encoding, mimeType, historyUrl) { // Use keys
+) = remember(data, baseUrl, encoding, mimeType, historyUrl, interfaces) {
     WebViewState(
         initialContent = WebContent.Data(data, baseUrl, encoding, mimeType, historyUrl),
         interfaces = interfaces,

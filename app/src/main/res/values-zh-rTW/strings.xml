@@ -618,7 +618,7 @@
   <string name="setting_display_page_auto_play_tts_desc">助理訊息產生完成後自動播放語音</string>
   <string name="setting_display_page_auto_play_tts_title">產生後自動播放 TTS</string>
   <string name="setting_display_page_auto_preview_svg_desc">SVG 或 HTML 程式碼區塊閉合或回覆結束後自動算繪預覽。</string>
-  <string name="setting_display_page_auto_preview_svg_title">自動預覽 SVG 與 HTML</string>
+  <string name="setting_display_page_auto_preview_svg_title">啟用 SVG 與 HTML 自動算繪</string>
   <string name="setting_display_page_chat_font_family_default">預設</string>
   <string name="setting_display_page_chat_font_family_monospace">等寬字體</string>
   <string name="setting_display_page_chat_font_family_serif">Serif</string>
@@ -658,8 +658,6 @@
   <string name="setting_display_page_show_line_numbers_title">顯示行號</string>
   <string name="setting_display_page_show_message_jumper_desc">在捲動聊天列表時，在右側顯示快速跳轉按鈕</string>
   <string name="setting_display_page_show_message_jumper_title">消息導航按鈕</string>
-  <string name="setting_display_page_show_quick_scroll_buttons_desc">在聊天介面右側顯示快速跳轉與上下捲動按鈕</string>
-  <string name="setting_display_page_show_quick_scroll_buttons_title">顯示快捷捲動按鈕</string>
   <string name="setting_display_page_show_model_name_desc">是否在聊天消息中顯示模型名稱</string>
   <string name="setting_display_page_show_model_name_title">顯示模型名稱</string>
   <string name="setting_display_page_show_thinking_content_desc">是否在生成時預設展開並顯示思考過程</string>
@@ -1940,4 +1938,8 @@
   <string name="setting_display_page_chat_scroll_mode_desc">讓您的訊息保持在頂端，或隨回覆一起捲動</string>
   <string name="setting_display_page_chat_scroll_mode_pin">釘選我的訊息</string>
   <string name="setting_display_page_chat_scroll_mode_follow">跟隨回覆</string>
+  <string name="setting_display_page_compact_preview_border_title">啟用嵌入式無邊框</string>
+  <string name="setting_display_page_compact_preview_border_desc">SVG、HTML 和 Mermaid 預覽不顯示卡片邊框和工具列，Markdown 表格不顯示外框。</string>
+  <string name="assistant_page_local_tools_phone_use_service_stopped">無障礙服務已被系統停止，但系統設定仍顯示為開啟（部分手機在從最近使用的應用程式中滑掉此應用程式後會發生這種情況）。請關閉再開啟此開關以進入設定，接著在設定中關閉再開啟「RikkaHub Phone Use」。在最近使用的應用程式中鎖定 RikkaHub 並允許自動啟動，可避免再次發生。</string>
+  <string name="assistant_page_local_tools_phone_use_restart_service">請在無障礙設定中關閉再開啟「RikkaHub Phone Use」</string>
 </resources>

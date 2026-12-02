@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import me.rerere.bettertext.markdown.MarkdownBlock
+import me.rerere.bettertext.markdown.MarkdownStreamParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -26,6 +28,79 @@ class CodeBlockPreviewTest {
         assertFalse(shouldAutoPreviewCodeBlock("svg", autoPreviewSvg = false, completeCodeBlock = true))
         assertFalse(shouldAutoPreviewCodeBlock("html", autoPreviewSvg = false, completeCodeBlock = true))
         assertFalse(shouldAutoPreviewCodeBlock("kotlin", autoPreviewSvg = true, completeCodeBlock = true))
+    }
+
+    @Test
+    fun `compact borders change preview layout for SVG HTML and Mermaid`() {
+        for (language in listOf("svg", "html", "mermaid")) {
+            assertEquals(
+                CodeBlockPresentation.InlinePreview,
+                codeBlockPresentation(
+                    language,
+                    completeCodeBlock = true,
+                    autoPreviewSvg = true,
+                    compactPreviewBorder = true
+                ),
+            )
+            assertEquals(
+                CodeBlockPresentation.CardPreview,
+                codeBlockPresentation(
+                    language,
+                    completeCodeBlock = true,
+                    autoPreviewSvg = true,
+                    compactPreviewBorder = false
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `unclosed streaming fences stay in source mode even when preview was selected manually`() {
+        for (language in listOf("svg", "html", "mermaid")) {
+            val parser = MarkdownStreamParser()
+            val text = "```$language\npreview content"
+            val openBlock = parser.parse(text, true).blocks.single() as MarkdownBlock.CodeBlock
+            assertFalse(openBlock.closed)
+
+            for (compact in listOf(true, false)) {
+                assertEquals(
+                    CodeBlockPresentation.StreamingSource,
+                    codeBlockPresentation(
+                        language,
+                        completeCodeBlock = isCodeBlockComplete(fenceClosed = openBlock.closed, streaming = true),
+                        autoPreviewSvg = true,
+                        compactPreviewBorder = compact,
+                        manualPreviewMode = true,
+                    ),
+                )
+            }
+
+            val closedBlock = parser.parse("$text\n```", true).blocks.single() as MarkdownBlock.CodeBlock
+            assertTrue(closedBlock.closed)
+        }
+    }
+
+    @Test
+    fun `manual preview and Mermaid work with SVG and HTML auto preview disabled`() {
+        assertEquals(
+            CodeBlockPresentation.CardPreview,
+            codeBlockPresentation(
+                "svg",
+                completeCodeBlock = true,
+                autoPreviewSvg = false,
+                compactPreviewBorder = false,
+                manualPreviewMode = true,
+            ),
+        )
+        assertEquals(
+            CodeBlockPresentation.InlinePreview,
+            codeBlockPresentation(
+                "mermaid",
+                completeCodeBlock = true,
+                autoPreviewSvg = false,
+                compactPreviewBorder = true
+            ),
+        )
     }
 
     @Test

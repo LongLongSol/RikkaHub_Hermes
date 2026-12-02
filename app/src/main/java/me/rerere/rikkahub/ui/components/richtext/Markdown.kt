@@ -120,8 +120,10 @@ fun MarkdownBlock(
     streaming: Boolean = false,
     onClickCitation: (String) -> Unit = {}
 ) {
-    val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
-    val enableQuoteHighlight = LocalSettings.current.displaySetting.enableQuoteHighlight
+    val displaySetting = LocalSettings.current.displaySetting
+    val enableLatexRendering = displaySetting.enableLatexRendering
+    val enableQuoteHighlight = displaySetting.enableQuoteHighlight
+    val compactPreviewBorder = displaySetting.enableCompactPreviewBorder
     val fontSize = LocalTextStyle.current.merge(style).fontSize
     val density = LocalDensity.current
     val quoteColor = MaterialTheme.colorScheme.tertiary
@@ -140,7 +142,7 @@ fun MarkdownBlock(
 
     val currentOnClickCitation by rememberUpdatedState(onClickCitation)
     val currentStreaming by rememberUpdatedState(streaming)
-    val components = remember(enableLatexRendering) {
+    val components = remember(enableLatexRendering, compactPreviewBorder) {
         MarkdownComponents(
             codeBlock = { block ->
                 HighlightCodeBlock(
@@ -168,10 +170,11 @@ fun MarkdownBlock(
                 null
             },
             table = { table ->
-                MaterialMarkdownDefaults.Table(
-                    table = table,
-                    outerBorder = null,
-                )
+                if (compactPreviewBorder) {
+                    MaterialMarkdownDefaults.Table(table = table, outerBorder = null)
+                } else {
+                    MaterialMarkdownDefaults.Table(table = table)
+                }
             },
             details = MaterialMarkdownDefaults.components.details,
             inlineMath = if (enableLatexRendering) {
@@ -182,9 +185,13 @@ fun MarkdownBlock(
             inlineLink = { link -> citationWidget(link) { currentOnClickCitation(it) } },
             inlineCodePrefix = { code -> parseColorCode(code)?.let(::ColorSwatch) },
             textDecorations = { text ->
-                TEXT_COLOR.findAll(text).mapNotNull { match ->
-                    parseColorCode(match.value)?.let { InlineDecoration(match.range.first, ColorSwatch(it)) }
-                }.toList()
+                if ('#' in text || "rgb" in text) {
+                    TEXT_COLOR.findAll(text).mapNotNull { match ->
+                        parseColorCode(match.value)?.let { InlineDecoration(match.range.first, ColorSwatch(it)) }
+                    }.toList()
+                } else {
+                    emptyList()
+                }
             },
         )
     }

@@ -32,6 +32,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -106,30 +107,48 @@ fun HighlightCodeBlock(
     ),
     isStreaming: Boolean = !completeCodeBlock,
 ) {
-    val darkMode = LocalDarkMode.current
-    val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
-    val scrollState = rememberScrollState()
+    val settings = LocalSettings.current.displaySetting
+    val complete = isCodeBlockComplete(completeCodeBlock, isStreaming)
+    val normalizedLanguage = remember(language) { language.lowercase() }
+    val manualPreviewMode = if (complete) {
+        remember(code, normalizedLanguage) { mutableStateOf<Boolean?>(null) }
+    } else {
+        null
+    }
+    val presentation = codeBlockPresentation(
+        normalizedLanguage = normalizedLanguage,
+        completeCodeBlock = complete,
+        autoPreviewSvg = settings.autoPreviewSvg,
+        compactPreviewBorder = settings.enableCompactPreviewBorder,
+        manualPreviewMode = manualPreviewMode?.value,
+    )
+    if (presentation == CodeBlockPresentation.StreamingSource) {
+        val sourceModifier = if (settings.codeBlockAutoWrap) {
+            modifier
+        } else {
+            modifier.horizontalScroll(rememberScrollState())
+        }
+        val source = remember(code) { AnnotatedString(code) }
+        SelectableContent {
+            BetterText(
+                text = source,
+                modifier = sourceModifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                style = codeTextStyle(LocalTextStyle.current.merge(style)),
+            )
+        }
+        return
+    }
+
+    if (presentation == CodeBlockPresentation.InlinePreview) {
+        CodeBlockPreviewContent(code, normalizedLanguage, modifier.fillMaxWidth())
+        return
+    }
+
+    val canInlinePreview = normalizedLanguage in PREVIEWABLE_LANGUAGES
     val clipboardManager = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
     val context = LocalContext.current
-    val settings = LocalSettings.current
-    val normalizedLanguage = remember(language) { language.lowercase() }
-    val previewComplete = isCodeBlockComplete(completeCodeBlock, isStreaming)
-    val canInlinePreview = previewComplete && normalizedLanguage in PREVIEWABLE_LANGUAGES
-    var manualPreviewMode by remember(code, normalizedLanguage) { mutableStateOf<Boolean?>(null) }
-    val previewMode = manualPreviewMode ?: shouldAutoPreviewCodeBlock(
-        normalizedLanguage = normalizedLanguage,
-        autoPreviewSvg = settings.displaySetting.autoPreviewSvg,
-        completeCodeBlock = previewComplete,
-    )
-
-    var isExpanded by remember(settings.displaySetting.codeBlockAutoCollapse) {
-        mutableStateOf(!settings.displaySetting.codeBlockAutoCollapse)
-    }
-    val autoWrap = settings.displaySetting.codeBlockAutoWrap
-    val showLineNumbers = settings.displaySetting.showLineNumbers
-
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
@@ -182,23 +201,7 @@ fun HighlightCodeBlock(
         navController.navigate(Screen.WebView(contentId = contentId))
     }
 
-    if (canInlinePreview && previewMode) {
-        CodeBlockPreview(
-            code = code,
-            language = normalizedLanguage,
-            modifier = modifier.fillMaxWidth(),
-        )
-        return
-    }
-
-    if (previewComplete && normalizedLanguage == "mermaid") {
-        Mermaid(
-            code = code,
-            modifier = modifier.fillMaxWidth(),
-        )
-        return
-    }
-
+    val previewMode = presentation == CodeBlockPresentation.CardPreview
     Column(
         modifier = modifier
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
@@ -221,78 +224,109 @@ fun HighlightCodeBlock(
                 previewMode = previewMode,
                 canInlinePreview = canInlinePreview,
                 onTogglePreviewMode = {
-                    manualPreviewMode = !previewMode
+                    manualPreviewMode?.value = !previewMode
                 },
             )
         }
-        Column(
-            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
-        ) {
-            val textStyle = LocalTextStyle.current.merge(style)
-            val codeLines = remember(code) { code.lines() }
-            val collapsedCode = remember(codeLines) { codeLines.take(COLLAPSE_LINES).joinToString("\n") }
-            val displayCode = if (isExpanded) code else collapsedCode
-            val displayLines = remember(displayCode) { displayCode.lines() }
+        if (previewMode) {
+            CodeBlockPreviewContent(code, normalizedLanguage, Modifier.fillMaxWidth())
+        } else {
+            CodeBlockSource(
+                code = code,
+                language = language,
+                style = style,
+                autoWrap = settings.codeBlockAutoWrap,
+                showLineNumbers = settings.showLineNumbers,
+                autoCollapse = settings.codeBlockAutoCollapse,
+            )
+        }
+    }
+}
 
-            // 如果显示行号且自动换行，需要逐行渲染以保持对齐
-            when {
-                showLineNumbers && autoWrap -> {
-                            CodeBlockWithLineNumbersWrapped(
-                                displayLines = displayLines,
-                                language = language,
-                                textStyle = textStyle,
-                                colorPalette = colorPalette,
-                            )
-                        }
-                        else -> {
-                            CodeBlockDefault(
-                                displayCode = displayCode,
-                                displayLines = displayLines,
-                                language = language,
-                                textStyle = textStyle,
-                                colorPalette = colorPalette,
-                                autoWrap = autoWrap,
-                                showLineNumbers = showLineNumbers,
-                                scrollState = scrollState,
-                            )
-                        }
-                    }
+@Composable
+private fun CodeBlockPreviewContent(code: String, language: String, modifier: Modifier) {
+    if (language == "mermaid") {
+        Mermaid(code = code, modifier = modifier)
+    } else {
+        CodeBlockPreview(code = code, language = language, modifier = modifier)
+    }
+}
 
-                    Spacer(Modifier.height(4.dp))
-                    // 代码折叠按钮
-                    if (settings.displaySetting.codeBlockAutoCollapse && codeLines.size > COLLAPSE_LINES) {
-                        Box(
-                            modifier = Modifier
-                                .onClick {
-                                    isExpanded = !isExpanded
-                                }
-                                .fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = if (isExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                    modifier = Modifier.size(textStyle.fontSize.toDp())
-                                )
-                                Text(
-                                    text = if (isExpanded) {
-                                        stringResource(id = R.string.code_block_collapse)
-                                    } else {
-                                        stringResource(id = R.string.code_block_expand)
-                                    },
-                                    fontSize = textStyle.fontSize,
-                                    lineHeight = textStyle.lineHeight,
-                                )
-                            }
-                        }
-                    }
+@Composable
+private fun CodeBlockSource(
+    code: String,
+    language: String,
+    style: TextStyle?,
+    autoWrap: Boolean,
+    showLineNumbers: Boolean,
+    autoCollapse: Boolean,
+) {
+    val colorPalette = if (LocalDarkMode.current) AtomOneDarkPalette else AtomOneLightPalette
+    val scrollState = rememberScrollState()
+    var isExpanded by remember(autoCollapse) { mutableStateOf(!autoCollapse) }
+    val textStyle = LocalTextStyle.current.merge(style)
+    val leadingLines = remember(code, autoCollapse) {
+        if (autoCollapse) code.lineSequence().take(COLLAPSE_LINES + 1).toList() else emptyList()
+    }
+    val canCollapse = leadingLines.size > COLLAPSE_LINES
+    val displayCode = if (!isExpanded && canCollapse) {
+        remember(leadingLines) { leadingLines.take(COLLAPSE_LINES).joinToString("\n") }
+    } else {
+        code
+    }
+    val displayLines = remember(displayCode, showLineNumbers) {
+        if (showLineNumbers) displayCode.lines() else emptyList()
+    }
+
+    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        if (showLineNumbers && autoWrap) {
+            CodeBlockWithLineNumbersWrapped(
+                displayLines = displayLines,
+                language = language,
+                textStyle = textStyle,
+                colorPalette = colorPalette,
+            )
+        } else {
+            CodeBlockDefault(
+                displayCode = displayCode,
+                displayLines = displayLines,
+                language = language,
+                textStyle = textStyle,
+                colorPalette = colorPalette,
+                autoWrap = autoWrap,
+                showLineNumbers = showLineNumbers,
+                scrollState = scrollState,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        if (canCollapse) {
+            Box(
+                modifier = Modifier
+                    .onClick { isExpanded = !isExpanded }
+                    .fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = if (isExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.size(textStyle.fontSize.toDp()),
+                    )
+                    Text(
+                        text = stringResource(
+                            if (isExpanded) R.string.code_block_collapse else R.string.code_block_expand
+                        ),
+                        fontSize = textStyle.fontSize,
+                        lineHeight = textStyle.lineHeight,
+                    )
+                }
+            }
         }
     }
 }
@@ -493,113 +527,117 @@ private fun CodeBlockPreview(
     language: String,
     modifier: Modifier = Modifier,
 ) {
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
-    val currentMaxPreviewHeightInt by rememberUpdatedState(maxPreviewHeightDp.value.toInt().coerceAtLeast(120))
     val content = remember(code, language) {
         buildCodePreviewHtml(code = code, language = language, inline = true)
     }
     val svgAspectRatio = remember(code, language) {
-        if (language == "svg") estimateSvgAspectRatio(code) else null
+        if (language == "svg") estimateSvgAspectRatio(code)?.takeIf { it.isFinite() && it > 0f } else null
     }
+    var measuredHeight by remember(content) { mutableStateOf<Int?>(null) }
+    val bridge = remember(content) {
+        InlinePreviewBridge { measuredHeight = it.coerceAtLeast(24) }
+    }
+    val currentBridge by rememberUpdatedState(bridge)
+    DisposableEffect(bridge) {
+        onDispose { bridge.dispose() }
+    }
+    val state = rememberWebViewState(
+        data = content,
+        baseUrl = "https://rikkahub.local",
+        mimeType = "text/html",
+        interfaces = remember(bridge) { mapOf("AndroidPreviewBridge" to bridge) },
+        settings = {
+            builtInZoomControls = false
+            displayZoomControls = false
+            useWideViewPort = true
+            loadWithOverviewMode = true
+        },
+    )
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val initialHeightDp = remember(maxWidth, svgAspectRatio, language, maxPreviewHeightDp) {
-            if (language == "svg" && svgAspectRatio != null && maxWidth > 0.dp) {
-                (maxWidth / svgAspectRatio).coerceIn(24.dp, maxPreviewHeightDp)
-            } else {
-                120.dp.coerceAtMost(maxPreviewHeightDp)
-            }
+        val initialHeight = if (svgAspectRatio != null && maxWidth > 0.dp) {
+            (maxWidth / svgAspectRatio).coerceAtLeast(24.dp)
+        } else {
+            120.dp
         }
-        var contentHeightDp by remember(code, language, initialHeightDp) {
-            mutableStateOf(initialHeightDp)
-        }
-        var webViewRef by remember(code, language) {
-            mutableStateOf<WeakReference<android.webkit.WebView>?>(null)
-        }
-        val bridge = remember(code, language) {
-            InlinePreviewBridge(
-                onContentHeight = { heightCssPx ->
-                    val clamped = heightCssPx.coerceIn(24, currentMaxPreviewHeightInt)
-                    mainHandler.post {
-                        contentHeightDp = clamped.dp
-                    }
-                },
-                onInteractiveTouch = { interactive ->
-                    if (interactive) {
-                        mainHandler.post {
-                            webViewRef?.get()?.parent?.requestDisallowInterceptTouchEvent(true)
-                        }
-                    }
-                },
-            )
-        }
-        val state = rememberWebViewState(
-            data = content,
-            baseUrl = "https://rikkahub.local",
-            mimeType = "text/html",
-            interfaces = mapOf(
-                "AndroidPreviewBridge" to bridge
-            ),
-            settings = {
-                builtInZoomControls = false
-                displayZoomControls = false
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
-        )
-
         WebView(
             state = state,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(contentHeightDp.coerceAtMost(maxPreviewHeightDp)),
+                .height((measuredHeight?.dp ?: initialHeight).coerceAtMost(maxPreviewHeightDp)),
             onCreated = { webView ->
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                webViewRef = WeakReference(webView)
                 webView.setOnTouchListener { v, event ->
                     when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            bridge.isInteractiveTouch = false
-                        }
+                        MotionEvent.ACTION_DOWN -> currentBridge.isInteractiveTouch = false
                         MotionEvent.ACTION_MOVE -> {
-                            if (bridge.isInteractiveTouch) {
+                            if (currentBridge.isInteractiveTouch) {
                                 v.parent?.requestDisallowInterceptTouchEvent(true)
                             }
                         }
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            bridge.isInteractiveTouch = false
+                            currentBridge.isInteractiveTouch = false
                             v.parent?.requestDisallowInterceptTouchEvent(false)
                         }
                     }
                     false
                 }
             },
-            onUpdated = { webView ->
-                webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                webViewRef = WeakReference(webView)
-            },
+            onUpdated = bridge::attach,
         )
     }
 }
 
-private class InlinePreviewBridge(
-    private val onContentHeight: (Int) -> Unit,
-    private val onInteractiveTouch: (Boolean) -> Unit,
-) {
+private class InlinePreviewBridge(private val onContentHeight: (Int) -> Unit) {
+    private val callbacks = PreviewCallbacks()
+    private var webViewRef: WeakReference<android.webkit.WebView>? = null
+
     @Volatile
     @JvmField
     var isInteractiveTouch: Boolean = false
 
+    fun attach(view: android.webkit.WebView) {
+        if (webViewRef?.get() !== view) webViewRef = WeakReference(view)
+    }
+
+    fun dispose() {
+        callbacks.dispose()
+        webViewRef = null
+    }
+
     @JavascriptInterface
     fun onContentHeight(heightCssPx: Int) {
-        onContentHeight.invoke(heightCssPx)
+        callbacks.post { onContentHeight.invoke(heightCssPx) }
     }
 
     @JavascriptInterface
     fun setInteractiveTouch(interactive: Boolean) {
         isInteractiveTouch = interactive
-        onInteractiveTouch.invoke(interactive)
+        if (interactive) {
+            callbacks.post {
+                if (isInteractiveTouch) {
+                    webViewRef?.get()?.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+        }
+    }
+}
+
+internal class PreviewCallbacks {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var disposed = false
+
+    // A JavaScript call can race with disposal on the main thread.
+    @Synchronized
+    fun post(callback: () -> Unit) {
+        if (!disposed) mainHandler.post { callback() }
+    }
+
+    @Synchronized
+    fun dispose() {
+        disposed = true
+        mainHandler.removeCallbacksAndMessages(null)
     }
 }
 
@@ -632,6 +670,30 @@ internal fun shouldAutoPreviewCodeBlock(
     autoPreviewSvg: Boolean,
     completeCodeBlock: Boolean,
 ): Boolean = normalizedLanguage in PREVIEWABLE_LANGUAGES && autoPreviewSvg && completeCodeBlock
+
+internal enum class CodeBlockPresentation {
+    StreamingSource,
+    Source,
+    InlinePreview,
+    CardPreview,
+}
+
+internal fun codeBlockPresentation(
+    normalizedLanguage: String,
+    completeCodeBlock: Boolean,
+    autoPreviewSvg: Boolean,
+    compactPreviewBorder: Boolean,
+    manualPreviewMode: Boolean? = null,
+): CodeBlockPresentation {
+    if (!completeCodeBlock) return CodeBlockPresentation.StreamingSource
+    val preview = normalizedLanguage == "mermaid" ||
+        shouldAutoPreviewCodeBlock(normalizedLanguage, manualPreviewMode ?: autoPreviewSvg, completeCodeBlock)
+    return when {
+        !preview -> CodeBlockPresentation.Source
+        compactPreviewBorder -> CodeBlockPresentation.InlinePreview
+        else -> CodeBlockPresentation.CardPreview
+    }
+}
 
 private const val INLINE_TOUCH_NEGOTIATION_JS = """
   function isInteractiveTarget(startNode) {

@@ -1,13 +1,12 @@
 package me.rerere.rikkahub.ui.components.richtext
 
-import android.os.Handler
-import android.os.Looper
 import android.webkit.JavascriptInterface
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -15,7 +14,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
-import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.escapeHtml
 import me.rerere.rikkahub.utils.toCssHex
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
@@ -29,30 +27,14 @@ fun Mermaid(
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val darkMode = LocalDarkMode.current
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
-    val maxPreviewHeightInt = maxPreviewHeightDp.value.toInt().coerceAtLeast(120)
-    var contentHeightDp by remember(code, colorScheme, darkMode) {
-        mutableStateOf(120.dp.coerceAtMost(maxPreviewHeightDp))
+    val html = remember(code, colorScheme) { buildMermaidHtml(code, colorScheme) }
+    var contentHeightDp by remember(html) { mutableStateOf(120.dp) }
+    val jsInterface = remember(html) {
+        MermaidInterface { contentHeightDp = it.coerceAtLeast(24).dp }
     }
-
-    val jsInterface = remember(code, colorScheme, darkMode, maxPreviewHeightInt) {
-        MermaidInterface(
-            onContentHeight = { heightCssPx ->
-                val clamped = heightCssPx.coerceIn(24, maxPreviewHeightInt)
-                mainHandler.post {
-                    contentHeightDp = clamped.dp
-                }
-            }
-        )
-    }
-
-    val html = remember(code, colorScheme, darkMode) {
-        buildMermaidHtml(
-            code = code,
-            colorScheme = colorScheme,
-        )
+    DisposableEffect(jsInterface) {
+        onDispose { jsInterface.dispose() }
     }
 
     val webViewState = rememberWebViewState(
@@ -60,9 +42,7 @@ fun Mermaid(
         baseUrl = WEB_VIEW_BASE_URL,
         mimeType = "text/html",
         encoding = "UTF-8",
-        interfaces = mapOf(
-            "AndroidInterface" to jsInterface
-        ),
+        interfaces = remember(jsInterface) { mapOf("AndroidInterface" to jsInterface) },
         settings = {
             builtInZoomControls = false
             displayZoomControls = false
@@ -77,16 +57,21 @@ fun Mermaid(
             .fillMaxWidth()
             .height(contentHeightDp.coerceAtMost(maxPreviewHeightDp)),
         onCreated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
-        onUpdated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
     )
 }
 
 private class MermaidInterface(
     private val onContentHeight: (Int) -> Unit
 ) {
+    private val callbacks = PreviewCallbacks()
+
+    fun dispose() {
+        callbacks.dispose()
+    }
+
     @JavascriptInterface
     fun onContentHeight(heightCssPx: Int) {
-        onContentHeight.invoke(heightCssPx)
+        callbacks.post { onContentHeight.invoke(heightCssPx) }
     }
 }
 
