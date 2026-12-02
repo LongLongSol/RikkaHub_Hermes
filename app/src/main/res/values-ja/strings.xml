@@ -293,7 +293,6 @@
   <string name="code_block_expand">展開</string>
   <string name="code_block_fullscreen_preview">全画面プレビュー</string>
   <string name="code_block_preview">プレビュー</string>
-  <string name="code_block_toggle_white_background">白背景を切り替え</string>
   <string name="code_block_view_source">ソースコードを表示</string>
   <string name="collapse_translation">翻訳を折りたたむ</string>
   <string name="confirm">確認</string>
@@ -618,8 +617,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">思考を自動折りたたむ</string>
   <string name="setting_display_page_auto_play_tts_desc">アシスタントのメッセージ生成完了後にTTSを自動再生</string>
   <string name="setting_display_page_auto_play_tts_title">生成後にTTSを自動再生</string>
-  <string name="setting_display_page_auto_preview_svg_desc">コードブロックが閉じたとき、または応答の生成完了時に SVG を自動でプレビューします。</string>
-  <string name="setting_display_page_auto_preview_svg_title">SVG を自動プレビュー</string>
+  <string name="setting_display_page_auto_preview_svg_desc">コードブロックが閉じたとき、または応答の生成完了時に SVG と HTML を自動でプレビューします。</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG・HTML を自動プレビュー</string>
   <string name="setting_display_page_chat_font_family_default">デフォルト</string>
   <string name="setting_display_page_chat_font_family_monospace">等幅</string>
   <string name="setting_display_page_chat_font_family_serif">明朝体</string>

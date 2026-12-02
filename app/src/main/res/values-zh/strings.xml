@@ -296,7 +296,6 @@
   <string name="code_block_expand">展开</string>
   <string name="code_block_fullscreen_preview">全屏预览</string>
   <string name="code_block_preview">预览</string>
-  <string name="code_block_toggle_white_background">切换白色背景</string>
   <string name="code_block_view_source">查看源代码</string>
   <string name="collapse_translation">折叠翻译</string>
   <string name="confirm">确认</string>
@@ -651,8 +650,8 @@
   <string name="setting_display_page_voice_listen_while_replying_title">语音模式回复时继续聆听</string>
   <string name="setting_display_page_voice_listen_while_replying_desc">模型回复期间说的话会加入队列，回复结束后自动发送。关闭后，回复（及朗读）结束前麦克风保持关闭，适合一问一答的对话</string>
   <string name="setting_display_page_auto_play_tts_title">生成后自动播放TTS</string>
-  <string name="setting_display_page_auto_preview_svg_desc">SVG 代码块闭合或回复结束后自动显示预览。</string>
-  <string name="setting_display_page_auto_preview_svg_title">自动预览 SVG</string>
+  <string name="setting_display_page_auto_preview_svg_desc">SVG 或 HTML 代码块闭合或回复结束后自动渲染预览。</string>
+  <string name="setting_display_page_auto_preview_svg_title">自动预览 SVG 和 HTML</string>
   <string name="setting_display_page_chat_font_family_default">默认</string>
   <string name="setting_display_page_chat_font_family_custom">自定义</string>
   <string name="setting_display_page_chat_font_family_monospace">等宽字体</string>

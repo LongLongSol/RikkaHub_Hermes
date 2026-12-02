@@ -293,7 +293,6 @@
   <string name="code_block_expand">展開</string>
   <string name="code_block_fullscreen_preview">全螢幕預覽</string>
   <string name="code_block_preview">預覽</string>
-  <string name="code_block_toggle_white_background">切換白色背景</string>
   <string name="code_block_view_source">檢視原始碼</string>
   <string name="collapse_translation">收合翻譯</string>
   <string name="confirm">確認</string>
@@ -618,8 +617,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">自動折疊思考</string>
   <string name="setting_display_page_auto_play_tts_desc">助理訊息產生完成後自動播放語音</string>
   <string name="setting_display_page_auto_play_tts_title">產生後自動播放 TTS</string>
-  <string name="setting_display_page_auto_preview_svg_desc">SVG 程式碼區塊閉合或回覆結束後自動顯示預覽。</string>
-  <string name="setting_display_page_auto_preview_svg_title">自動預覽 SVG</string>
+  <string name="setting_display_page_auto_preview_svg_desc">SVG 或 HTML 程式碼區塊閉合或回覆結束後自動算繪預覽。</string>
+  <string name="setting_display_page_auto_preview_svg_title">自動預覽 SVG 與 HTML</string>
   <string name="setting_display_page_chat_font_family_default">預設</string>
   <string name="setting_display_page_chat_font_family_monospace">等寬字體</string>
   <string name="setting_display_page_chat_font_family_serif">Serif</string>
