@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.webkit.ConsoleMessage
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -27,17 +29,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 private const val TAG = "WebView"
 
-internal class MyWebChromeClient(private val state: WebViewState) : WebChromeClient() {
+private fun WebView?.isInactive(state: WebViewState): Boolean =
+    (this as? ComposeWebView)?.let { it.isDestroyed || it.boundState !== state } ?: true
+
+private class MyWebChromeClient(
+    private val state: WebViewState,
+    private val webView: WebView,
+) : WebChromeClient() {
     override fun onProgressChanged(view: WebView?, newProgress: Int) {
+        if (view.isInactive(state)) return
         state.loadingProgress = newProgress / 100f
     }
 
     override fun onReceivedTitle(view: WebView?, title: String?) {
+        if (view.isInactive(state)) return
         super.onReceivedTitle(view, title)
         state.pageTitle = title
     }
 
     override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+        if (webView.isInactive(state)) return false
         state.pushConsoleMessage(consoleMessage)
         if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR || consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.WARNING) {
             Log.e(
@@ -49,43 +60,67 @@ internal class MyWebChromeClient(private val state: WebViewState) : WebChromeCli
     }
 }
 
-internal class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
+private class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
     override fun shouldInterceptRequest(
         view: WebView,
         request: WebResourceRequest
     ): WebResourceResponse? {
+        if (view.isInactive(state)) return null
         return WebViewLocalAssets.intercept(view.context.applicationContext, request.url)
             ?: super.shouldInterceptRequest(view, request)
     }
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        if (view.isInactive(state)) return
         super.onPageStarted(view, url, favicon)
+        state.isPageFinished = false
         state.isLoading = true
         state.currentUrl = url // Update current URL
     }
 
     override fun onPageFinished(view: WebView?, url: String?) {
+        if (view.isInactive(state)) return
         super.onPageFinished(view, url)
         state.isLoading = false
         state.loadingProgress = 0f // Reset progress when finished
         state.pageTitle = view?.title // Update title
         state.canGoBack = view?.canGoBack() == true
         state.canGoForward = view?.canGoForward() == true
+        state.isPageFinished = true
     }
 }
 
 private class ComposeWebView(context: Context) : WebView(context) {
+    @Volatile
+    var isDestroyed: Boolean = false
+
+    @Volatile
     var boundState: WebViewState? = null
     var loadedContent: WebContent? = null
     var registeredInterfaces: Map<String, Any> = emptyMap()
 
+    override fun evaluateJavascript(script: String, resultCallback: ValueCallback<String>?) {
+        if (!isDestroyed) super.evaluateJavascript(script, resultCallback)
+    }
+
     fun detachState() {
         boundState?.let { state ->
-            if (state.webView === this) state.webView = null
+            if (state.webView === this) {
+                state.webView = null
+                state.isPageFinished = false
+            }
         }
         boundState = null
     }
 }
+
+@Composable
+fun WebView(
+    state: WebViewState,
+    modifier: Modifier = Modifier,
+    onCreated: (WebView) -> Unit = {},
+    onUpdated: (WebView) -> Unit = {},
+) = WebView(state, modifier, onCreated, showLoadingIndicator = true, onUpdated = onUpdated)
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
@@ -93,6 +128,7 @@ fun WebView(
     state: WebViewState,
     modifier: Modifier = Modifier,
     onCreated: (WebView) -> Unit = {},
+    showLoadingIndicator: Boolean = true,
     onUpdated: (WebView) -> Unit = {},
 ) {
     Box(modifier = modifier) {
@@ -105,7 +141,10 @@ fun WebView(
             },
             modifier = Modifier.fillMaxWidth(),
             onRelease = { webView ->
+                if (webView.isDestroyed) return@AndroidView
+                webView.isDestroyed = true
                 webView.stopLoading()
+                webView.onPause()
                 webView.registeredInterfaces.keys.forEach(webView::removeJavascriptInterface)
                 webView.registeredInterfaces = emptyMap()
                 webView.webChromeClient = null
@@ -114,8 +153,8 @@ fun WebView(
                 webView.detachState()
                 webView.loadedContent = null
                 webView.tag = null
-                webView.loadUrl("about:blank")
-                webView.clearHistory()
+                // WebView must be removed from the view hierarchy before synchronous destruction.
+                (webView.parent as? ViewGroup)?.removeView(webView)
                 webView.removeAllViews()
                 webView.destroy()
             },
@@ -125,7 +164,7 @@ fun WebView(
                     webView.detachState()
                     webView.boundState = state
                     state.webView = webView
-                    webView.webChromeClient = MyWebChromeClient(state)
+                    webView.webChromeClient = MyWebChromeClient(state, webView)
                     webView.webViewClient = MyWebViewClient(state)
                     if (previousState == null || previousState.settings !== state.settings) {
                         webView.settings.allowContentAccess = true
@@ -155,6 +194,7 @@ fun WebView(
                 when (content) {
                     is WebContent.Url -> {
                         if (content.url.isNotEmpty() && (content != webView.loadedContent || forceReload)) {
+                            state.isPageFinished = false
                             webView.loadUrl(content.url, content.additionalHttpHeaders)
                             webView.loadedContent = content
                             state.forceReload = false
@@ -163,6 +203,7 @@ fun WebView(
 
                     is WebContent.Data -> {
                         if (content != webView.loadedContent || forceReload) {
+                            state.isPageFinished = false
                             webView.loadDataWithBaseURL(
                                 content.baseUrl,
                                 content.data,
@@ -182,7 +223,7 @@ fun WebView(
             }
         )
 
-        if (state.isLoading) {
+        if (showLoadingIndicator && state.isLoading) {
             LinearProgressIndicator(
                 progress = { state.loadingProgress },
                 modifier = Modifier.fillMaxWidth()
@@ -224,6 +265,8 @@ class WebViewState(
     // --- Loading State ---
     var isLoading: Boolean by mutableStateOf(false)
         internal set // Only WebViewClients should modify this
+    var isPageFinished: Boolean by mutableStateOf(false)
+        internal set
     var loadingProgress: Float by mutableFloatStateOf(0f)
         internal set
 
@@ -253,6 +296,13 @@ class WebViewState(
         internal set
 
     // --- Public Actions ---
+
+    fun evaluateJavascript(script: String) {
+        val view = webView as? ComposeWebView ?: return
+        if (!view.isDestroyed) {
+            view.evaluateJavascript(script, null)
+        }
+    }
 
     fun loadUrl(
         url: String,

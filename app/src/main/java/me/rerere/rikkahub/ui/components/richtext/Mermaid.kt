@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.utils.escapeHtml
 import me.rerere.rikkahub.utils.toCssHex
@@ -29,7 +30,7 @@ fun Mermaid(
     val colorScheme = MaterialTheme.colorScheme
     val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
     val html = remember(code, colorScheme) { buildMermaidHtml(code, colorScheme) }
-    var contentHeightDp by remember(html) { mutableStateOf(120.dp) }
+    var contentHeightDp by remember(html) { mutableStateOf<Dp?>(null) }
     val jsInterface = remember(html) {
         MermaidInterface { contentHeightDp = it.coerceAtLeast(24).dp }
     }
@@ -51,13 +52,17 @@ fun Mermaid(
         }
     )
 
-    WebView(
-        state = webViewState,
-        modifier = modifier
-            .fillMaxWidth()
-            .height(contentHeightDp.coerceAtMost(maxPreviewHeightDp)),
-        onCreated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
-    )
+    FadingInlinePreview(isMeasured = contentHeightDp != null, timeoutMillis = 600) { fadeModifier ->
+        WebView(
+            state = webViewState,
+            modifier = modifier
+                .then(fadeModifier)
+                .fillMaxWidth()
+                .height((contentHeightDp ?: 120.dp).coerceAtMost(maxPreviewHeightDp)),
+            showLoadingIndicator = false,
+            onCreated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
+        )
+    }
 }
 
 private class MermaidInterface(
@@ -109,9 +114,11 @@ private fun buildMermaidHtml(
                     width: 100%;
                     margin: 0;
                     padding: 0;
+                    visibility: hidden;
                 }
                 .mermaid svg {
                     display: block;
+                    visibility: visible;
                     width: 100%;
                     height: auto !important;
                     max-width: 100%;
@@ -128,9 +135,8 @@ private fun buildMermaidHtml(
                 var lastHeight = 0;
                 function reportHeight() {
                   var svg = document.querySelector('.mermaid svg');
-                  var el = svg || document.querySelector('.mermaid') || document.body;
-                  if (!el) return;
-                  var h = Math.ceil(el.getBoundingClientRect().height);
+                  if (!svg) return;
+                  var h = Math.ceil(svg.getBoundingClientRect().height);
                   if (h > 0 && Math.abs(h - lastHeight) >= 2) {
                     lastHeight = h;
                     if (window.AndroidInterface) window.AndroidInterface.onContentHeight(h);

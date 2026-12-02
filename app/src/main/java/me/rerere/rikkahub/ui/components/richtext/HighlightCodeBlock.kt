@@ -5,11 +5,14 @@ import android.content.ClipData
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.webkit.JavascriptInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
@@ -33,15 +37,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
@@ -55,10 +62,13 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -88,7 +98,9 @@ import me.rerere.rikkahub.utils.toCssHex
 import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
+import me.rerere.ui.webview.WebViewState
 import me.rerere.ui.webview.rememberWebViewState
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 import kotlin.time.Clock
 
@@ -110,17 +122,13 @@ fun HighlightCodeBlock(
     val settings = LocalSettings.current.displaySetting
     val complete = isCodeBlockComplete(completeCodeBlock, isStreaming)
     val normalizedLanguage = remember(language) { language.lowercase() }
-    val manualPreviewMode = if (complete) {
-        remember(code, normalizedLanguage) { mutableStateOf<Boolean?>(null) }
-    } else {
-        null
-    }
+    var manualPreviewMode by remember(normalizedLanguage) { mutableStateOf<Boolean?>(null) }
     val presentation = codeBlockPresentation(
         normalizedLanguage = normalizedLanguage,
         completeCodeBlock = complete,
         autoPreviewSvg = settings.autoPreviewSvg,
         compactPreviewBorder = settings.enableCompactPreviewBorder,
-        manualPreviewMode = manualPreviewMode?.value,
+        manualPreviewMode = manualPreviewMode,
     )
     if (presentation == CodeBlockPresentation.StreamingSource) {
         val sourceModifier = if (settings.codeBlockAutoWrap) {
@@ -139,12 +147,66 @@ fun HighlightCodeBlock(
         return
     }
 
-    if (presentation == CodeBlockPresentation.InlinePreview) {
-        CodeBlockPreviewContent(code, normalizedLanguage, modifier.fillMaxWidth())
+    if (presentation == CodeBlockPresentation.StreamingPlaceholder) {
+        InlinePreviewLoadingPlaceholder(modifier)
         return
     }
 
-    val canInlinePreview = normalizedLanguage in PREVIEWABLE_LANGUAGES
+    val previewMode = presentation != CodeBlockPresentation.Source
+    val targetSvg = if (previewMode && normalizedLanguage == "svg") {
+        remember(code, complete) { extractProgressiveSvg(code) ?: code.takeIf { complete } }
+    } else {
+        null
+    }
+    if (presentation == CodeBlockPresentation.ProgressiveSvg && targetSvg == null) {
+        InlinePreviewLoadingPlaceholder(modifier)
+        return
+    }
+
+    val showCard = presentation == CodeBlockPresentation.Source || presentation == CodeBlockPresentation.CardPreview
+    val cardModifier = if (showCard) {
+        Modifier
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
+            .clip(MaterialTheme.shapes.large)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+    } else {
+        Modifier
+    }
+    // Keep the SVG at the same composition slot when the fence closes and the card header appears.
+    Column(modifier = modifier.then(cardModifier)) {
+        if (showCard) {
+            CodeBlockHeader(
+                code = code,
+                language = language,
+                normalizedLanguage = normalizedLanguage,
+                previewMode = previewMode,
+                onTogglePreviewMode = { manualPreviewMode = !previewMode },
+            )
+        }
+        when {
+            targetSvg != null -> StreamingSvgPreview(targetSvg, complete)
+            !previewMode -> CodeBlockSource(
+                code = code,
+                language = language,
+                style = style,
+                autoWrap = settings.codeBlockAutoWrap,
+                showLineNumbers = settings.showLineNumbers,
+                autoCollapse = settings.codeBlockAutoCollapse,
+            )
+            normalizedLanguage == "mermaid" -> Mermaid(code)
+            else -> CodeBlockPreview(code)
+        }
+    }
+}
+
+@Composable
+private fun CodeBlockHeader(
+    code: String,
+    language: String,
+    normalizedLanguage: String,
+    previewMode: Boolean,
+    onTogglePreviewMode: () -> Unit,
+) {
     val clipboardManager = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
@@ -191,64 +253,32 @@ fun HighlightCodeBlock(
 
     val themeBackground = MaterialTheme.colorScheme.background
     fun openFullscreenPreview() {
-        val content = buildCodePreviewHtml(
+        val content = buildFullscreenCodePreviewHtml(
             code = code,
             language = normalizedLanguage,
             background = themeBackground.toCssHex(),
-            inline = false,
         )
         val contentId = WebViewContentCache.store(context.cacheDir, content)
         navController.navigate(Screen.WebView(contentId = contentId))
     }
 
-    val previewMode = presentation == CodeBlockPresentation.CardPreview
-    Column(
-        modifier = modifier
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
-            .clip(MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            HighlightCodeActions(
-                language = language,
-                scope = scope,
-                clipboardManager = clipboardManager,
-                code = code,
-                onDownload = ::downloadCode,
-                onFullscreen = ::openFullscreenPreview,
-                previewMode = previewMode,
-                canInlinePreview = canInlinePreview,
-                onTogglePreviewMode = {
-                    manualPreviewMode?.value = !previewMode
-                },
-            )
-        }
-        if (previewMode) {
-            CodeBlockPreviewContent(code, normalizedLanguage, Modifier.fillMaxWidth())
-        } else {
-            CodeBlockSource(
-                code = code,
-                language = language,
-                style = style,
-                autoWrap = settings.codeBlockAutoWrap,
-                showLineNumbers = settings.showLineNumbers,
-                autoCollapse = settings.codeBlockAutoCollapse,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CodeBlockPreviewContent(code: String, language: String, modifier: Modifier) {
-    if (language == "mermaid") {
-        Mermaid(code = code, modifier = modifier)
-    } else {
-        CodeBlockPreview(code = code, language = language, modifier = modifier)
+        HighlightCodeActions(
+            language = language,
+            scope = scope,
+            clipboardManager = clipboardManager,
+            code = code,
+            onDownload = ::downloadCode,
+            onFullscreen = ::openFullscreenPreview,
+            previewMode = previewMode,
+            canInlinePreview = normalizedLanguage in PREVIEWABLE_LANGUAGES,
+            onTogglePreviewMode = onTogglePreviewMode,
+        )
     }
 }
 
@@ -520,20 +550,80 @@ private fun HighlightCodeActions(
     }
 }
 
+@Composable
+internal fun InlinePreviewLoadingPlaceholder(modifier: Modifier = Modifier) {
+    Row(modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
+    }
+}
+
+@Composable
+internal fun FadingInlinePreview(
+    isMeasured: Boolean,
+    timeoutMillis: Long,
+    content: @Composable (Modifier) -> Unit,
+) {
+    var timedOut by remember { mutableStateOf(false) }
+    LaunchedEffect(isMeasured) {
+        if (!isMeasured) {
+            delay(timeoutMillis)
+            timedOut = true
+        }
+    }
+    val ready = isMeasured || timedOut
+    val previewAlpha by animateFloatAsState(if (ready) 1f else 0f, tween(220), label = "Inline preview")
+    Box(Modifier.fillMaxWidth()) {
+        if (!ready) InlinePreviewLoadingPlaceholder()
+        content(Modifier.graphicsLayer { alpha = previewAlpha })
+    }
+}
+
+@Composable
+private fun CodeBlockPreview(code: String) {
+    val content = remember(code) { injectInlineHtmlBridge(code) }
+    InlinePreviewWebView(content, timeoutMillis = 600)
+}
+
+@Composable
+private fun StreamingSvgPreview(svg: String, complete: Boolean) {
+    val shell = remember { buildStreamingSvgShellHtml() }
+    val aspectRatio = remember { estimateSvgAspectRatio(svg)?.takeIf { it.isFinite() && it > 0f } }
+    val currentSvg by rememberUpdatedState(svg)
+    val currentComplete by rememberUpdatedState(complete)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val initialHeight = if (aspectRatio != null && maxWidth > 0.dp) {
+            (maxWidth / aspectRatio).coerceAtLeast(24.dp)
+        } else {
+            120.dp
+        }
+        val state = InlinePreviewWebView(shell, timeoutMillis = 400, initialHeight = initialHeight)
+        LaunchedEffect(state) {
+            var nextUpdateAt = 0L
+            snapshotFlow {
+                if (state.isPageFinished) currentSvg to currentComplete else null
+            }.collectLatest { update ->
+                if (update == null) {
+                    nextUpdateAt = 0
+                    return@collectLatest
+                }
+                val (markup, finished) = update
+                // Keep a fixed deadline as newer snapshots replace a pending streaming update.
+                if (!finished) delay((nextUpdateAt - SystemClock.uptimeMillis()).coerceAtLeast(0))
+                state.evaluateJavascript("window.__updateSvg(${JSONObject.quote(markup)});")
+                nextUpdateAt = SystemClock.uptimeMillis() + 100
+            }
+        }
+    }
+}
+
 @SuppressLint("ClickableViewAccessibility")
 @Composable
-private fun CodeBlockPreview(
-    code: String,
-    language: String,
-    modifier: Modifier = Modifier,
-) {
+private fun InlinePreviewWebView(
+    content: String,
+    timeoutMillis: Long,
+    initialHeight: Dp = 120.dp,
+): WebViewState {
     val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
-    val content = remember(code, language) {
-        buildCodePreviewHtml(code = code, language = language, inline = true)
-    }
-    val svgAspectRatio = remember(code, language) {
-        if (language == "svg") estimateSvgAspectRatio(code)?.takeIf { it.isFinite() && it > 0f } else null
-    }
     var measuredHeight by remember(content) { mutableStateOf<Int?>(null) }
     val bridge = remember(content) {
         InlinePreviewBridge { measuredHeight = it.coerceAtLeast(24) }
@@ -555,17 +645,13 @@ private fun CodeBlockPreview(
         },
     )
 
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val initialHeight = if (svgAspectRatio != null && maxWidth > 0.dp) {
-            (maxWidth / svgAspectRatio).coerceAtLeast(24.dp)
-        } else {
-            120.dp
-        }
+    FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
         WebView(
             state = state,
-            modifier = Modifier
+            modifier = fadeModifier
                 .fillMaxWidth()
                 .height((measuredHeight?.dp ?: initialHeight).coerceAtMost(maxPreviewHeightDp)),
+            showLoadingIndicator = false,
             onCreated = { webView ->
                 webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 webView.setOnTouchListener { v, event ->
@@ -587,6 +673,7 @@ private fun CodeBlockPreview(
             onUpdated = bridge::attach,
         )
     }
+    return state
 }
 
 private class InlinePreviewBridge(private val onContentHeight: (Int) -> Unit) {
@@ -646,6 +733,103 @@ private val SVG_VIEWBOX_REGEX = Regex("""viewBox\s*=\s*["']([^"']+)["']""", Rege
 private val SVG_WIDTH_REGEX = Regex("""\bwidth\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*["']""", RegexOption.IGNORE_CASE)
 private val SVG_HEIGHT_REGEX = Regex("""\bheight\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*["']""", RegexOption.IGNORE_CASE)
 
+private val SVG_ELEMENT_START = Regex("""</?([\p{L}_:][\p{L}\p{N}_.:-]*)(?=[\s/>])""")
+private val SVG_PROGRESSIVE_CONTAINERS = setOf("svg", "g", "a", "switch")
+private val SVG_GRAPHICS = setOf(
+    "circle", "ellipse", "foreignObject", "image", "line", "path", "polygon", "polyline", "rect", "text", "use",
+)
+
+private class OpenSvgElement(val name: String, val parent: OpenSvgElement?) {
+    val canShowChildren: Boolean = name in SVG_PROGRESSIVE_CONTAINERS && (parent == null || parent.canShowChildren)
+}
+
+internal fun extractProgressiveSvg(rawCode: String): String? {
+    var cursor = 0
+    var rootStart = -1
+    var open: OpenSvgElement? = null
+    var hasGraphic = false
+    var safeEnd = -1
+    var safeOpen: OpenSvgElement? = null
+
+    while (true) {
+        val start = rawCode.indexOf('<', cursor)
+        if (start < 0) break
+        val delimiter = when {
+            rawCode.startsWith("<!--", start) -> "-->"
+            rawCode.startsWith("<![CDATA[", start) -> "]]>"
+            rawCode.startsWith("<?", start) -> "?>"
+            else -> null
+        }
+        if (delimiter != null) {
+            val end = rawCode.indexOf(delimiter, start + 2)
+            if (end < 0) break
+            cursor = end + delimiter.length
+            continue
+        }
+        val tag = SVG_ELEMENT_START.matchAt(rawCode, start)
+        if (tag == null || (open == null && tag.groupValues[1] != "svg")) {
+            if (open != null) break
+            cursor = start + 1
+            continue
+        }
+        val name = tag.groupValues[1]
+        val end = findSvgTagEnd(rawCode, tag.range.last + 1)
+        if (end < 0) break
+        cursor = end + 1
+        val closing = rawCode[start + 1] == '/'
+        val selfClosing = rawCode[end - 1] == '/'
+        if (open == null) {
+            if (closing) continue
+            if (selfClosing) return null
+            rootStart = start
+            open = OpenSvgElement(name, parent = null)
+            continue
+        }
+        if (closing) {
+            if (open.name != name) break
+            open = open.parent ?: return if (hasGraphic) rawCode.substring(rootStart, cursor) else null
+        } else if (!selfClosing) {
+            open = OpenSvgElement(name, open)
+            continue
+        }
+        // Only complete elements directly inside progressive containers can advance the cutoff.
+        if (open.canShowChildren) {
+            hasGraphic = hasGraphic || name in SVG_GRAPHICS
+            if (hasGraphic) {
+                safeEnd = cursor
+                safeOpen = open
+            }
+        }
+    }
+
+    if (safeEnd < 0) return null
+    return buildString {
+        append(rawCode, rootStart, safeEnd)
+        var element = safeOpen
+        while (element != null) {
+            append("</").append(element.name).append('>')
+            element = element.parent
+        }
+    }
+}
+
+private fun findSvgTagEnd(code: String, start: Int): Int {
+    var quote: Char? = null
+    for (index in start until code.length) {
+        val char = code[index]
+        if (quote != null) {
+            if (char == quote) quote = null
+        } else {
+            when (char) {
+                '\'', '"' -> quote = char
+                '>' -> return index
+                '<' -> return -1
+            }
+        }
+    }
+    return -1
+}
+
 internal fun estimateSvgAspectRatio(code: String): Float? {
     val attrs = SVG_TAG_REGEX.find(code)?.groupValues?.getOrNull(1) ?: return null
     SVG_VIEWBOX_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.let { viewBox ->
@@ -665,14 +849,10 @@ internal fun estimateSvgAspectRatio(code: String): Float? {
 internal fun isCodeBlockComplete(fenceClosed: Boolean, streaming: Boolean): Boolean =
     fenceClosed || !streaming
 
-internal fun shouldAutoPreviewCodeBlock(
-    normalizedLanguage: String,
-    autoPreviewSvg: Boolean,
-    completeCodeBlock: Boolean,
-): Boolean = normalizedLanguage in PREVIEWABLE_LANGUAGES && autoPreviewSvg && completeCodeBlock
-
 internal enum class CodeBlockPresentation {
     StreamingSource,
+    StreamingPlaceholder,
+    ProgressiveSvg,
     Source,
     InlinePreview,
     CardPreview,
@@ -685,9 +865,17 @@ internal fun codeBlockPresentation(
     compactPreviewBorder: Boolean,
     manualPreviewMode: Boolean? = null,
 ): CodeBlockPresentation {
-    if (!completeCodeBlock) return CodeBlockPresentation.StreamingSource
+    if (!completeCodeBlock) {
+        val autoPreview = autoPreviewSvg && manualPreviewMode != false
+        return when {
+            normalizedLanguage == "svg" && autoPreview -> CodeBlockPresentation.ProgressiveSvg
+            normalizedLanguage == "mermaid" || (normalizedLanguage == "html" && autoPreview) ->
+                CodeBlockPresentation.StreamingPlaceholder
+            else -> CodeBlockPresentation.StreamingSource
+        }
+    }
     val preview = normalizedLanguage == "mermaid" ||
-        shouldAutoPreviewCodeBlock(normalizedLanguage, manualPreviewMode ?: autoPreviewSvg, completeCodeBlock)
+        (normalizedLanguage in PREVIEWABLE_LANGUAGES && (manualPreviewMode ?: autoPreviewSvg))
     return when {
         !preview -> CodeBlockPresentation.Source
         compactPreviewBorder -> CodeBlockPresentation.InlinePreview
@@ -724,6 +912,127 @@ private const val INLINE_TOUCH_NEGOTIATION_JS = """
     }
   }, { capture: true, passive: true });
 """
+
+internal fun buildStreamingSvgShellHtml(): String = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <style>
+        html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+        body > svg { display: block; width: 100%; height: auto !important; max-width: 100%; }
+        @keyframes rikkaSvgFadeIn { from { opacity: 0; } to { opacity: 1; } }
+        .rikka-svg-enter { animation: rikkaSvgFadeIn 180ms ease-out both; }
+      </style>
+    </head>
+    <body>
+    <script>
+      (function() {
+        const bridge = window.AndroidPreviewBridge;
+        if (!bridge) return;
+        const svgNamespace = 'http://www.w3.org/2000/svg';
+        const enterClass = 'rikka-svg-enter';
+        const graphics = new Set([${(SVG_GRAPHICS + SVG_PROGRESSIVE_CONTAINERS).joinToString { "'$it'" }}]);
+        const animated = new WeakSet();
+        const parser = new DOMParser();
+        let svg = null;
+        let lastHeight = 0;
+
+        function measure() {
+          if (!svg) return;
+          const height = Math.ceil(svg.getBoundingClientRect().height);
+          if (height > 0 && height !== lastHeight) {
+            lastHeight = height;
+            bridge.onContentHeight(height);
+          }
+        }
+        const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+        window.addEventListener('resize', measure);
+        $INLINE_TOUCH_NEGOTIATION_JS
+
+        function fadeGraphic(node) {
+          if (node.namespaceURI === svgNamespace && graphics.has(node.localName) && !node.classList.contains(enterClass)) {
+            animated.add(node);
+            node.classList.add(enterClass);
+            node.addEventListener('animationend', function finish(event) {
+              if (event.target !== node || event.animationName !== 'rikkaSvgFadeIn') return;
+              node.removeEventListener('animationend', finish);
+              animated.delete(node);
+              node.classList.remove(enterClass);
+            });
+          }
+        }
+
+        function reconcile(current, next, fadeChildren) {
+          if (current.nodeType !== 1) {
+            if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;
+            return;
+          }
+          if (animated.has(current)) next.classList.add(enterClass);
+          for (const attr of Array.from(current.attributes)) {
+            if (!next.hasAttributeNS(attr.namespaceURI, attr.localName)) {
+              current.removeAttributeNS(attr.namespaceURI, attr.localName);
+            }
+          }
+          for (const attr of next.attributes) {
+            if (current.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) {
+              current.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+            }
+          }
+          while (current.childNodes.length > next.childNodes.length) current.lastChild.remove();
+          for (let i = 0; i < next.childNodes.length; i++) {
+            const child = current.childNodes[i];
+            const incoming = next.childNodes[i];
+            if (child && child.nodeType === incoming.nodeType &&
+                child.nodeName === incoming.nodeName && child.namespaceURI === incoming.namespaceURI) {
+              reconcile(child, incoming, fadeChildren && graphics.has(child.localName));
+            } else {
+              const added = document.importNode(incoming, true);
+              if (fadeChildren) fadeGraphic(added);
+              if (child) current.replaceChild(added, child);
+              else current.appendChild(added);
+            }
+          }
+        }
+
+        window.__updateSvg = function(markup) {
+          let doc = parser.parseFromString(markup, 'image/svg+xml');
+          if (doc.querySelector('parsererror') || doc.documentElement.localName !== 'svg') return;
+          let next = doc.documentElement;
+          if (!next.namespaceURI) {
+            const serialized = new XMLSerializer().serializeToString(next);
+            doc = parser.parseFromString(
+              serialized.replace(/^<svg/, '<svg xmlns="' + svgNamespace + '"'),
+              'image/svg+xml'
+            );
+            if (doc.querySelector('parsererror')) return;
+            next = doc.documentElement;
+          }
+          if (next.namespaceURI !== svgNamespace) return;
+          if (!next.hasAttribute('viewBox') && next.hasAttribute('width') && next.hasAttribute('height')) {
+            const width = next.width.baseVal;
+            const height = next.height.baseVal;
+            if (width.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
+                height.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
+                width.value > 0 && height.value > 0) {
+              next.setAttribute('viewBox', [0, 0, width.value, height.value].join(' '));
+            }
+          }
+          if (svg) {
+            reconcile(svg, next, true);
+          } else {
+            svg = document.importNode(next, true);
+            for (const child of svg.children) fadeGraphic(child);
+            document.body.appendChild(svg);
+            if (observer) observer.observe(svg);
+          }
+          measure();
+        };
+      })();
+    </script>
+    </body>
+    </html>
+""".trimIndent()
 
 private const val INLINE_HTML_BRIDGE_SCRIPT = """
 <script>
@@ -783,7 +1092,7 @@ private val HTML_OPEN_REGEX = Regex("""<html\b[^>]*>""", RegexOption.IGNORE_CASE
 private val BODY_CLOSE_REGEX = Regex("""</body\s*>""", RegexOption.IGNORE_CASE)
 private val HTML_CLOSE_REGEX = Regex("""</html\s*>""", RegexOption.IGNORE_CASE)
 
-private fun injectInlineHtmlBridge(code: String): String {
+internal fun injectInlineHtmlBridge(code: String): String {
     var html = code
     if (!VIEWPORT_META_REGEX.containsMatchIn(html)) {
         val viewportMeta = """<meta name="viewport" content="width=device-width, initial-scale=1.0">"""
@@ -806,79 +1115,33 @@ private fun injectInlineHtmlBridge(code: String): String {
     return html + INLINE_HTML_BRIDGE_SCRIPT
 }
 
-internal fun buildCodePreviewHtml(
+internal fun buildFullscreenCodePreviewHtml(
     code: String,
     language: String,
-    background: String = "transparent",
-    inline: Boolean = true,
+    background: String,
 ): String {
-    if (language != "svg") {
-        return if (language == "html" && inline) injectInlineHtmlBridge(code) else code
-    }
-
-    if (!inline) {
-        return """
-            <!DOCTYPE html>
-            <html>
-            <head>
-              <meta name="viewport" content="width=device-width, initial-scale=1">
-              <style>
-                html, body { background: $background; }
-                body {
-                  margin: 0;
-                  display: grid;
-                  grid-template-columns: minmax(0, 1fr);
-                  place-items: center;
-                  min-height: 100vh;
-                }
-                body > svg { display: block; max-width: 100%; max-height: 100vh; }
-              </style>
-            </head>
-            <body>
-            $code
-            <script>
-              {
-                const svg = document.querySelector("body > svg");
-                if (svg && !svg.hasAttribute("viewBox") && svg.hasAttribute("width") && svg.hasAttribute("height")) {
-                  const width = svg.width.baseVal;
-                  const height = svg.height.baseVal;
-                  if (width.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
-                      height.unitType !== SVGLength.SVG_LENGTHTYPE_PERCENTAGE &&
-                      width.value > 0 && height.value > 0) {
-                    svg.setAttribute("viewBox", [0, 0, width.value, height.value].join(" "));
-                  }
-                }
-              }
-            </script>
-            </body>
-            </html>
-        """.trimIndent()
-    }
-
+    if (language != "svg") return code
     return """
         <!DOCTYPE html>
         <html>
         <head>
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <style>
-            html, body {
+            html, body { background: $background; }
+            body {
               margin: 0;
-              padding: 0;
-              background: $background;
-              overflow: hidden;
+              display: grid;
+              grid-template-columns: minmax(0, 1fr);
+              place-items: center;
+              min-height: 100vh;
             }
-            body > svg {
-              display: block;
-              width: 100%;
-              height: auto !important;
-              max-width: 100%;
-            }
+            body > svg { display: block; max-width: 100%; max-height: 100vh; }
           </style>
         </head>
         <body>
         $code
         <script>
-          (function() {
+          {
             const svg = document.querySelector("body > svg");
             if (svg && !svg.hasAttribute("viewBox") && svg.hasAttribute("width") && svg.hasAttribute("height")) {
               const width = svg.width.baseVal;
@@ -889,26 +1152,7 @@ internal fun buildCodePreviewHtml(
                 svg.setAttribute("viewBox", [0, 0, width.value, height.value].join(" "));
               }
             }
-            const bridge = window.AndroidPreviewBridge;
-            if (!bridge) return;
-            let lastHeight = 0;
-            function measure() {
-              const target = svg || document.body;
-              if (!target) return;
-              const h = Math.ceil(target.getBoundingClientRect().height || document.documentElement.scrollHeight || 0);
-              if (h > 0 && Math.abs(h - lastHeight) >= 2) {
-                lastHeight = h;
-                bridge.onContentHeight(h);
-              }
-            }
-            if (typeof ResizeObserver !== "undefined") {
-              const ro = new ResizeObserver(measure);
-              ro.observe(svg || document.body);
-            }
-            $INLINE_TOUCH_NEGOTIATION_JS
-            window.addEventListener("load", measure);
-            measure();
-          })();
+          }
         </script>
         </body>
         </html>
