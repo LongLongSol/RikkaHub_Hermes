@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.components.richtext
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -107,6 +108,9 @@ import me.rerere.ui.webview.WebViewState
 import org.json.JSONObject
 import java.lang.ref.WeakReference
 import kotlin.time.Clock
+import android.graphics.Color as AndroidColor
+import android.view.View as AndroidView
+import android.webkit.WebView as AndroidWebView
 
 private const val COLLAPSE_LINES = 10
 private const val HTML_PREVIEW_UPDATE_INTERVAL_MS = 120L
@@ -578,6 +582,14 @@ internal fun FadingInlinePreview(
     content(fadeModifier)
 }
 
+internal fun AndroidWebView.configureInlinePreviewRendering() {
+    setBackgroundColor(AndroidColor.TRANSPARENT)
+    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
+        // Keep the WebView draw functor out of the chat's offscreen layers on Android 12.
+        setLayerType(AndroidView.LAYER_TYPE_SOFTWARE, null)
+    }
+}
+
 @Composable
 private fun ProgressiveHtmlPreview(code: String, complete: Boolean) {
     val currentCode by rememberUpdatedState(code)
@@ -712,7 +724,7 @@ private fun InlinePreviewWebView(
                 .height((measuredHeight?.dp ?: initialHeight).coerceAtMost(maxPreviewHeightDp)),
             showLoadingIndicator = false,
             onCreated = { webView ->
-                webView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                webView.configureInlinePreviewRendering()
                 webView.setOnTouchListener { v, event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> bridge.isInteractiveTouch = false

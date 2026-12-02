@@ -60,7 +60,7 @@ fun Mermaid(
                 .fillMaxWidth()
                 .height((contentHeightDp ?: 120.dp).coerceAtMost(maxPreviewHeightDp)),
             showLoadingIndicator = false,
-            onCreated = { it.setBackgroundColor(android.graphics.Color.TRANSPARENT) },
+            onCreated = { it.configureInlinePreviewRendering() },
         )
     }
 }
