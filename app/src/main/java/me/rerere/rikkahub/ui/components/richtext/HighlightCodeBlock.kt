@@ -661,10 +661,9 @@ private fun InlinePreviewWebView(
     timeoutMillis: Long? = null,
     initialHeight: Dp = 120.dp,
 ): WebViewState {
-    val viewportState = remember { InlinePreviewViewportState() }
     var measuredHeight by remember { mutableStateOf<Dp?>(null) }
     val bridge = remember {
-        InlinePreviewBridge { if (viewportState.attached) measuredHeight = it.dp }
+        InlinePreviewBridge { measuredHeight = it.dp }
     }
     DisposableEffect(bridge) {
         onDispose { bridge.dispose() }
@@ -686,7 +685,7 @@ private fun InlinePreviewWebView(
     }
     SideEffect { state.content = document }
 
-    InlinePreview(viewportState, measuredHeight, timeoutMillis = timeoutMillis, initialHeight = initialHeight) { modifier ->
+    InlinePreview(measuredHeight, timeoutMillis = timeoutMillis, initialHeight = initialHeight) { modifier ->
         WebView(
             state = state,
             modifier = modifier,

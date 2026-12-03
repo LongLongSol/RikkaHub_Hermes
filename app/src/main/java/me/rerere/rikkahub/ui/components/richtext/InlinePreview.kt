@@ -12,62 +12,32 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
-
-/** How long a preview stays attached after it leaves the viewport. */
-private const val PREVIEW_DETACH_DELAY_MS = 600L
 
 /**
- * Decides whether an inline preview keeps a live WebView.
+ * An inline preview: a box with a height, holding the WebView while it is composed.
  *
- * [visible] is written from the placement phase by `onVisibilityChanged`; [attached] is what the
- * composition reads. They are separate on purpose: reporting visibility must not change the
- * composition tree while a layout pass is running. Adding or removing the WebView subtree from
- * inside placement detaches layout nodes that are still being measured and placed, which fails with
- * `LayoutNode should be attached to an owner`.
+ * There is deliberately no runtime attach/detach here. An earlier version switched the WebView
+ * subtree on and off from `onVisibilityChanged` — a callback that runs during placement — and that
+ * could remove the subtree after the parent had already built its placement list, crashing with
+ * `LayoutNode should be attached to an owner`. LazyColumn owns the lifecycle instead: an item that
+ * scrolls far away is disposed along with its WebView, and the WebView itself releases its renderer
+ * outside the composition.
  */
-internal class InlinePreviewViewportState {
-    internal val visible = mutableStateOf(false)
-
-    // Starts attached so a preview never ends up blank if a visibility report is missed; the
-    // collector below only releases it after it has stayed off screen.
-    var attached by mutableStateOf(true)
-        internal set
-}
-
 @Composable
 internal fun InlinePreview(
-    viewportState: InlinePreviewViewportState,
     measuredHeight: Dp?,
     modifier: Modifier = Modifier,
     timeoutMillis: Long? = null,
     initialHeight: Dp = 120.dp,
     content: @Composable (Modifier) -> Unit,
 ) {
-    // Attach from a coroutine, never from the placement callback, and detach only after the preview
-    // has stayed off screen. Scrolling therefore cannot oscillate the subtree every frame.
-    LaunchedEffect(viewportState) {
-        snapshotFlow { viewportState.visible.value }
-            .distinctUntilChanged()
-            .collect { visible ->
-                if (visible) {
-                    viewportState.attached = true
-                } else if (viewportState.attached) {
-                    delay(PREVIEW_DETACH_DELAY_MS)
-                    if (!viewportState.visible.value) viewportState.attached = false
-                }
-            }
-    }
-
-    // The document owns the size. Whatever the bridge last measured is the height, so a quiz that
+    // The document owns the size: whatever the bridge last measured is the height, so a quiz that
     // reveals its answer grows the preview and pushes the rest of the message down; hiding the
     // answer gives that space back.
     val height = previewHeightPolicy(measuredHeight, initialHeight)
@@ -75,13 +45,10 @@ internal fun InlinePreview(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .clipToBounds()
-            .onVisibilityChanged(minFractionVisible = 0f) { viewportState.visible.value = it },
+            .clipToBounds(),
     ) {
-        if (viewportState.attached) {
-            FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
-                content(Modifier.matchParentSize().then(fadeModifier))
-            }
+        FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
+            content(Modifier.matchParentSize().then(fadeModifier))
         }
     }
 }

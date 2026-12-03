@@ -26,10 +26,9 @@ fun Mermaid(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val html = remember(code, colorScheme) { buildMermaidHtml(code, colorScheme) }
-    val viewportState = remember { InlinePreviewViewportState() }
     var measuredHeight by remember(html) { mutableStateOf<Dp?>(null) }
     val jsInterface = remember(html) {
-        MermaidInterface { if (viewportState.attached) measuredHeight = it.dp }
+        MermaidInterface { measuredHeight = it.dp }
     }
     DisposableEffect(jsInterface) {
         onDispose { jsInterface.dispose() }
@@ -49,7 +48,7 @@ fun Mermaid(
         }
     )
 
-    InlinePreview(viewportState, measuredHeight, modifier) { previewModifier ->
+    InlinePreview(measuredHeight, modifier) { previewModifier ->
         WebView(
             state = webViewState,
             modifier = previewModifier,
