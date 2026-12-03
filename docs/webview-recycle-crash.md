@@ -24,6 +24,6 @@ On the OnePlus, compare the base and fixed builds using the same WebView provide
 
 ## Inline preview height
 
-SVG, HTML, and Mermaid previews are a window into their document, not a full-height embed: the height follows the measured content up to 70% of the window height with a 120 dp floor, and the content scrolls inside once it is taller. The Expand button shows the whole document and turns into Collapse, which returns the preview to the window height; the box clips its content so nothing keeps painting or holding space after a collapse.
+SVG, HTML, and Mermaid previews have no height cap and no expand step: the WebView reports its document height through the bridge, and the preview takes exactly that height. A quiz that reveals its answer grows the preview and pushes the rest of the message down; hiding the answer gives the space back. The box still clips its content so a shrinking document cannot keep painting outside its slot.
 
 When an inline preview leaves the window it keeps its last measured layout space and releases the WebView after staying off screen for 600 ms; returning to the viewport recreates it and progressive previews replay their latest content once the page is ready. The decision is applied from a coroutine, never from the placement callback, and the fade keeps a single `graphicsLayer`: toggling the WebView subtree or the layer modifier from inside placement replaces layout nodes that are still being placed and fails with `LayoutNode should be attached to an owner`.
