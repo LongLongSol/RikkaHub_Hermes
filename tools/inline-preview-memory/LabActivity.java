@@ -2,7 +2,6 @@ package preview.lab;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.util.Log;
@@ -10,6 +9,7 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
 import android.webkit.WebChromeClient;
 import android.webkit.JavascriptInterface;
@@ -25,12 +25,12 @@ import java.nio.charset.StandardCharsets;
 
 public final class LabActivity extends Activity {
     private static final String TAG = "PreviewLab";
+    private static final int[] MAX_HEIGHT_DP = {874, 940, 874};
     private final WebView[] views = new WebView[3];
     private final View[] hosts = new View[3];
     private ScrollView scroll;
     private LinearLayout previews;
     private boolean current;
-    private int clippedHeight;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -54,7 +54,6 @@ public final class LabActivity extends Activity {
         scroll.addView(previews);
         setContentView(root);
         root.post(() -> {
-            clippedHeight = Math.round(root.getHeight() * 1.2f);
             if (!getIntent().getBooleanExtra("empty", false)) {
                 addPreview(0, "svg.html");
                 addPreview(1, "interactive.html");
@@ -64,6 +63,8 @@ public final class LabActivity extends Activity {
             scroll.getLocationOnScreen(position);
             Log.i(TAG, "WINDOW width=" + root.getWidth() + " height=" + root.getHeight()
                     + " viewport=" + scroll.getHeight() + " top=" + position[1]
+                    + " density=" + getResources().getDisplayMetrics().densityDpi
+                    + " api=" + android.os.Build.VERSION.SDK_INT + " current=" + current
                     + " provider=" + WebView.getCurrentWebViewPackage().versionName);
         });
     }
@@ -114,7 +115,7 @@ public final class LabActivity extends Activity {
         });
         View host = current ? LabHost.current(this, web) : baselineHost(web);
         hosts[index] = host;
-        var params = new LinearLayout.LayoutParams(dp(300), dp(120));
+        var params = new LinearLayout.LayoutParams(dp(300), dp(index == 2 ? MAX_HEIGHT_DP[index] : 120));
         params.bottomMargin = dp(8);
         previews.addView(host, params);
         web.loadUrl("file:///android_asset/" + asset);
@@ -135,9 +136,10 @@ public final class LabActivity extends Activity {
         @JavascriptInterface public void onContentHeight(int cssPx) {
             runOnUiThread(() -> {
                 var host = hosts[index];
+                if (host == null) return;
                 var params = host.getLayoutParams();
-                int nextHeight = dp(Math.max(120, cssPx));
-                if (nextHeight > clippedHeight * 2.5) nextHeight = clippedHeight;
+                int nextHeight = dp(index == 2 ? MAX_HEIGHT_DP[index]
+                        : Math.max(120, Math.min(cssPx, MAX_HEIGHT_DP[index])));
                 if (params.height != nextHeight) {
                     params.height = nextHeight;
                     host.setLayoutParams(params);
@@ -148,15 +150,24 @@ public final class LabActivity extends Activity {
 
         @JavascriptInterface public void setInteractiveTouch(boolean enabled) {
             runOnUiThread(() -> {
-                views[index].getParent().requestDisallowInterceptTouchEvent(enabled);
+                WebView web = views[index];
+                if (web != null && web.getParent() != null) {
+                    web.getParent().requestDisallowInterceptTouchEvent(enabled);
+                }
             });
         }
     }
 
-    @Override public void onNewIntent(Intent intent) {
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         String stage = intent.getStringExtra("stage");
         if (stage == null) return;
+        if (stage.equals("release")) {
+            releasePreviews();
+            return;
+        }
         if (stage.equals("interaction")) {
             checkInteraction();
             return;
@@ -177,18 +188,21 @@ public final class LabActivity extends Activity {
         scroll.postDelayed(() -> {
             long total = 0;
             StringBuilder sizes = new StringBuilder();
+            StringBuilder heights = new StringBuilder();
             for (int i = 0; i < views.length; i++) {
                 if (current && views[i].getDrawingCache(true) != null) {
                     throw new IllegalStateException("The WebView also has its own software bitmap");
                 }
-                View layer = current ? LabHost.layer(hosts[i]) : views[i];
-                // Android has already drawn the layer. Avoid allocating one just to sample it.
-                Bitmap bitmap = layer == null ? null : layer.getDrawingCache(true);
-                long bytes = bitmap == null || bitmap.isRecycled() ? 0 : bitmap.getAllocationByteCount();
+                var bitmap = current ? null : views[i].getDrawingCache(true);
+                // The drawing cache is disabled by default. Querying it does not build one.
+                long bytes = current ? LabHost.bitmapBytes(hosts[i])
+                        : bitmap == null || bitmap.isRecycled() ? 0 : bitmap.getAllocationByteCount();
                 total += bytes;
                 sizes.append(' ').append(bytes);
+                heights.append(' ').append(views[i].getHeight());
             }
-            Log.i(TAG, "SAMPLE " + stage + " y=" + scroll.getScrollY() + " total=" + total + " layers=" + sizes);
+            Log.i(TAG, "SAMPLE " + stage + " y=" + scroll.getScrollY()
+                    + " total=" + total + " layers=" + sizes + " heights=" + heights);
         }, 500);
     }
 
@@ -249,4 +263,19 @@ public final class LabActivity extends Activity {
                         present -> Log.i(TAG, "HTML_STREAM " + step + " " + present)));
     }
 
+    private void releasePreviews() {
+        for (int i = 0; i < views.length; i++) {
+            WebView web = views[i];
+            if (web == null) continue;
+            previews.removeView(hosts[i]);
+            if (current && LabHost.bitmapBytes(hosts[i]) != 0) {
+                throw new IllegalStateException("Detached preview still owns a viewport bitmap");
+            }
+            ((ViewGroup) web.getParent()).removeView(web);
+            web.destroy();
+            views[i] = null;
+            hosts[i] = null;
+        }
+        Log.i(TAG, "RELEASED");
+    }
 }

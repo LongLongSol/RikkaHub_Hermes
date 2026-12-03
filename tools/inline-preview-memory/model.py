@@ -1,4 +1,4 @@
-"""Replay the Android 12 drawing-cache geometry for the three-preview lab layout."""
+"""Model the three-preview lab geometry and optionally measure simulated bitmap RSS."""
 from argparse import ArgumentParser
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -24,19 +24,22 @@ class Preview:
         return max(0, min(self.top + self.height, scroll + viewport_height) - max(self.top, scroll))
 
 
-# SVG and Mermaid exceed the fold threshold. Interactive HTML measures 940 CSS px.
-collapsed = round(window_height * 1.2)
 previews = []
 top = 0
-for height in (collapsed, 940 * 3, collapsed):
+for height in (874 * 3, 940 * 3, 874 * 3):
     assert preview_width * height <= screen_width * screen_height
     previews.append(Preview(top, height))
     top += height + 8 * 3
 
+# Match the lab's six settled frames. The last child also has a bottom margin.
+scroll_max = top - viewport_height
+stages = (0, 690 * 3, previews[1].top - 70 * 3, previews[1].top + 690 * 3,
+          previews[2].top + 130 * 3, 0)
 resident = set()
 baseline = []
 viewport = []
-for scroll in range(top - viewport_height + 1):
+for position in stages:
+    scroll = min(position, scroll_max)
     visible = [preview.visible_height(scroll) for preview in previews]
     resident.update(i for i, height in enumerate(visible) if height)
     baseline.append([previews[i].height for i in resident])
@@ -46,8 +49,8 @@ row_bytes = preview_width * bytes_per_pixel
 baseline_peak = max(baseline, key=sum)
 viewport_peak = max(viewport, key=sum)
 before, after = sum(baseline_peak) * row_bytes, sum(viewport_peak) * row_bytes
-print(f"Baseline cache peak: {before:,} bytes ({before / 2**20:.2f} MiB)")
-print(f"Visible-only cache peak: {after:,} bytes ({after / 2**20:.2f} MiB)")
+print(f"Modeled baseline cache peak: {before:,} bytes ({before / 2**20:.2f} MiB)")
+print(f"Modeled visible-only cache peak: {after:,} bytes ({after / 2**20:.2f} MiB)")
 print(f"Visible-only / baseline: {after / before:.2%}")
 
 

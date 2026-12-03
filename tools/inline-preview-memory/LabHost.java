@@ -14,7 +14,7 @@ final class LabHost {
         return new ViewportSoftwareLayer(context, (ViewportSoftwareLayer.ContentView) child);
     }
 
-    static View layer(View host) {
-        return ((ViewportSoftwareLayer) host).getChildAt(0);
+    static int bitmapBytes(View host) {
+        return ((ViewportSoftwareLayer) host).getViewportBitmapBytes();
     }
 }

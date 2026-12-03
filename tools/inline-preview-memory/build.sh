@@ -5,8 +5,8 @@ cd "$(dirname "$0")/../.."
 revision=${1:?provide base commit or working}
 out=${2:?provide absolute output directory}
 : "${ANDROID_HOME:?point ANDROID_HOME to the Android SDK}"
-platform=${LAB_ANDROID_JAR:-"$ANDROID_HOME/platforms/android-37.2/android.jar"}
-build_tools=${LAB_BUILD_TOOLS:-"$ANDROID_HOME/build-tools/37.0.0"}
+platform=${LAB_ANDROID_JAR:-"$ANDROID_HOME/platforms/android-32/android.jar"}
+build_tools=${LAB_BUILD_TOOLS:-"$ANDROID_HOME/build-tools/34.0.0"}
 sources=tools/inline-preview-memory
 mkdir -p "$out"/{assets,classes,dex,src}
 python3 "$sources/prepare.py" "$revision" "$out/assets"
@@ -31,7 +31,7 @@ final class LabHost {
         throw new UnsupportedOperationException();
     }
 
-    static View layer(View host) {
+    static int bitmapBytes(View host) {
         throw new UnsupportedOperationException();
     }
 }
