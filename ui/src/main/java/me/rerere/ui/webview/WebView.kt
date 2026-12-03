@@ -4,14 +4,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
@@ -123,30 +121,16 @@ private class MyWebViewClient(private val state: WebViewState) : WebViewClient()
     }
 }
 
-private class WebViewHost(
-    context: Context,
-    child: ComposeWebView,
-    viewportSoftwareLayer: Boolean,
-) : FrameLayout(context) {
+private class WebViewHost(context: Context, child: ComposeWebView) : FrameLayout(context) {
     val webView: ComposeWebView?
-        get() = when (val content = getChildAt(0)) {
-            is ViewportSoftwareLayer -> content.webView as? ComposeWebView
-            else -> content as? ComposeWebView
-        }
+        get() = getChildAt(0) as? ComposeWebView
 
     init {
-        val content = if (viewportSoftwareLayer &&
-            Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
-        ) {
-            ViewportSoftwareLayer(context, child)
-        } else {
-            child
-        }
-        addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(child, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 }
 
-private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentView(context) {
+private class ComposeWebView(context: Context) : WebView(context) {
     @Volatile
     var isReleased: Boolean = false
         private set
@@ -193,21 +177,16 @@ private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentVi
         if (isReleased) return
         isReleased = true
         visibility = View.GONE
-        (parent as? ViewportSoftwareLayer)?.clearViewport()
         isFocusable = false
         clearFocus()
         setOnTouchListener(null)
 
-        try {
-            if (!rendererGone) {
-                webViewClient = releasedWebViewClient
-                stopLoading()
-                onPause()
-                registeredInterfaces.keys.forEach(::removeJavascriptInterface)
-                webChromeClient = null
-            }
-        } catch (error: RuntimeException) {
-            Log.w(TAG, "WebView cleanup failed before removal", error)
+        if (!rendererGone) {
+            webViewClient = releasedWebViewClient
+            stopLoading()
+            onPause()
+            registeredInterfaces.keys.forEach(::removeJavascriptInterface)
+            webChromeClient = null
         }
         registeredInterfaces = emptyMap()
         boundState?.takeIf { it.webView === this }?.let { state ->
@@ -220,7 +199,7 @@ private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentVi
 
         // Remove only our child, outside the current Compose layout or WebView callback.
         mainHandler.post {
-            (parent as? ViewGroup)?.removeView(this)
+            (parent as? WebViewHost)?.removeView(this)
             Choreographer.getInstance().postFrameCallback {
                 // The frame callback runs before traversal. Post back after the frame.
                 mainHandler.post {
@@ -246,22 +225,17 @@ fun WebView(
     modifier: Modifier = Modifier,
     onCreated: (WebView) -> Unit = {},
     showLoadingIndicator: Boolean = true,
-    viewportSoftwareLayer: Boolean = false,
     onUpdated: (WebView) -> Unit = {},
 ) {
     Box(modifier = modifier) {
         AndroidView(
             factory = { context ->
-                val webView = ComposeWebView(context)
-                try {
-                    webView.webViewClient = releasedWebViewClient
-                    onCreated(webView)
-                    WebViewHost(context, webView, viewportSoftwareLayer).apply {
-                        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-                    }
-                } catch (error: RuntimeException) {
-                    webView.release()
-                    throw error
+                val webView = ComposeWebView(context).apply {
+                    webViewClient = releasedWebViewClient
+                    onCreated(this)
+                }
+                WebViewHost(context, webView).apply {
+                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
                 }
             },
             modifier = Modifier.fillMaxWidth(),

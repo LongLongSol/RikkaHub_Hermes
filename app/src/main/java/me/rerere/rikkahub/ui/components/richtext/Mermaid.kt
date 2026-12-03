@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.components.richtext
 
-import android.graphics.Color as AndroidColor
 import android.webkit.JavascriptInterface
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
@@ -55,8 +54,7 @@ fun Mermaid(
             state = webViewState,
             modifier = previewModifier,
             showLoadingIndicator = false,
-            viewportSoftwareLayer = useInlinePreviewSoftwareLayer,
-            onCreated = { it.setBackgroundColor(AndroidColor.TRANSPARENT) },
+            onCreated = { it.configureInlinePreviewRendering() },
         )
     }
 }
