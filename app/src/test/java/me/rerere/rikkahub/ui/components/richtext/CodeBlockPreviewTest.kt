@@ -12,40 +12,32 @@ import org.junit.Test
 
 class CodeBlockPreviewTest {
     @Test
-    fun `preview grows with its content up to a window-wide cap`() {
-        assertEquals(300.dp, previewHeightPolicy(300.dp, 600.dp, expanded = false))
-        assertEquals(420.dp, previewHeightPolicy(420.dp, 600.dp, expanded = false))
-        assertEquals(420.dp, previewHeightPolicy(1_200.dp, 600.dp, expanded = false))
-        assertEquals(420.dp, previewHeightPolicy(1_800.dp, 600.dp, expanded = false))
+    fun `preview takes exactly the height the document measured`() {
+        assertEquals(300.dp, previewHeightPolicy(300.dp))
+        assertEquals(420.dp, previewHeightPolicy(420.dp))
+        assertEquals(1_200.dp, previewHeightPolicy(1_200.dp))
+        assertEquals(1_801.dp, previewHeightPolicy(1_801.dp))
     }
 
     @Test
-    fun `expanding shows the whole document and collapsing returns to the cap`() {
-        assertEquals(420.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = false))
-        assertEquals(1_801.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = true))
-        assertTrue(isPreviewCapped(1_801.dp, 600.dp, expanded = false))
-        assertFalse(isPreviewCapped(1_801.dp, 600.dp, expanded = true))
-        assertFalse(isPreviewCapped(300.dp, 600.dp, expanded = false))
+    fun `preview follows the document as it grows and shrinks`() {
+        val quizCollapsed = previewHeightPolicy(680.dp)
+        val quizRevealed = previewHeightPolicy(1_240.dp)
+        assertTrue(quizRevealed > quizCollapsed)
+        assertEquals(680.dp, previewHeightPolicy(680.dp))
     }
 
     @Test
     fun `unmeasured preview uses its initial height or the floor`() {
-        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false))
-        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 24.dp))
-        assertEquals(320.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 320.dp))
-        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 1_801.dp))
+        assertEquals(120.dp, previewHeightPolicy(null))
+        assertEquals(120.dp, previewHeightPolicy(null, initialHeightDp = 24.dp))
+        assertEquals(320.dp, previewHeightPolicy(null, initialHeightDp = 320.dp))
     }
 
     @Test
-    fun `measured and collapsed heights stay above the floor`() {
-        assertEquals(120.dp, previewHeightPolicy(24.dp, 600.dp, expanded = false))
-        assertEquals(120.dp, previewHeightPolicy(24.dp, 600.dp, expanded = true))
-        assertEquals(120.dp, previewHeightPolicy(400.dp, 80.dp, expanded = false))
-    }
-
-    @Test
-    fun `preview keeps natural height while the window height is unavailable`() {
-        assertEquals(400.dp, previewHeightPolicy(400.dp, 0.dp, expanded = false))
+    fun `measured heights stay above the floor`() {
+        assertEquals(120.dp, previewHeightPolicy(24.dp))
+        assertEquals(120.dp, previewHeightPolicy(0.dp))
     }
 
     @Test
