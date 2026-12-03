@@ -12,15 +12,13 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -31,16 +29,28 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import me.rerere.rikkahub.R
 
-private const val OFFSCREEN_PREVIEW_LIMIT = 3
-private var composedPreviewCount by mutableIntStateOf(0)
-private val releaseOffscreenPreviews by derivedStateOf { composedPreviewCount > OFFSCREEN_PREVIEW_LIMIT }
+/** How long a preview stays attached after it leaves the viewport. */
+private const val PREVIEW_DETACH_DELAY_MS = 600L
 
+/**
+ * Decides whether an inline preview keeps a live WebView.
+ *
+ * [visible] is written from the placement phase by `onVisibilityChanged`; [attached] is what the
+ * composition reads. They are separate on purpose: reporting visibility must not change the
+ * composition tree while a layout pass is running. Adding or removing the WebView subtree from
+ * inside placement detaches layout nodes that are still being measured and placed, which fails with
+ * `LayoutNode should be attached to an owner`.
+ */
 internal class InlinePreviewViewportState {
-    var intersectsViewport by mutableStateOf(false)
-    val shouldAttach: Boolean
-        get() = !releaseOffscreenPreviews || intersectsViewport
+    internal val visible = mutableStateOf(false)
+
+    // Starts attached so a preview never ends up blank if a visibility report is missed; the
+    // collector below only releases it after it has stayed off screen.
+    var attached by mutableStateOf(true)
+        internal set
 }
 
 @Composable
@@ -52,11 +62,21 @@ internal fun InlinePreview(
     initialHeight: Dp = 120.dp,
     content: @Composable (Modifier) -> Unit,
 ) {
-    DisposableEffect(Unit) {
-        // Keep counting the placeholders so releasing a view cannot immediately reattach it.
-        composedPreviewCount++
-        onDispose { composedPreviewCount-- }
+    // Attach from a coroutine, never from the placement callback, and detach only after the preview
+    // has stayed off screen. Scrolling therefore cannot oscillate the subtree every frame.
+    LaunchedEffect(viewportState) {
+        snapshotFlow { viewportState.visible.value }
+            .distinctUntilChanged()
+            .collect { visible ->
+                if (visible) {
+                    viewportState.attached = true
+                } else if (viewportState.attached) {
+                    delay(PREVIEW_DETACH_DELAY_MS)
+                    if (!viewportState.visible.value) viewportState.attached = false
+                }
+            }
     }
+
     var expanded by rememberSaveable { mutableStateOf(false) }
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
     val height = previewHeightPolicy(measuredHeight, windowHeight, expanded, initialHeight)
@@ -64,9 +84,9 @@ internal fun InlinePreview(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
-            .onVisibilityChanged(minFractionVisible = 0f) { viewportState.intersectsViewport = it },
+            .onVisibilityChanged(minFractionVisible = 0f) { viewportState.visible.value = it },
     ) {
-        if (viewportState.shouldAttach) {
+        if (viewportState.attached) {
             FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
                 content(Modifier.matchParentSize().then(fadeModifier))
             }
@@ -105,12 +125,13 @@ private fun FadingInlinePreview(
         }
     }
     val ready = isMeasured || timedOut
-    val previewAlpha by animateFloatAsState(
+    val previewAlpha = animateFloatAsState(
         if (ready) 1f else 0f,
         tween(260, easing = LinearOutSlowInEasing),
         label = "Inline preview",
     )
-    val needsLayer by remember { derivedStateOf { previewAlpha < 0.999f } }
-    val fadeModifier = if (needsLayer) Modifier.graphicsLayer { alpha = previewAlpha } else Modifier
-    content(fadeModifier)
+    // One modifier chain for the whole lifetime of the preview. Swapping a layer in and out while
+    // the list scrolls replaces layout nodes in the middle of the measure pass, and reading the
+    // alpha at draw time keeps the fade free of recomposition.
+    content(Modifier.graphicsLayer { alpha = previewAlpha.value })
 }

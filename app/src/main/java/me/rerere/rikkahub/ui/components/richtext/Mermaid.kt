@@ -29,7 +29,7 @@ fun Mermaid(
     val viewportState = remember { InlinePreviewViewportState() }
     var measuredHeight by remember(html) { mutableStateOf<Dp?>(null) }
     val jsInterface = remember(html) {
-        MermaidInterface { if (viewportState.shouldAttach) measuredHeight = it.dp }
+        MermaidInterface { if (viewportState.attached) measuredHeight = it.dp }
     }
     DisposableEffect(jsInterface) {
         onDispose { jsInterface.dispose() }

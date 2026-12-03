@@ -664,7 +664,7 @@ private fun InlinePreviewWebView(
     val viewportState = remember { InlinePreviewViewportState() }
     var measuredHeight by remember { mutableStateOf<Dp?>(null) }
     val bridge = remember {
-        InlinePreviewBridge { if (viewportState.shouldAttach) measuredHeight = it.dp }
+        InlinePreviewBridge { if (viewportState.attached) measuredHeight = it.dp }
     }
     DisposableEffect(bridge) {
         onDispose { bridge.dispose() }

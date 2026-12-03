@@ -385,13 +385,18 @@ private fun ChatListNormal(
                 items = conversation.messageNodes,
                 key = { index, item -> item.id },
             ) { index, node ->
+                val isLastNode = index == lastMessageIndex
                 Column(
-                    modifier = if (index == lastMessageIndex) Modifier.chatAnchorMinHeight(lastNodeMinHeight) else Modifier,
+                    // 常驻 modifier：随状态增删 layout/onSizeChanged 节点会在列表测量途中替换布局节点，
+                    // 崩溃点是 "LayoutNode should be attached to an owner"。非最后一条时补高恒为 0。
+                    modifier = Modifier.chatAnchorMinHeight(
+                        remember(isLastNode) { { if (isLastNode) lastNodeMinHeight.intValue else 0 } },
+                    ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ListSelectableItem(
                         key = node.id,
-                        modifier = if (node.id == scrollAnchor.nodeId) Modifier.chatAnchorMessage(scrollAnchor) else Modifier,
+                        modifier = Modifier.chatAnchorMessage(scrollAnchor, node.id),
                         onSelectChange = {
                             if (!selectedItems.contains(node.id)) {
                                 selectedItems.add(node.id)
