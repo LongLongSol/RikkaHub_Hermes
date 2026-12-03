@@ -8,8 +8,16 @@ package me.rerere.rikkahub.memlab
  * large DOM, and a Mermaid graph with dozens of edges.
  */
 internal object Scenes {
-    fun svg(): String = buildString {
-        append("<svg xmlns='http://www.w3.org/2000/svg' width='900' height='2600' viewBox='0 0 900 2600'>")
+    /** Same SVG artwork with a quarter of the shapes: tells content cost from viewport cost. */
+    fun svgLight(): String = svgShapes(rows = 30, cols = 34)
+
+    /** Same shape count squashed into a short document: tells whether cost follows the viewport. */
+    fun svgShort(): String = svgShapes(rows = 60, cols = 67, height = 700)
+
+    fun svg(): String = svgShapes(rows = 60, cols = 67, height = 2600)
+
+    private fun svgShapes(rows: Int, cols: Int, height: Int = 2600): String = buildString {
+        append("<svg xmlns='http://www.w3.org/2000/svg' width='900' height='$height' viewBox='0 0 900 $height'>")
         append("<defs>")
         for (i in 0 until 8) {
             append("<linearGradient id='g$i' x1='0' y1='0' x2='1' y2='1'>")
@@ -18,12 +26,12 @@ internal object Scenes {
             append("</linearGradient>")
         }
         append("</defs>")
-        append("<rect width='900' height='2600' fill='#101418'/>")
+        append("<rect width='900' height='$height' fill='#101418'/>")
         var row = 0
-        while (row < 60) {
+        while (row < rows) {
             var col = 0
-            while (col < 67) {
-                val index = row * 67 + col
+            while (col < cols) {
+                val index = row * cols + col
                 val x = 6 + col * 13
                 val y = 6 + row * 43
                 when (index % 3) {

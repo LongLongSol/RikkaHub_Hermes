@@ -100,6 +100,12 @@ private fun LabScene(scene: String, target: Float, churn: Boolean) {
                     "svg" -> SceneBlock("svg", offsets, density) {
                         HighlightCodeBlock(code = Scenes.svg(), language = "svg", completeCodeBlock = true)
                     }
+                    "svg-light" -> SceneBlock("svg", offsets, density) {
+                        HighlightCodeBlock(code = Scenes.svgLight(), language = "svg", completeCodeBlock = true)
+                    }
+                    "svg-short" -> SceneBlock("svg", offsets, density) {
+                        HighlightCodeBlock(code = Scenes.svgShort(), language = "svg", completeCodeBlock = true)
+                    }
                     "html" -> SceneBlock("html", offsets, density) {
                         HighlightCodeBlock(code = Scenes.html(), language = "html", completeCodeBlock = true)
                     }
