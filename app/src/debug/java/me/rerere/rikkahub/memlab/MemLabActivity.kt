@@ -106,6 +106,17 @@ private fun LabScene(scene: String, target: Float, churn: Boolean) {
                     "svg-short" -> SceneBlock("svg", offsets, density) {
                         HighlightCodeBlock(code = Scenes.svgShort(), language = "svg", completeCodeBlock = true)
                     }
+                    "short" -> {
+                        SceneBlock("svg", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.svgShort(), language = "svg", completeCodeBlock = true)
+                        }
+                        SceneBlock("html", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.htmlShort(), language = "html", completeCodeBlock = true)
+                        }
+                        SceneBlock("mermaid", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.mermaid(), language = "mermaid", completeCodeBlock = true)
+                        }
+                    }
                     "html" -> SceneBlock("html", offsets, density) {
                         HighlightCodeBlock(code = Scenes.html(), language = "html", completeCodeBlock = true)
                     }

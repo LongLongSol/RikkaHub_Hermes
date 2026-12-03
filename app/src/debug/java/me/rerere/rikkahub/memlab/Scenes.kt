@@ -46,7 +46,10 @@ internal object Scenes {
         append("</svg>")
     }
 
-    fun html(): String = """
+    /** Compact HTML page: renders under the platform cache limit on the current build too. */
+    fun htmlShort(): String = html(cells = 60)
+
+    fun html(cells: Int = 800): String = """
         <!doctype html>
         <html>
         <head>
@@ -67,7 +70,7 @@ internal object Scenes {
         <div id="grid"></div>
         <script>
           var grid = document.getElementById('grid');
-          for (var i = 0; i < 800; i++) {
+          for (var i = 0; i < $cells; i++) {
             var cell = document.createElement('div');
             cell.className = 'cell';
             cell.textContent = i;

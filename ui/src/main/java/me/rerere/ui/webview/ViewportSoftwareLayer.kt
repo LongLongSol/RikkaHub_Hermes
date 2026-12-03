@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.Rect
+import android.util.Log
 import android.view.View
 import android.widget.FrameLayout
 
@@ -23,6 +24,10 @@ import android.widget.FrameLayout
  * hold no bitmap at all, and on-screen ones cost the visible strip instead of the whole document.
  */
 internal class ViewportSoftwareLayer(context: Context) : FrameLayout(context) {
+    private companion object {
+        const val TAG = "PreviewLayer"
+    }
+
     private val visible = Rect()
     private var cache: Bitmap? = null
     private var cacheCanvas: Canvas? = null
@@ -67,6 +72,9 @@ internal class ViewportSoftwareLayer(context: Context) : FrameLayout(context) {
     }
 
     private fun releaseCache() {
+        if (cache != null && Log.isLoggable(TAG, Log.DEBUG)) {
+            Log.d(TAG, "release layer")
+        }
         cache?.recycle()
         cache = null
         cacheCanvas = null
@@ -83,6 +91,9 @@ internal class ViewportSoftwareLayer(context: Context) : FrameLayout(context) {
                 cache = it
                 cacheCanvas = Canvas(it)
                 cacheDirty = true
+                if (Log.isLoggable(TAG, Log.DEBUG)) {
+                    Log.d(TAG, "layer ${it.byteCount / 1024}KiB ${it.width}x${it.height}")
+                }
             }
         } catch (error: OutOfMemoryError) {
             null
