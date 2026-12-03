@@ -3,24 +3,35 @@ package me.rerere.rikkahub.ui.components.richtext
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onVisibilityChanged
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import me.rerere.rikkahub.R
 
 /** How long a preview stays attached after it leaves the viewport. */
 private const val PREVIEW_DETACH_DELAY_MS = 600L
@@ -67,20 +78,43 @@ internal fun InlinePreview(
             }
     }
 
-    // The document owns the size. Whatever the bridge last measured is the height, so a quiz that
-    // reveals its answer grows the preview and pushes the rest of the message down; hiding the
-    // answer gives that space back.
-    val height = previewHeightPolicy(measuredHeight, initialHeight)
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val windowHeight = LocalWindowInfo.current.containerDpSize.height
+    val height = previewHeightPolicy(measuredHeight, windowHeight, expanded, initialHeight)
+    val capped = isPreviewCapped(measuredHeight, windowHeight, expanded)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
+            // Keep the document from painting outside the window once it is collapsed again.
             .clipToBounds()
             .onVisibilityChanged(minFractionVisible = 0f) { viewportState.visible.value = it },
     ) {
         if (viewportState.attached) {
             FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
                 content(Modifier.matchParentSize().then(fadeModifier))
+            }
+            if (capped || expanded) {
+                val surface = MaterialTheme.colorScheme.surface
+                if (capped) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(64.dp)
+                            .background(Brush.verticalGradient(listOf(surface.copy(alpha = 0f), surface))),
+                    )
+                }
+                FilledTonalButton(
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp),
+                ) {
+                    Text(
+                        stringResource(
+                            if (expanded) R.string.code_block_collapse else R.string.code_block_expand
+                        )
+                    )
+                }
             }
         }
     }
