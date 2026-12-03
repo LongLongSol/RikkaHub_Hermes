@@ -3,6 +3,7 @@ package preview.lab;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Gravity;
@@ -189,6 +190,7 @@ public final class LabActivity extends Activity {
             long total = 0;
             StringBuilder sizes = new StringBuilder();
             StringBuilder heights = new StringBuilder();
+            Rect visible = new Rect();
             for (int i = 0; i < views.length; i++) {
                 if (current && views[i].getDrawingCache(true) != null) {
                     throw new IllegalStateException("The WebView also has its own software bitmap");
@@ -197,6 +199,20 @@ public final class LabActivity extends Activity {
                 // The drawing cache is disabled by default. Querying it does not build one.
                 long bytes = current ? LabHost.bitmapBytes(hosts[i])
                         : bitmap == null || bitmap.isRecycled() ? 0 : bitmap.getAllocationByteCount();
+                if (current) {
+                    // The same WebView stays attached even when its host has scrolled out of view.
+                    if (!views[i].isAttachedToWindow()) {
+                        throw new IllegalStateException("Preview " + i + " detached during scroll");
+                    }
+                    View host = hosts[i];
+                    long expected = host.getLocalVisibleRect(visible)
+                            && visible.intersect(0, 0, host.getWidth(), host.getHeight())
+                            ? 4L * visible.width() * visible.height() : 0;
+                    if (bytes != expected) {
+                        throw new IllegalStateException("Preview " + i + " at " + stage
+                                + " owns " + bytes + " bitmap bytes, expected " + expected);
+                    }
+                }
                 total += bytes;
                 sizes.append(' ').append(bytes);
                 heights.append(' ').append(views[i].getHeight());
@@ -267,11 +283,16 @@ public final class LabActivity extends Activity {
         for (int i = 0; i < views.length; i++) {
             WebView web = views[i];
             if (web == null) continue;
-            previews.removeView(hosts[i]);
+            // Exercise both renderer release while attached and whole-item detachment.
+            ViewGroup parent = (ViewGroup) web.getParent();
+            boolean childFirst = i % 2 == 0;
+            if (childFirst) parent.removeView(web);
+            else previews.removeView(hosts[i]);
             if (current && LabHost.bitmapBytes(hosts[i]) != 0) {
-                throw new IllegalStateException("Detached preview still owns a viewport bitmap");
+                throw new IllegalStateException("Released preview still owns a viewport bitmap");
             }
-            ((ViewGroup) web.getParent()).removeView(web);
+            if (childFirst) previews.removeView(hosts[i]);
+            else parent.removeView(web);
             web.destroy();
             views[i] = null;
             hosts[i] = null;
