@@ -95,17 +95,30 @@ private fun LabScene(scene: String, target: Float, churn: Boolean) {
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.titleMedium,
                 )
-                if (scene != "empty") {
-                    SceneBlock("svg", offsets, density) {
+                when (scene) {
+                    "empty" -> Unit
+                    "svg" -> SceneBlock("svg", offsets, density) {
                         HighlightCodeBlock(code = Scenes.svg(), language = "svg", completeCodeBlock = true)
                     }
-                    SceneBlock("html", offsets, density) {
+                    "html" -> SceneBlock("html", offsets, density) {
                         HighlightCodeBlock(code = Scenes.html(), language = "html", completeCodeBlock = true)
                     }
-                    SceneBlock("mermaid", offsets, density) {
+                    "mermaid" -> SceneBlock("mermaid", offsets, density) {
                         HighlightCodeBlock(code = Scenes.mermaid(), language = "mermaid", completeCodeBlock = true)
                     }
-                } else {
+                    else -> {
+                        SceneBlock("svg", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.svg(), language = "svg", completeCodeBlock = true)
+                        }
+                        SceneBlock("html", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.html(), language = "html", completeCodeBlock = true)
+                        }
+                        SceneBlock("mermaid", offsets, density) {
+                            HighlightCodeBlock(code = Scenes.mermaid(), language = "mermaid", completeCodeBlock = true)
+                        }
+                    }
+                }
+                if (scene == "empty") {
                     repeat(40) { index ->
                         Text(
                             text = "Filler paragraph $index with a few words of body text.",
