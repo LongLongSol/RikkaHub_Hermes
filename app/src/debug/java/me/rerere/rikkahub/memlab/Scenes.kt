@@ -1,0 +1,118 @@
+package me.rerere.rikkahub.memlab
+
+/**
+ * Deterministic heavy preview documents for the measurement scene.
+ *
+ * These are the three shapes the chat page struggles with when one message carries several
+ * previews: a long SVG with thousands of shapes, an interactive HTML page with a canvas and a
+ * large DOM, and a Mermaid graph with dozens of edges.
+ */
+internal object Scenes {
+    fun svg(): String = buildString {
+        append("<svg xmlns='http://www.w3.org/2000/svg' width='900' height='2600' viewBox='0 0 900 2600'>")
+        append("<defs>")
+        for (i in 0 until 8) {
+            append("<linearGradient id='g$i' x1='0' y1='0' x2='1' y2='1'>")
+            append("<stop offset='0' stop-color='hsl(${i * 45},70%,60%)'/>")
+            append("<stop offset='1' stop-color='hsl(${i * 45 + 30},70%,35%)'/>")
+            append("</linearGradient>")
+        }
+        append("</defs>")
+        append("<rect width='900' height='2600' fill='#101418'/>")
+        var row = 0
+        while (row < 60) {
+            var col = 0
+            while (col < 67) {
+                val index = row * 67 + col
+                val x = 6 + col * 13
+                val y = 6 + row * 43
+                when (index % 3) {
+                    0 -> append("<circle cx='${x + 5}' cy='${y + 18}' r='5' fill='url(#g${index % 8})'/>")
+                    1 -> append("<rect x='$x' y='$y' width='11' height='36' rx='2' fill='url(#g${index % 8})'/>")
+                    else -> append("<path d='M$x ${y + 36} L${x + 5} $y L${x + 10} ${y + 36} Z' fill='url(#g${index % 8})'/>")
+                }
+                col++
+            }
+            row++
+        }
+        append("</svg>")
+    }
+
+    fun html(): String = """
+        <!doctype html>
+        <html>
+        <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+          body { margin: 0; background: #12161c; color: #e6edf3; font: 12px system-ui, sans-serif; }
+          #stage { width: 100%; height: 220px; display: block; }
+          #grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; padding: 8px; }
+          .cell { background: #1f2630; border-radius: 4px; padding: 6px 2px; text-align: center; }
+          #bar { display: flex; gap: 8px; align-items: center; padding: 8px; }
+          button { background: #2f81f7; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; font: inherit; }
+          #out { color: #7ee787; }
+        </style>
+        </head>
+        <body>
+        <canvas id="stage" width="720" height="440"></canvas>
+        <div id="bar"><button id="tap">tap 0</button><span id="out">ready</span></div>
+        <div id="grid"></div>
+        <script>
+          var grid = document.getElementById('grid');
+          for (var i = 0; i < 800; i++) {
+            var cell = document.createElement('div');
+            cell.className = 'cell';
+            cell.textContent = i;
+            grid.appendChild(cell);
+          }
+          var stage = document.getElementById('stage');
+          var ctx = stage.getContext('2d');
+          var t = 0;
+          function frame() {
+            t += 1;
+            ctx.fillStyle = '#0b0f14';
+            ctx.fillRect(0, 0, stage.width, stage.height);
+            for (var k = 0; k < 220; k++) {
+              var angle = t * 0.01 + k * 0.11;
+              var radius = 40 + (k % 9) * 18;
+              ctx.fillStyle = 'hsl(' + ((k * 13 + t) % 360) + ',80%,60%)';
+              ctx.fillRect(360 + Math.cos(angle) * radius, 220 + Math.sin(angle) * radius, 6, 6);
+            }
+            requestAnimationFrame(frame);
+          }
+          frame();
+          var taps = 0;
+          document.getElementById('tap').addEventListener('click', function () {
+            taps += 1;
+            document.getElementById('tap').textContent = 'tap ' + taps;
+            document.getElementById('out').textContent = 'clicked ' + taps;
+          });
+          document.body.dataset.ready = '1';
+        </script>
+        </body>
+        </html>
+    """.trimIndent()
+
+    fun mermaid(): String = buildString {
+        append("flowchart TD\n")
+        append("  N0[Start]\n")
+        var index = 1
+        while (index <= 52) {
+            val previous = index - 1
+            val edgeIndex = 52 - index
+            if (edgeIndex % 4 == 0) {
+                append("  N$previous --> N$index\n")
+            } else if (edgeIndex % 4 == 1) {
+                append("  N$previous -.-> N$index\n")
+            } else if (edgeIndex % 4 == 2) {
+                append("  N$previous ==> N$index\n")
+            } else {
+                append("  N$previous -->|e$index| N$index\n")
+            }
+            if (index % 7 == 0 && previous > 2) {
+                append("  N$previous --> N${index - 3}\n")
+            }
+            index++
+        }
+    }
+}
