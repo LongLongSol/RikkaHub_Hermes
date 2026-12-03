@@ -103,8 +103,6 @@ import org.json.JSONObject
 import java.lang.ref.WeakReference
 import kotlin.time.Clock
 import android.graphics.Color as AndroidColor
-import android.view.View as AndroidView
-import android.webkit.WebView as AndroidWebView
 
 private const val COLLAPSE_LINES = 10
 private const val HTML_PREVIEW_UPDATE_INTERVAL_MS = 120L
@@ -552,13 +550,9 @@ private fun HighlightCodeActions(
     }
 }
 
-internal fun AndroidWebView.configureInlinePreviewRendering() {
-    setBackgroundColor(AndroidColor.TRANSPARENT)
-    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
-        // Keep the WebView draw functor out of the chat's offscreen layers on Android 12.
-        setLayerType(AndroidView.LAYER_TYPE_SOFTWARE, null)
-    }
-}
+// Android 12 cannot safely draw the WebView functor into the chat's offscreen layers.
+internal val useInlinePreviewSoftwareLayer: Boolean
+    get() = Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
 
 @Composable
 private fun ProgressiveHtmlPreview(code: String, complete: Boolean) {
@@ -691,8 +685,9 @@ private fun InlinePreviewWebView(
             state = state,
             modifier = modifier,
             showLoadingIndicator = false,
+            viewportSoftwareLayer = useInlinePreviewSoftwareLayer,
             onCreated = { webView ->
-                webView.configureInlinePreviewRendering()
+                webView.setBackgroundColor(AndroidColor.TRANSPARENT)
                 webView.setOnTouchListener { v, event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> bridge.isInteractiveTouch = false

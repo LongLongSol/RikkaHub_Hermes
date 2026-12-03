@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
@@ -121,16 +122,24 @@ private class MyWebViewClient(private val state: WebViewState) : WebViewClient()
     }
 }
 
-private class WebViewHost(context: Context, child: ComposeWebView) : FrameLayout(context) {
+private class WebViewHost(
+    context: Context,
+    child: ComposeWebView,
+    viewportSoftwareLayer: Boolean,
+) : FrameLayout(context) {
     val webView: ComposeWebView?
-        get() = getChildAt(0) as? ComposeWebView
+        get() = when (val content = getChildAt(0)) {
+            is ViewportSoftwareLayer -> content.webView as? ComposeWebView
+            else -> content as? ComposeWebView
+        }
 
     init {
-        addView(child, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        val content = if (viewportSoftwareLayer) ViewportSoftwareLayer(context, child) else child
+        addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 }
 
-private class ComposeWebView(context: Context) : WebView(context) {
+private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentView(context) {
     @Volatile
     var isReleased: Boolean = false
         private set
@@ -199,7 +208,7 @@ private class ComposeWebView(context: Context) : WebView(context) {
 
         // Remove only our child, outside the current Compose layout or WebView callback.
         mainHandler.post {
-            (parent as? WebViewHost)?.removeView(this)
+            (parent as? ViewGroup)?.removeView(this)
             Choreographer.getInstance().postFrameCallback {
                 // The frame callback runs before traversal. Post back after the frame.
                 mainHandler.post {
@@ -225,6 +234,7 @@ fun WebView(
     modifier: Modifier = Modifier,
     onCreated: (WebView) -> Unit = {},
     showLoadingIndicator: Boolean = true,
+    viewportSoftwareLayer: Boolean = false,
     onUpdated: (WebView) -> Unit = {},
 ) {
     Box(modifier = modifier) {
@@ -234,7 +244,7 @@ fun WebView(
                     webViewClient = releasedWebViewClient
                     onCreated(this)
                 }
-                WebViewHost(context, webView).apply {
+                WebViewHost(context, webView, viewportSoftwareLayer).apply {
                     layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
                 }
             },
