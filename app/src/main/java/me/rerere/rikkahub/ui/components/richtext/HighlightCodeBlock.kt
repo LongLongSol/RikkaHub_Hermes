@@ -552,9 +552,17 @@ private fun HighlightCodeActions(
     }
 }
 
+/**
+ * Android 12 cannot composite a WebView draw functor inside the chat's scrolling layers, so inline
+ * previews render in software there. [me.rerere.ui.webview.ViewportSoftwareLayer] keeps that
+ * software surface limited to the part of the preview that is actually on screen.
+ */
+internal val useInlinePreviewSoftwareLayer: Boolean
+    get() = Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
+
 internal fun AndroidWebView.configureInlinePreviewRendering() {
     setBackgroundColor(AndroidColor.TRANSPARENT)
-    if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
+    if (useInlinePreviewSoftwareLayer) {
         // Keep the WebView draw functor out of the chat's offscreen layers on Android 12.
         setLayerType(AndroidView.LAYER_TYPE_SOFTWARE, null)
     }
@@ -691,6 +699,7 @@ private fun InlinePreviewWebView(
             state = state,
             modifier = modifier,
             showLoadingIndicator = false,
+            softwareViewportLayer = useInlinePreviewSoftwareLayer,
             onCreated = { webView ->
                 webView.configureInlinePreviewRendering()
                 webView.setOnTouchListener { v, event ->

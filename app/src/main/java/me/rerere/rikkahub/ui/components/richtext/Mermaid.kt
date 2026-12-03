@@ -54,6 +54,7 @@ fun Mermaid(
             state = webViewState,
             modifier = previewModifier,
             showLoadingIndicator = false,
+            softwareViewportLayer = useInlinePreviewSoftwareLayer,
             onCreated = { it.configureInlinePreviewRendering() },
         )
     }
