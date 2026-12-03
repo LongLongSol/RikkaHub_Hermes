@@ -14,8 +14,8 @@ runs=${3:-3}
 out=${4:?out dir}
 scene=${5:-mixed}
 positions=${6:-0,0.5,1}
-pkg=me.rerere.rikkahub
-activity=$pkg/.memlab.MemLabActivity
+pkg=${PKG:-me.rerere.rikkahub.debug}
+activity=$pkg/me.rerere.rikkahub.memlab.MemLabActivity
 adb_bin=${ADB:-adb}
 mkdir -p "$out"
 
@@ -30,7 +30,7 @@ sample_memory() {
     for pid in $app $renderer; do
         $adb_bin shell dumpsys meminfo --local -s "$pid" > "$out/$stage-$pid.meminfo"
         local value
-        value=$(rg -o 'TOTAL PSS:\s*[0-9]+' "$out/$stage-$pid.meminfo" | rg -o '[0-9]+' | head -1)
+        value=$(grep -oE 'TOTAL PSS: *[0-9]+' "$out/$stage-$pid.meminfo" | grep -oE '[0-9]+' | head -1)
         echo "$pid $value" >> "$out/$stage.pss"
     done
     awk '{ sum += $2 } END { printf "%d\n", sum }' "$out/$stage.pss"
@@ -39,7 +39,7 @@ sample_memory() {
 wait_for() {
     local pattern=$1 limit=${2:-120}
     for ((i = 0; i < limit; i++)); do
-        if rg -q "$pattern" "$out/lab.log" 2>/dev/null; then return 0; fi
+        if grep -qE "$pattern" "$out/lab.log" 2>/dev/null; then return 0; fi
         sleep 1
     done
     echo "timeout waiting for $pattern" >&2
@@ -49,8 +49,8 @@ wait_for() {
 
 $adb_bin install --no-incremental -r "$apk" > /dev/null
 echo "label=$label scene=$scene" > "$out/meta.txt"
-$adb_bin shell dumpsys package "$pkg" | rg -m1 'versionName|lastUpdateTime' >> "$out/meta.txt" || true
-$adb_bin shell dumpsys webviewupdate | rg -m2 'Current WebView package|versionName' >> "$out/meta.txt" || true
+$adb_bin shell dumpsys package "$pkg" | grep -m2 -E 'versionName|lastUpdateTime' >> "$out/meta.txt" || true
+$adb_bin shell dumpsys webviewupdate | grep -m2 -E 'Current WebView package|versionName' >> "$out/meta.txt" || true
 
 for run in $(seq 1 "$runs"); do
     for position in ${positions//,/ }; do
