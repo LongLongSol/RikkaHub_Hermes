@@ -190,28 +190,37 @@ private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentVi
     fun release(rendererGone: Boolean = false) {
         if (isReleased) return
         isReleased = true
-        (parent as? ViewportSoftwareLayer)?.clearViewport()
-        visibility = View.GONE
-        isFocusable = false
-        clearFocus()
-        setOnTouchListener(null)
+        try {
+            (parent as? ViewportSoftwareLayer)?.clearViewport()
+            visibility = View.GONE
+            isFocusable = false
+            clearFocus()
+            setOnTouchListener(null)
 
-        if (!rendererGone) {
-            webViewClient = releasedWebViewClient
-            stopLoading()
-            onPause()
-            registeredInterfaces.keys.forEach(::removeJavascriptInterface)
-            webChromeClient = null
+            if (!rendererGone) {
+                webViewClient = releasedWebViewClient
+                stopLoading()
+                onPause()
+                registeredInterfaces.keys.forEach(::removeJavascriptInterface)
+                webChromeClient = null
+            }
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "WebView cleanup failed before removal", error)
+        } finally {
+            // Always queue destruction once, even if WebView cleanup fails.
+            scheduleDestruction()
+            registeredInterfaces = emptyMap()
+            boundState?.takeIf { it.webView === this }?.let { state ->
+                state.isLoading = false
+                state.loadingProgress = 0f
+            }
+            detachState()
+            loadedContent = null
+            tag = null
         }
-        registeredInterfaces = emptyMap()
-        boundState?.takeIf { it.webView === this }?.let { state ->
-            state.isLoading = false
-            state.loadingProgress = 0f
-        }
-        detachState()
-        loadedContent = null
-        tag = null
+    }
 
+    private fun scheduleDestruction() {
         // Remove only our child, outside the current Compose layout or WebView callback.
         mainHandler.post {
             when (val host = parent) {
@@ -253,12 +262,17 @@ fun WebView(
     Box(modifier = modifier) {
         AndroidView(
             factory = { context ->
-                val webView = ComposeWebView(context).apply {
-                    webViewClient = releasedWebViewClient
-                    onCreated(this)
-                }
-                WebViewHost(context, webView, viewport).apply {
-                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+                val webView = ComposeWebView(context)
+                try {
+                    webView.webViewClient = releasedWebViewClient
+                    onCreated(webView)
+                    WebViewHost(context, webView, viewport).apply {
+                        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+                    }
+                } catch (error: RuntimeException) {
+                    viewport?.layer = null
+                    webView.release()
+                    throw error
                 }
             },
             modifier = Modifier.fillMaxWidth().then(viewport?.modifier ?: Modifier),
