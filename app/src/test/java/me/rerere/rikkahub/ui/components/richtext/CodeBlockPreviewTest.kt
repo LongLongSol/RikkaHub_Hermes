@@ -12,15 +12,20 @@ import org.junit.Test
 
 class CodeBlockPreviewTest {
     @Test
-    fun `preview uses natural height up to three window heights`() {
-        assertEquals(1_200.dp, previewHeightPolicy(1_200.dp, 600.dp, expanded = false))
-        assertEquals(1_800.dp, previewHeightPolicy(1_800.dp, 600.dp, expanded = false))
+    fun `preview grows with its content up to a window-wide cap`() {
+        assertEquals(300.dp, previewHeightPolicy(300.dp, 600.dp, expanded = false))
+        assertEquals(420.dp, previewHeightPolicy(420.dp, 600.dp, expanded = false))
+        assertEquals(420.dp, previewHeightPolicy(1_200.dp, 600.dp, expanded = false))
+        assertEquals(420.dp, previewHeightPolicy(1_800.dp, 600.dp, expanded = false))
     }
 
     @Test
-    fun `preview collapses extreme heights until expanded`() {
-        assertEquals(720.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = false))
+    fun `expanding shows the whole document and collapsing returns to the cap`() {
+        assertEquals(420.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = false))
         assertEquals(1_801.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = true))
+        assertTrue(isPreviewCapped(1_801.dp, 600.dp, expanded = false))
+        assertFalse(isPreviewCapped(1_801.dp, 600.dp, expanded = true))
+        assertFalse(isPreviewCapped(300.dp, 600.dp, expanded = false))
     }
 
     @Test

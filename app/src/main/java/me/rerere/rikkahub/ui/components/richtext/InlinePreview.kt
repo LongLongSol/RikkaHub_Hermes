@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onVisibilityChanged
@@ -80,30 +81,39 @@ internal fun InlinePreview(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
     val height = previewHeightPolicy(measuredHeight, windowHeight, expanded, initialHeight)
+    val capped = isPreviewCapped(measuredHeight, windowHeight, expanded)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
+            // Keep the document from painting outside the window once it is collapsed again.
+            .clipToBounds()
             .onVisibilityChanged(minFractionVisible = 0f) { viewportState.visible.value = it },
     ) {
         if (viewportState.attached) {
             FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
                 content(Modifier.matchParentSize().then(fadeModifier))
             }
-            if (measuredHeight != null && height < measuredHeight) {
+            if (capped || expanded) {
                 val surface = MaterialTheme.colorScheme.surface
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(64.dp)
-                        .background(Brush.verticalGradient(listOf(surface.copy(alpha = 0f), surface))),
-                )
+                if (capped) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(64.dp)
+                            .background(Brush.verticalGradient(listOf(surface.copy(alpha = 0f), surface))),
+                    )
+                }
                 FilledTonalButton(
-                    onClick = { expanded = true },
+                    onClick = { expanded = !expanded },
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp),
                 ) {
-                    Text(stringResource(R.string.code_block_expand))
+                    Text(
+                        stringResource(
+                            if (expanded) R.string.code_block_collapse else R.string.code_block_expand
+                        )
+                    )
                 }
             }
         }
