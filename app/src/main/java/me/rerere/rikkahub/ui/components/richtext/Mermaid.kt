@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import android.webkit.JavascriptInterface
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -12,7 +10,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.utils.escapeHtml
@@ -28,11 +25,11 @@ fun Mermaid(
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
     val html = remember(code, colorScheme) { buildMermaidHtml(code, colorScheme) }
-    var contentHeightDp by remember(html) { mutableStateOf<Dp?>(null) }
+    val viewportState = remember { InlinePreviewViewportState() }
+    var measuredHeight by remember(html) { mutableStateOf<Dp?>(null) }
     val jsInterface = remember(html) {
-        MermaidInterface { contentHeightDp = it.coerceAtLeast(24).dp }
+        MermaidInterface { if (viewportState.shouldAttach) measuredHeight = it.dp }
     }
     DisposableEffect(jsInterface) {
         onDispose { jsInterface.dispose() }
@@ -52,13 +49,10 @@ fun Mermaid(
         }
     )
 
-    FadingInlinePreview(isMeasured = contentHeightDp != null) { fadeModifier ->
+    InlinePreview(viewportState, measuredHeight, modifier) { previewModifier ->
         WebView(
             state = webViewState,
-            modifier = modifier
-                .then(fadeModifier)
-                .fillMaxWidth()
-                .height((contentHeightDp ?: 120.dp).coerceAtMost(maxPreviewHeightDp)),
+            modifier = previewModifier,
             showLoadingIndicator = false,
             onCreated = { it.configureInlinePreviewRendering() },
         )

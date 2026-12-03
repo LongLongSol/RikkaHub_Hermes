@@ -21,3 +21,9 @@ The reported failure occurs on a OnePlus PFGM00 running Android 12 (arm64) when 
 `git diff --check` passed. The lifecycle and draw paths were reviewed statically. No Gradle build or device run was performed on this host.
 
 On the OnePlus, compare the base and fixed builds using the same WebView provider and the same conversation. Render several closed SVG and HTML previews and a Mermaid diagram, then repeatedly scroll them out of view and back at both drag and fling speeds. Confirm that recycled previews render again and that sizing, the top fade, Haze, and interactive HTML gestures still work. Repeat on a newer Android release to exercise the hardware path. For a controlled diagnosis on the OnePlus, compare with the software-layer call disabled while keeping the new lifecycle code. Record the provider version and native crash log for any failure to distinguish a HWUI abort from WebView renderer termination.
+
+## Inline preview height
+
+SVG, HTML, and Mermaid previews use their measured content height with a 120 dp minimum. A preview taller than three window heights starts at 1.2 window heights with a bottom fade and an Expand button. Expanding restores its natural height.
+
+When more than three inline previews share the composition, previews outside the window keep their last measured layout space and release the WebView through the existing lifecycle. Returning to the viewport recreates the WebView, and progressive previews replay their latest content once the page is ready.

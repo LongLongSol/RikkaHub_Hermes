@@ -12,9 +12,6 @@ import android.webkit.JavascriptInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,7 +37,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,13 +47,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -558,31 +552,6 @@ private fun HighlightCodeActions(
     }
 }
 
-@Composable
-internal fun FadingInlinePreview(
-    isMeasured: Boolean,
-    timeoutMillis: Long? = null,
-    content: @Composable (Modifier) -> Unit,
-) {
-    var timedOut by remember { mutableStateOf(false) }
-    if (timeoutMillis != null) {
-        LaunchedEffect(isMeasured, timeoutMillis) {
-            if (isMeasured) return@LaunchedEffect
-            delay(timeoutMillis)
-            timedOut = true
-        }
-    }
-    val ready = isMeasured || timedOut
-    val previewAlpha by animateFloatAsState(
-        if (ready) 1f else 0f,
-        tween(260, easing = LinearOutSlowInEasing),
-        label = "Inline preview",
-    )
-    val needsLayer by remember { derivedStateOf { previewAlpha < 0.999f } }
-    val fadeModifier = if (needsLayer) Modifier.graphicsLayer { alpha = previewAlpha } else Modifier
-    content(fadeModifier)
-}
-
 internal fun AndroidWebView.configureInlinePreviewRendering() {
     setBackgroundColor(AndroidColor.TRANSPARENT)
     if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
@@ -661,7 +630,7 @@ private fun StreamingSvgPreview(svg: String, complete: Boolean) {
     val currentComplete by rememberUpdatedState(complete)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val initialHeight = if (aspectRatio != null && maxWidth > 0.dp) {
-            (maxWidth / aspectRatio).coerceAtLeast(24.dp)
+            maxWidth / aspectRatio
         } else {
             120.dp
         }
@@ -692,10 +661,10 @@ private fun InlinePreviewWebView(
     timeoutMillis: Long? = null,
     initialHeight: Dp = 120.dp,
 ): WebViewState {
-    val maxPreviewHeightDp = (LocalWindowInfo.current.containerDpSize.height * 0.7f).coerceAtLeast(120.dp)
-    var measuredHeight by remember { mutableStateOf<Int?>(null) }
+    val viewportState = remember { InlinePreviewViewportState() }
+    var measuredHeight by remember { mutableStateOf<Dp?>(null) }
     val bridge = remember {
-        InlinePreviewBridge { measuredHeight = it.coerceAtLeast(24) }
+        InlinePreviewBridge { if (viewportState.shouldAttach) measuredHeight = it.dp }
     }
     DisposableEffect(bridge) {
         onDispose { bridge.dispose() }
@@ -717,12 +686,10 @@ private fun InlinePreviewWebView(
     }
     SideEffect { state.content = document }
 
-    FadingInlinePreview(isMeasured = measuredHeight != null, timeoutMillis = timeoutMillis) { fadeModifier ->
+    InlinePreview(viewportState, measuredHeight, timeoutMillis = timeoutMillis, initialHeight = initialHeight) { modifier ->
         WebView(
             state = state,
-            modifier = fadeModifier
-                .fillMaxWidth()
-                .height((measuredHeight?.dp ?: initialHeight).coerceAtMost(maxPreviewHeightDp)),
+            modifier = modifier,
             showLoadingIndicator = false,
             onCreated = { webView ->
                 webView.configureInlinePreviewRendering()

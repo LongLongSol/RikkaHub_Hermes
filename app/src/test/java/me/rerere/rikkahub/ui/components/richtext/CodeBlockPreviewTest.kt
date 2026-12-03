@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import androidx.compose.ui.unit.dp
 import me.rerere.bettertext.markdown.MarkdownBlock
 import me.rerere.bettertext.markdown.MarkdownStreamParser
 import org.junit.Assert.assertEquals
@@ -10,6 +11,38 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CodeBlockPreviewTest {
+    @Test
+    fun `preview uses natural height up to three window heights`() {
+        assertEquals(1_200.dp, previewHeightPolicy(1_200.dp, 600.dp, expanded = false))
+        assertEquals(1_800.dp, previewHeightPolicy(1_800.dp, 600.dp, expanded = false))
+    }
+
+    @Test
+    fun `preview collapses extreme heights until expanded`() {
+        assertEquals(720.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = false))
+        assertEquals(1_801.dp, previewHeightPolicy(1_801.dp, 600.dp, expanded = true))
+    }
+
+    @Test
+    fun `unmeasured preview uses its initial height or the floor`() {
+        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false))
+        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 24.dp))
+        assertEquals(320.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 320.dp))
+        assertEquals(120.dp, previewHeightPolicy(null, 600.dp, expanded = false, initialHeightDp = 1_801.dp))
+    }
+
+    @Test
+    fun `measured and collapsed heights stay above the floor`() {
+        assertEquals(120.dp, previewHeightPolicy(24.dp, 600.dp, expanded = false))
+        assertEquals(120.dp, previewHeightPolicy(24.dp, 600.dp, expanded = true))
+        assertEquals(120.dp, previewHeightPolicy(400.dp, 80.dp, expanded = false))
+    }
+
+    @Test
+    fun `preview keeps natural height while the window height is unavailable`() {
+        assertEquals(400.dp, previewHeightPolicy(400.dp, 0.dp, expanded = false))
+    }
+
     @Test
     fun `a closed fence or an ended stream completes the code block`() {
         assertFalse(isCodeBlockComplete(fenceClosed = false, streaming = true))
