@@ -37,7 +37,9 @@ internal object Scenes {
                 when (index % 3) {
                     0 -> append("<circle cx='${x + 5}' cy='${y + 18}' r='5' fill='url(#g${index % 8})'/>")
                     1 -> append("<rect x='$x' y='$y' width='11' height='36' rx='2' fill='url(#g${index % 8})'/>")
-                    else -> append("<path d='M$x ${y + 36} L${x + 5} $y L${x + 10} ${y + 36} Z' fill='url(#g${index % 8})'/>")
+                    else -> append(
+                        "<path d='M$x ${y + 36} L${x + 5} $y L${x + 10} ${y + 36} Z' fill='url(#g${index % 8})'/>"
+                    )
                 }
                 col++
             }
