@@ -2,6 +2,7 @@ package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -14,10 +15,10 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.encodeUtf8
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.uuid.Uuid
 
 /**
  * 把 Hermes 当作“远程 agent”的 Provider：
@@ -49,7 +50,9 @@ class HermesProvider(
         messages: List<UIMessage>,
         params: TextGenerationParams,
     ): Flow<StreamChunk> = flow {
-        val prompt = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
+        // TODO: 通过 Hermes 的附件协议发送本条消息的附件。
+        val prompt = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint }
+            ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty()
         if (prompt.isBlank()) return@flow
 
         val key = sessionKey(providerSetting.baseUrl, providerSetting.apiKey)
@@ -62,22 +65,14 @@ class HermesProvider(
                 if (sessions[key] !== entry) return@withLock
 
                 val gateway = entry.gateway
-                val textId = Uuid.random().toString()
                 try {
                     gateway.ensureConnected()
-                    emit(StreamChunk.TextStart(textId))
-                    gateway.submit(prompt).collect { event ->
-                        when (event) {
-                            is HermesGateway.Event.Delta -> emit(StreamChunk.TextDelta(textId, event.text))
-                            HermesGateway.Event.Done -> Unit
-                        }
-                    }
+                    emitAll(gateway.submit(prompt))
                 } catch (e: Exception) {
                     gateway.close()
                     sessions.remove(key, entry)
                     throw e
                 }
-                emit(StreamChunk.TextEnd(textId))
                 return@flow
             }
         }

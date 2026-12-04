@@ -82,7 +82,10 @@ private class ReasoningState(
 }
 
 @Composable
-private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<ReasoningState, Boolean> {
+private fun rememberReasoningState(
+    reasoning: UIMessagePart.Reasoning,
+    autoPreview: Boolean,
+): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current.displaySetting
     val loading = reasoning.finishedAt == null
     val scrollState = rememberScrollState()
@@ -94,9 +97,9 @@ private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<Rea
         )
     }
 
-    LaunchedEffect(state, loading, settings.showThinkingContent, settings.autoCloseThinking) {
+    LaunchedEffect(state, loading, autoPreview, settings.showThinkingContent, settings.autoCloseThinking) {
         if (loading) {
-            if (!state.expandState.expanded && settings.showThinkingContent) {
+            if (autoPreview && !state.expandState.expanded && settings.showThinkingContent) {
                 state.expandState = ReasoningCardState.Preview
             }
         } else if (state.expandState.expanded) {
@@ -209,8 +212,9 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     assistant: Assistant?,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
+    autoPreview: Boolean = true,
 ) {
-    val (state, loading) = rememberReasoningState(reasoning)
+    val (state, loading) = rememberReasoningState(reasoning, autoPreview)
     val thinkingTitle = if (loading) {
         remember(reasoning.reasoning) { reasoning.reasoning.extractThinkingTitle() }
     } else {
@@ -221,7 +225,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
 
     ControlledChainOfThoughtStep(
         expanded = state.expandState == ReasoningCardState.Expanded,
-        onExpandedChange = { state.onExpandedChange(it, loading) },
+        onExpandedChange = { state.onExpandedChange(it, loading && autoPreview) },
         icon = {
             Icon(
                 imageVector = HugeIcons.Idea01,

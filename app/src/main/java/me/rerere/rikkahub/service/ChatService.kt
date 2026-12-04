@@ -35,6 +35,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -51,7 +52,9 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
@@ -513,8 +516,9 @@ class ChatService(
                 ensureInitialized(session)
                 finishInterruptedPendingTools(session)
 
-                val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
-                val processedContent = queued.parts.replaceUserRegexes(assistant)
+                val settings = settingsStore.awaitLoaded()
+                val conversation = session.state.value
+                val processedContent = prepareUserParts(settings, conversation, queued.parts)
 
                 val previousIds = session.state.value.currentMessages.mapTo(HashSet()) { it.id }
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
@@ -581,6 +585,7 @@ class ChatService(
                 // 存成 user 节点：重新生成和分支都和普通消息一样
                 session.update { it.copy(messageNodes = it.messageNodes + notices.toNoticeNode()) }
                 session.flush()
+                if (settingsStore.awaitLoaded().usesHermes(session.state.value)) return@launchGenerationJob
                 runTurn(session)
                 _generationDoneFlow.emit(conversationId)
             } catch (e: NotFoundException) {
@@ -728,12 +733,21 @@ class ChatService(
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
             val turn = requestFactory.createContext(settings, conversation)
+            val isHermes = turn.providerSetting is ProviderSetting.Hermes
+            val hermesInput = if (isHermes) {
+                target.history.lastOrNull()?.takeIf { message ->
+                    message.role == MessageRole.USER && !message.isSynthetic && !message.isContextCheckpoint &&
+                        message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
+                } ?: return TurnResult.Finished(AgentFinishReason.Completed)
+            } else {
+                null
+            }
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
                 turn.model.displayName
             }
-            warnIfToolsUnavailable(turn, conversationId)
+            if (!isHermes) warnIfToolsUnavailable(turn, conversationId)
 
             var finishReason: AgentFinishReason? = null
             // 上一段是压缩后新开的；摘要加系统提示词本身就超过阈值时再压也没用，这一轮不再压缩
@@ -744,25 +758,30 @@ class ChatService(
                 while (true) {
                     val replyNodeId = target.nodeId
                     val freshReply = afterCompression
-                    val (request, hooks) = requestFactory.createAgent(
-                        turn = turn,
-                        messages = target.history,
-                        processingStatus = session.processingStatus,
-                        takePendingParts = session.inbox::takeNotices,
-                        pauseAfterTools = pause@{ message ->
-                            if (!canCompress || compressionUseless) return@pause false
-                            // 同一条回复只试一次，压缩失败后接着它写时不再重试
-                            if (message.id == session.autoCompressedReplyId) return@pause false
-                            if (!reachesAutoCompressThreshold(turn.model, message.contextTokens())) return@pause false
-                            if (freshReply && (message.stepCount ?: 0) <= 1) {
-                                compressionUseless = true
-                                return@pause false
-                            }
-                            true
-                        },
-                    )
+                    val events = if (hermesInput != null) {
+                        requestFactory.streamHermes(turn, hermesInput)
+                    } else {
+                        val (request, hooks) = requestFactory.createAgent(
+                            turn = turn,
+                            messages = target.history,
+                            processingStatus = session.processingStatus,
+                            takePendingParts = session.inbox::takeNotices,
+                            pauseAfterTools = pause@{ message ->
+                                if (!canCompress || compressionUseless) return@pause false
+                                // 同一条回复只试一次，压缩失败后接着它写时不再重试
+                                if (message.id == session.autoCompressedReplyId) return@pause false
+                                if (!reachesAutoCompressThreshold(turn.model, message.contextTokens())) return@pause false
+                                if (freshReply && (message.stepCount ?: 0) <= 1) {
+                                    compressionUseless = true
+                                    return@pause false
+                                }
+                                true
+                            },
+                        )
+                        runAgent(request, hooks)
+                    }
                     finishReason = null
-                    runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
+                    events.flowOn(Dispatchers.IO).collect { event ->
                         when (event) {
                             is AgentEvent.MessageUpdated -> {
                                 // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
@@ -821,7 +840,7 @@ class ChatService(
 
             val reason = checkNotNull(finishReason)
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
-            if (reason !is AgentFinishReason.AwaitingApproval) {
+            if (!isHermes && reason !is AgentFinishReason.AwaitingApproval) {
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
                 if (turn.assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(session.state.value)
@@ -1490,9 +1509,15 @@ class ChatService(
         val settings = settingsStore.awaitLoaded()
 
         mutate(conversationId) { conversation ->
-            conversation.editMessage(messageId, parts.replaceUserRegexes(settings.getStoredAssistantOf(conversation)))
+            conversation.editMessage(messageId, prepareUserParts(settings, conversation, parts))
         }
     }
+
+    private fun Settings.usesHermes(conversation: Conversation): Boolean =
+        getChatModelOf(conversation)?.findProvider(providers) is ProviderSetting.Hermes
+
+    private fun prepareUserParts(settings: Settings, conversation: Conversation, parts: List<UIMessagePart>) =
+        if (settings.usesHermes(conversation)) parts else parts.replaceUserRegexes(settings.getStoredAssistantOf(conversation))
 
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,

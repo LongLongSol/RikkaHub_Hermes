@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -46,6 +47,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -53,7 +55,6 @@ import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.Tick01
-import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
@@ -64,6 +65,7 @@ import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.ui.components.DotLoading
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -73,29 +75,53 @@ import kotlin.time.DurationUnit
 @Composable
 fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool) {
     val loading = !tool.isFinished
-    ChainOfThoughtStep(
+    val failed = tool.status == ServerToolStatus.FAILED
+    val color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+    var expanded by remember(failed) { mutableStateOf(failed) }
+    val summary = ((tool.metadata?.get("summary") ?: tool.metadata?.get("context")) as? JsonPrimitive)?.contentOrNull
+    ControlledChainOfThoughtStep(
+        expanded = expanded,
+        onExpandedChange = { expanded = it },
         icon = {
             if (loading) {
                 DotLoading(size = 10.dp)
             } else {
                 Icon(
-                    imageVector = HugeIcons.Tools,
-                    contentDescription = null,
+                    imageVector = if (failed) HugeIcons.Cancel01 else HugeIcons.Tick01,
+                    contentDescription = if (failed) "Failed" else "Succeeded",
                     modifier = Modifier.size(16.dp),
-                    tint = LocalContentColor.current.copy(alpha = 0.7f),
+                    tint = color,
                 )
             }
         },
         label = {
             Text(
-                text = stringResource(R.string.chat_message_tool_call_generic, tool.toolName),
+                text = if (summary.isNullOrBlank()) tool.toolName else "${tool.toolName} · $summary",
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.secondary,
+                color = color,
                 modifier = Modifier.shimmer(isLoading = loading),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         },
+        content = if (tool.input == null && tool.output == null) null else {
+            {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    tool.input?.let { ServerToolDetail(stringResource(R.string.chat_message_usage_input), it) }
+                    tool.output?.let { ServerToolDetail(stringResource(R.string.chat_message_tool_call_result), it) }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ServerToolDetail(label: String, value: JsonElement) {
+    Text(label, style = MaterialTheme.typography.labelSmall)
+    Text(
+        text = remember(value) { (value as? JsonPrimitive)?.contentOrNull ?: JsonInstantPretty.encodeToString(value) },
+        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 

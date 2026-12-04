@@ -10,12 +10,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.ServerToolStatus
+import me.rerere.ai.ui.StreamChunk
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,11 +37,6 @@ class HermesGateway(
     baseUrl: String,
     private val token: String,
 ) {
-    sealed interface Event {
-        data class Delta(val text: String) : Event
-        data object Done : Event
-    }
-
     private val json = Json { ignoreUnknownKeys = true }
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -186,16 +186,12 @@ class HermesGateway(
                     send(2L, sessionMethod, sessionParams)
                 }
 
-                "message.delta" -> {
-                    val text = payload?.string("text")
-                    if (!text.isNullOrEmpty()) turn?.events?.trySend(Event.Delta(text))
-                }
-
+                "message.delta" -> payload?.string("text")?.let { turn?.text(it) }
+                "reasoning.delta" -> payload?.string("text")?.let { turn?.reasoning(it) }
+                "tool.start" -> payload?.let { turn?.toolStart(it) }
+                "tool.complete" -> payload?.let { turn?.toolComplete(it) }
                 "message.complete", "turn.end" -> {
-                    turn?.events?.let {
-                        it.trySend(Event.Done)
-                        it.close()
-                    }
+                    turn?.finish(payload?.string("text"))
                     turn = null
                 }
 
@@ -228,10 +224,10 @@ class HermesGateway(
             socket = null
         }
 
-        fun submit(text: String): Flow<Event> {
+        fun submit(text: String): Flow<StreamChunk> {
             val sid = sessionId ?: throw IOException("会话尚未连接")
             check(turn == null) { "会话已有请求正在运行" }
-            val current = Turn(nextId++, Channel(Channel.UNLIMITED))
+            val current = Turn(nextId++)
             turn = current
             send(current.requestId, "prompt.submit", buildJsonObject {
                 put("session_id", sid)
@@ -252,12 +248,94 @@ class HermesGateway(
         }
     }
 
-    private data class Turn(val requestId: Long, val events: Channel<Event>)
+    private inner class Turn(val requestId: Long) {
+        val events = Channel<StreamChunk>(Channel.UNLIMITED)
+        private val toolIds = mutableSetOf<String>()
+        private var textId: String? = null
+        private var reasoningId: String? = null
+        private var hasText = false
+
+        fun text(delta: String) {
+            endReasoning()
+            val id = textId ?: UUID.randomUUID().toString().also { textId = it }
+            events.trySend(StreamChunk.TextDelta(id, delta))
+            hasText = true
+        }
+
+        fun reasoning(delta: String) {
+            endText()
+            val id = reasoningId ?: UUID.randomUUID().toString().also {
+                reasoningId = it
+                events.trySend(StreamChunk.ReasoningStart(it))
+            }
+            events.trySend(StreamChunk.ReasoningDelta(id, delta))
+        }
+
+        fun toolStart(payload: JsonObject) {
+            val id = payload.string("tool_id") ?: payload.string("tool_call_id") ?: return
+            val name = payload.string("name") ?: payload.string("tool_name") ?: return
+            if (!toolIds.add(id)) return
+            endText()
+            endReasoning()
+            events.trySend(StreamChunk.ServerToolStart(
+                id = id,
+                toolName = name,
+                input = payload["args"].unlessNull() ?: payload["args_text"].unlessNull(),
+                metadata = payload["context"].unlessNull()?.let { JsonObject(mapOf("context" to it)) },
+            ))
+        }
+
+        fun toolComplete(payload: JsonObject) {
+            val id = payload.string("tool_id") ?: payload.string("tool_call_id") ?: return
+            if (id !in toolIds) toolStart(payload)
+            val result = payload["result"].unlessNull()
+            val resultObject = result as? JsonObject
+            val failed = (payload["is_error"] as? JsonPrimitive)?.booleanOrNull ?: resultObject.indicatesFailure()
+            events.trySend(StreamChunk.ServerToolEnd(
+                id = id,
+                input = payload["args"].unlessNull(),
+                output = result ?: payload["result_text"].unlessNull(),
+                status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
+                metadata = payload["summary"].unlessNull()?.let { JsonObject(mapOf("summary" to it)) },
+            ))
+        }
+
+        fun finish(finalText: String?) {
+            if (!hasText && finalText != null) text(finalText)
+            endText()
+            endReasoning()
+            events.trySend(StreamChunk.Finish())
+            events.close()
+        }
+
+        private fun endText() {
+            textId?.let { events.trySend(StreamChunk.TextEnd(it)) }
+            textId = null
+        }
+
+        private fun endReasoning() {
+            reasoningId?.let { events.trySend(StreamChunk.ReasoningEnd(it)) }
+            reasoningId = null
+        }
+    }
+
+    private fun JsonElement?.unlessNull() = takeUnless { it == JsonNull }
+
+    private fun JsonObject?.indicatesFailure(): Boolean {
+        if (this == null) return false
+        val error = get("error").unlessNull()
+        val exitCode = (get("exit_code") as? JsonPrimitive)?.longOrNull ?: 0L
+        val status = string("status")?.lowercase()
+        return exitCode != 0L || status == "failed" || status == "error" ||
+            (get("success") as? JsonPrimitive)?.booleanOrNull == false ||
+            error is JsonObject || string("error")?.isNotBlank() == true ||
+            string("user_summary")?.isNotBlank() == true
+    }
 
     private fun JsonObject.string(key: String): String? =
         (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
-    suspend fun submit(text: String): Flow<Event> = synchronized(stateLock) {
+    suspend fun submit(text: String): Flow<StreamChunk> = synchronized(stateLock) {
         val current = connection ?: throw IOException("网关未连接")
         current.submit(text)
     }

@@ -47,7 +47,7 @@ sealed interface MessagePartBlock {
  * 成功执行的 chart_display 原地替换为 ChartBlock (会切断所在的 ThinkingBlock);
  * 生成中或失败的调用仍作为普通 ToolStep 展示
  */
-fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
+fun List<UIMessagePart>.groupMessageParts(separateServerTools: Boolean = false): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
     var currentThinkingSteps = mutableListOf<ThinkingStep>()
 
@@ -74,7 +74,13 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
             }
 
             is UIMessagePart.ServerTool -> {
-                currentThinkingSteps.add(ThinkingStep.ServerToolStep(part))
+                val step = ThinkingStep.ServerToolStep(part)
+                if (separateServerTools) {
+                    flushThinkingSteps()
+                    result.add(MessagePartBlock.ThinkingBlock(listOf(step)))
+                } else {
+                    currentThinkingSteps.add(step)
+                }
             }
 
             is UIMessagePart.Notice -> {

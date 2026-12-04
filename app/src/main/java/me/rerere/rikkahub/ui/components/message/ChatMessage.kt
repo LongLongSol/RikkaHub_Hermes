@@ -67,6 +67,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
@@ -77,6 +78,7 @@ import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
@@ -313,6 +315,8 @@ private fun MessagePartsBlock(
     // 消息输出HapticFeedback
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
+    val isHermes = model?.findProvider(settings.providers) is ProviderSetting.Hermes
+    val displayAssistant = assistant.takeUnless { isHermes }
     val partsState by rememberUpdatedState(parts)
 
     val handleClickCitation: (String) -> Unit = remember {
@@ -346,7 +350,7 @@ private fun MessagePartsBlock(
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts) { parts.groupMessageParts() }
+    val groupedParts = remember(parts, isHermes) { parts.groupMessageParts(separateServerTools = isHermes) }
     groupedParts.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
@@ -374,8 +378,9 @@ private fun MessagePartsBlock(
                                     ChatMessageReasoningStep(
                                         reasoning = step.reasoning,
                                         model = model,
-                                        assistant = assistant,
+                                        assistant = displayAssistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                                        autoPreview = !isHermes,
                                     )
                                 }
                             }
@@ -414,9 +419,9 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Text -> {
                         // 只有正在生成的最后一段文字可能停在没写完的语法上
                         val streamingText = loading && block.index == parts.lastIndex
-                        val content = remember(part.text, assistant, role) {
+                        val content = remember(part.text, displayAssistant, role) {
                             part.text.replaceRegexes(
-                                assistant = assistant,
+                                assistant = displayAssistant,
                                 scope = if (role == MessageRole.USER) {
                                     AssistantAffectScope.USER
                                 } else {

@@ -5,7 +5,11 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import me.rerere.ai.agent.AgentEvent
+import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
 import me.rerere.ai.agent.RetryPolicy
@@ -19,6 +23,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
@@ -107,6 +112,7 @@ class ChatRequestFactory(
         val model = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
+        val isHermes = provider is ProviderSetting.Hermes
         return ChatTurnContext(
             settings = settings,
             assistant = assistant,
@@ -115,8 +121,8 @@ class ChatRequestFactory(
             conversationId = conversation.id,
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
-            memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
-            tools = chatToolFactory.createTools(
+            memories = if (!isHermes && assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
+            tools = if (isHermes) emptyList() else chatToolFactory.createTools(
                 settings = settings,
                 assistant = assistant,
                 model = model,
@@ -124,6 +130,19 @@ class ChatRequestFactory(
                 workspaceCwd = conversation.workspaceCwd,
             ),
         )
+    }
+
+    fun streamHermes(turn: ChatTurnContext, input: UIMessage): Flow<AgentEvent> = flow {
+        val provider = providerManager.getProviderByType(turn.providerSetting)
+        val handler = StreamChunkHandler(turn.model)
+        var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = turn.model.id)
+        // Hermes 持有上下文并执行工具。原文直接进入流式请求，避免本地 agent 和消息转换器。
+        provider.streamText(turn.providerSetting, listOf(input), TextGenerationParams(model = turn.model))
+            .collect { chunk ->
+                reply = handler.handle(listOf(reply), chunk).single()
+                emit(AgentEvent.MessageUpdated(reply))
+            }
+        emit(AgentEvent.Finished(reply, AgentFinishReason.Completed))
     }
 
     /**
