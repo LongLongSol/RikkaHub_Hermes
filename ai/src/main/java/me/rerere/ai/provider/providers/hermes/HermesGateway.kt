@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -43,8 +44,34 @@ class HermesAsk internal constructor(
     val connectionKey: String,
     private val respond: (HermesAsk, JsonObject) -> Unit,
 ) {
+    val isApproval: Boolean get() = method == "approval"
+
+    val description: String
+        get() {
+            if (!isApproval) return (params["questions"] as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonObject)?.string("question") }.joinToString("\n")
+            val target = when (params.string("kind")) {
+                "access" -> {
+                    val access = when (params.string("access")) {
+                        "read" -> "读取"
+                        "read_write" -> "读写"
+                        else -> null
+                    }
+                    listOfNotNull(access, params.string("path")).joinToString(" ")
+                }
+                "network" -> listOfNotNull(params.string("label"), params.string("host"))
+                    .distinct().joinToString(" · ")
+                else -> params.string("command")
+            }
+            return listOfNotNull(params.string("description"), target, params.string("risk"))
+                .filter { it.isNotBlank() }.distinct().joinToString("\n")
+        }
+
     fun answer(result: JsonObject) = respond(this, result)
 }
+
+private fun JsonObject.string(key: String): String? =
+    (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
 /** 每次拨号重新取票。持久会话 ID 跨连接保留，运行时 ID 以当前连接的回执为准。 */
 class HermesGateway(
@@ -150,7 +177,6 @@ class HermesGateway(
         var sessionId: String? = null
         private var nextId = 3L
         private var turn: Turn? = null
-        private val requests = mutableMapOf<String, HermesAsk>()
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
@@ -171,34 +197,83 @@ class HermesGateway(
         }
 
         private fun handleServerRequest(id: String, method: String, rawParams: JsonElement?) {
-            if (method != "approval" && method != "clarify") return
-            val params = rawParams as? JsonObject ?: return
-            if (params.string("session_id") != sessionId || id in requests) return
-            val conversationId = turn?.conversationId ?: return
+            val params = rawParams as? JsonObject
+            val current = turn
+            val conversationId = current?.conversationId
+            val error = when {
+                method != "approval" && method != "clarify" -> -32601 to "Unsupported server request"
+                params == null -> -32602 to "Invalid request parameters"
+                conversationId == null || params.string("session_id") != sessionId ->
+                    4404 to "No active chat for this request"
+                else -> null
+            }
+            if (error != null) {
+                replyToRequest(id, "error", buildJsonObject {
+                    put("code", error.first)
+                    put("message", error.second)
+                })
+                return
+            }
+            checkNotNull(current)
+            if (id in current.requests) return
+            checkNotNull(params)
+            checkNotNull(conversationId)
             val ask = HermesAsk(id, method, params, conversationId, connectionKey, ::answer)
-            requests[id] = ask
+            current.requests[id] = RequestState(ask)
             pendingRequests.update { it + ask }
         }
 
         private fun answer(ask: HermesAsk, result: JsonObject) {
             synchronized(stateLock) {
-                if (requests[ask.id] !== ask) return
-                val reply = buildJsonObject {
-                    put("jsonrpc", "2.0")
-                    put("id", ask.id)
-                    put("result", result)
-                }
-                if (socket?.send(reply.toString()) == true) {
-                    removeRequest(ask.id)
-                } else {
-                    disconnect(IOException("发送失败：${ask.method}"))
+                val current = turn ?: return
+                val request = current.requests[ask.id] ?: return
+                if (request.ask !== ask || request.answered) return
+                try {
+                    replyToRequest(ask.id, "result", result)
+                    request.answered = true
+                    pendingRequests.update { it - ask }
+                    val summary = when {
+                        !ask.isApproval -> "已回答"
+                        result.string("choice") == "deny" -> "已拒绝"
+                        else -> "已允许"
+                    }
+                    current.recordRequest(request, summary, failed = result.string("choice") == "deny")
+                } catch (e: IOException) {
+                    disconnect(e)
                 }
             }
         }
 
-        private fun removeRequest(id: String) {
-            val ask = requests.remove(id) ?: return
-            pendingRequests.update { it - ask }
+        private fun replyToRequest(id: String, key: String, value: JsonObject) {
+            val reply = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put(key, value)
+            }
+            if (socket?.send(reply.toString()) != true) throw IOException("回传 Hermes 请求结果失败")
+        }
+
+        private fun settleRequests(current: Turn, summary: String) {
+            for (request in current.requests.values) {
+                if (!request.answered) {
+                    pendingRequests.update { it - request.ask }
+                    current.recordRequest(request, summary, failed = true)
+                }
+            }
+            current.requests.clear()
+        }
+
+        private fun settleRequest(payload: JsonObject) {
+            val current = turn ?: return
+            val id = payload.string("id") ?: return
+            val request = current.requests.remove(id) ?: return
+            pendingRequests.update { it - request.ask }
+            when (payload.string("reason")) {
+                "timeout" -> current.recordRequest(request, "等待超时", failed = true)
+                "resolved" -> if (!request.answered) current.recordRequest(request, "已在其他客户端处理")
+                "interrupted" -> current.recordRequest(request, "已中断", failed = true)
+                else -> current.recordRequest(request, "请求已撤回", failed = true)
+            }
         }
 
         private fun handleReply(obj: JsonObject) {
@@ -240,14 +315,16 @@ class HermesGateway(
                     send(2L, sessionMethod, sessionParams)
                 }
 
-                "request.cancel" -> payload?.string("id")?.let(::removeRequest)
-                // TODO: 处理 approval.pending 对跨轮次审批的维持。
+                "request.cancel" -> payload?.let(::settleRequest)
                 "message.delta" -> payload?.string("text")?.let { turn?.text(it) }
                 "reasoning.delta" -> payload?.string("text")?.let { turn?.reasoning(it) }
                 "tool.start" -> payload?.let { turn?.toolStart(it) }
                 "tool.complete" -> payload?.let { turn?.toolComplete(it) }
                 "message.complete", "turn.end" -> {
-                    turn?.finish(payload?.string("text"))
+                    turn?.let {
+                        settleRequests(it, "本轮已结束")
+                        it.finish(payload?.string("text"))
+                    }
                     turn = null
                 }
 
@@ -273,13 +350,11 @@ class HermesGateway(
 
         fun disconnect(cause: Throwable) {
             if (connection === this) connection = null
-            if (requests.isNotEmpty()) {
-                val disconnectedRequests = requests.values.toSet()
-                requests.clear()
-                pendingRequests.update { it - disconnectedRequests }
+            turn?.let {
+                settleRequests(it, "连接已断开")
+                it.events.close(cause)
             }
             ready.completeExceptionally(cause)
-            turn?.events?.close(cause)
             turn = null
             socket?.cancel()
             socket = null
@@ -309,8 +384,14 @@ class HermesGateway(
         }
     }
 
+    private class RequestState(val ask: HermesAsk) {
+        var answered = false
+        var recorded = false
+    }
+
     private inner class Turn(val requestId: Long, val conversationId: String?) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
+        val requests = mutableMapOf<String, RequestState>()
         private val toolIds = mutableSetOf<String>()
         private var textId: String? = null
         private var reasoningId: String? = null
@@ -361,6 +442,26 @@ class HermesGateway(
             ))
         }
 
+        fun recordRequest(request: RequestState, summary: String, failed: Boolean = false) {
+            val ask = request.ask
+            val id = "hermes-request:${ask.id}"
+            if (!request.recorded) {
+                endText()
+                endReasoning()
+                events.trySend(StreamChunk.ServerToolStart(
+                    id = id,
+                    toolName = if (ask.isApproval) "审批" else "澄清",
+                    input = ask.description.takeIf { it.isNotBlank() }?.let(::JsonPrimitive),
+                ))
+                request.recorded = true
+            }
+            events.trySend(StreamChunk.ServerToolEnd(
+                id = id,
+                status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
+                metadata = buildJsonObject { put("summary", summary) },
+            ))
+        }
+
         fun finish(finalText: String?) {
             if (!hasText && finalText != null) text(finalText)
             endText()
@@ -392,9 +493,6 @@ class HermesGateway(
             error is JsonObject || string("error")?.isNotBlank() == true ||
             string("user_summary")?.isNotBlank() == true
     }
-
-    private fun JsonObject.string(key: String): String? =
-        (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
     suspend fun submit(text: String, conversationId: String? = null): Flow<StreamChunk> = synchronized(stateLock) {
         val current = connection ?: throw IOException("网关未连接")

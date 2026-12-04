@@ -52,7 +52,7 @@ class HermesProvider(
     ): Flow<StreamChunk> = flow {
         // TODO: 通过 Hermes 的附件协议发送本条消息的附件。
         val prompt = messages.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint }
-            ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty()
+            ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.originalUserText ?: it.text }.orEmpty()
         if (prompt.isBlank()) return@flow
 
         val key = sessionKey(providerSetting.baseUrl, providerSetting.apiKey)

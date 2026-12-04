@@ -10,7 +10,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.providers.hermes.HermesAsk
+import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID
@@ -33,7 +36,7 @@ private const val LIVE_UPDATE_NOTIFICATION_THROTTLE_MS = 1000L
 
 /**
  * 订阅 [AppEventBus] 上的聊天生成事件，负责后台生成相关的系统通知
- * （Live Update 进度通知和生成完成通知）。
+ * （Live Update 进度通知、生成完成通知和 Hermes 审批提醒）。
  */
 class ChatNotificationManager(
     private val context: Application,
@@ -63,6 +66,33 @@ class ChatNotificationManager(
                     is AppEvent.ChatGenerationUpdate -> handleGenerationUpdate(event)
                     is AppEvent.ChatGenerationEnded -> handleGenerationEnded(event)
                     else -> {}
+                }
+            }
+        }
+        appScope.launch(Dispatchers.Default) {
+            val notified = mutableMapOf<HermesAsk, Int>()
+            combine(HermesGateway.pending, isForeground) { requests, foreground ->
+                requests.filter { it.isApproval } to foreground
+            }.collect { (approvals, foreground) ->
+                notified.keys.filter { it !in approvals }.forEach { request ->
+                    notified.remove(request)?.let(context::cancelNotification)
+                }
+                if (foreground ||
+                    !settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration
+                ) return@collect
+                for (request in approvals) {
+                    if (request in notified) continue
+                    val conversationId = Uuid.parse(request.conversationId)
+                    val notificationId = request.id.hashCode()
+                    val sent = context.sendNotification(CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID, notificationId) {
+                        title = "Hermes 需要审批"
+                        content = "打开会话查看待审批的动作"
+                        autoCancel = true
+                        useDefaults = true
+                        category = NotificationCompat.CATEGORY_MESSAGE
+                        contentIntent = getPendingIntent(context, conversationId)
+                    }
+                    if (sent) notified[request] = notificationId
                 }
             }
         }

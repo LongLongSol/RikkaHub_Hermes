@@ -120,7 +120,8 @@ fun String.replaceRegexes(
 /** 对用户输入的文本应用助手作用于用户消息的正则替换 */
 fun List<UIMessagePart>.replaceUserRegexes(assistant: Assistant): List<UIMessagePart> = map { part ->
     if (part is UIMessagePart.Text) {
-        part.copy(text = part.text.replaceRegexes(assistant, AssistantAffectScope.USER, visual = false))
+        val text = part.text.replaceRegexes(assistant, AssistantAffectScope.USER, visual = false)
+        if (text == part.text) part else part.copy(text = text, originalUserText = part.originalUserText ?: part.text)
     } else {
         part
     }

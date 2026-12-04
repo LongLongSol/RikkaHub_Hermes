@@ -18,12 +18,18 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -52,6 +58,10 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
 
     key(ask) {
         var submitted by remember { mutableStateOf(false) }
+        val haptic = LocalHapticFeedback.current
+        LaunchedEffect(ask) {
+            if (ask.isApproval) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.large,
@@ -62,7 +72,8 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = if (ask.method == "approval") "需要批准" else "需要澄清",
+                    text = if (ask.isApproval) "需要审批" else "需要澄清",
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     style = MaterialTheme.typography.titleSmallEmphasized,
                 )
                 val submit: (JsonObject) -> Unit = { result ->
@@ -71,9 +82,10 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
                         ask.answer(result)
                     }
                 }
-                when (ask.method) {
-                    "approval" -> ApprovalRequest(ask, !submitted, submit)
-                    "clarify" -> ClarifyRequest(ask, !submitted, submit)
+                if (ask.isApproval) {
+                    ApprovalRequest(ask, !submitted, submit)
+                } else {
+                    ClarifyRequest(ask, !submitted, submit)
                 }
             }
         }
@@ -90,23 +102,7 @@ private val approvalLabels = mapOf(
 @Composable
 private fun ApprovalRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObject) -> Unit) {
     val params = ask.params
-    val details = remember(params) {
-        val target = when (params.string("kind")) {
-            "access" -> {
-                val access = when (params.string("access")) {
-                    "read" -> "读取"
-                    "read_write" -> "读写"
-                    else -> null
-                }
-                listOfNotNull(access, params.string("path")).joinToString(" ")
-            }
-            "network" -> listOfNotNull(params.string("label"), params.string("host"))
-                .distinct().joinToString(" · ")
-            else -> params.string("command")
-        }
-        listOfNotNull(params.string("description"), target, params.string("risk"))
-            .filter { it.isNotBlank() }.distinct().joinToString("\n")
-    }
+    val details = remember(ask) { ask.description }
     params.string("tool_name")?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
     if (details.isNotEmpty()) {
         var expanded by remember(details) { mutableStateOf(false) }
@@ -128,10 +124,10 @@ private fun ApprovalRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObj
         }
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        params.choices().distinct().forEach { choice ->
-            val label = approvalLabels[choice] ?: return@forEach
+        val choices = remember(params) { params.choices() }
+        approvalLabels.forEach { (choice, label) ->
             FilledTonalButton(
-                enabled = enabled,
+                enabled = enabled && choice in choices,
                 onClick = { onSubmit(buildJsonObject { put("choice", choice) }) },
             ) { Text(label) }
         }
@@ -148,6 +144,7 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
             ClarifyQuestion(id, text, json.choices(), (json["multi_select"] as? JsonPrimitive)?.booleanOrNull == true)
         }
     }
+    val locked = remember(ask) { ask.params["answers"] as? JsonObject ?: JsonObject(emptyMap()) }
     var textAnswers by remember { mutableStateOf(emptyMap<String, String>()) }
     var selections by remember { mutableStateOf(emptyMap<String, Set<String>>()) }
     Column(
@@ -157,7 +154,12 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
         for (question in questions) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(question.text, style = MaterialTheme.typography.bodyMedium)
-                if (question.choices.isEmpty()) {
+                if (question.id in locked) {
+                    Text(
+                        locked.string(question.id) ?: "已跳过",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else if (question.choices.isEmpty()) {
                     OutlinedTextField(
                         value = textAnswers[question.id].orEmpty(),
                         onValueChange = { textAnswers = textAnswers + (question.id to it) },
@@ -188,12 +190,12 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
             }
         }
     }
-    // TODO: 通过 clarify.lock 逐题提前锁定答案。
     Button(
         enabled = enabled && questions.isNotEmpty(),
         onClick = {
             val answers = buildJsonObject {
                 for (question in questions) {
+                    if (question.id in locked) continue
                     val selected = selections[question.id].orEmpty()
                     val answer = when {
                         question.choices.isEmpty() -> textAnswers[question.id]?.takeIf { it.isNotBlank() }

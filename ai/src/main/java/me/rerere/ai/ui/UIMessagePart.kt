@@ -77,7 +77,9 @@ sealed class UIMessagePart {
     @SerialName("text")
     data class Text(
         val text: String,
-        override var metadata: JsonObject? = null
+        override var metadata: JsonObject? = null,
+        // 本地用户正则替换之前的输入，只在发生替换时保存。
+        val originalUserText: String? = null,
     ) : UIMessagePart()
 
     @Serializable

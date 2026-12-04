@@ -737,7 +737,7 @@ class ChatService(
             val hermesInput = if (isHermes) {
                 target.history.lastOrNull()?.takeIf { message ->
                     message.role == MessageRole.USER && !message.isSynthetic && !message.isContextCheckpoint &&
-                        message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
+                        message.parts.any { it is UIMessagePart.Text && (it.originalUserText ?: it.text).isNotBlank() }
                 } ?: return TurnResult.Finished(AgentFinishReason.Completed)
             } else {
                 null
