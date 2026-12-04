@@ -36,6 +36,9 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesProvider
+import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -1522,6 +1525,94 @@ class ChatService(
 
     private fun Settings.usesHermes(conversation: Conversation): Boolean =
         getChatModelOf(conversation)?.findProvider(providers) is ProviderSetting.Hermes
+
+    /** 保持 Hermes 会话连接并接管断线或重启后恢复出的服务端活跃轮次 */
+    suspend fun watchHermesSession(conversationId: Uuid, provider: ProviderSetting.Hermes) {
+        HermesProvider.recover(context, provider, conversationId.toString()) { resumed ->
+            attachResumedHermesTurn(conversationId, resumed)
+        }
+    }
+
+    private fun attachResumedHermesTurn(conversationId: Uuid, resumed: HermesGateway.ResumedTurn) {
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) {
+            val previousJob = session.getJob()
+            val job = launchGenerationJob(conversationId = conversationId) {
+                var senderName = ""
+                try {
+                    previousJob?.join()
+                    ensureInitialized(session)
+                    val settings = settingsStore.awaitLoaded()
+                    val conversation = session.state.value
+                    val turn = requestFactory.createContext(settings, conversation)
+                    if (turn.providerSetting !is ProviderSetting.Hermes) {
+                        resumed.abandonBeforeCollect(IllegalStateException("会话模型已切换"))
+                        return@launchGenerationJob
+                    }
+
+                    senderName = if (turn.assistant.useAssistantAvatar) {
+                        turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+                    } else {
+                        turn.model.displayName
+                    }
+
+                    val nodes = conversation.messageNodes
+                    val existingReply = conversation.currentMessages.lastOrNull()?.takeIf {
+                        it.role == MessageRole.ASSISTANT && it.finishedAt == null
+                    }
+                    val replyNodeId = if (existingReply != null) nodes.last().id else Uuid.random()
+                    var reply = existingReply ?: UIMessage(
+                        role = MessageRole.ASSISTANT,
+                        parts = emptyList(),
+                        modelId = turn.model.id,
+                    )
+                    session.replyMessageId.value = existingReply?.id
+
+                    val handler = StreamChunkHandler(turn.model)
+                    var hermesTools = reply.parts.filterIsInstance<UIMessagePart.ServerTool>()
+                    try {
+                        resumed.chunks.flowOn(Dispatchers.IO).collect { chunk ->
+                            reply = handler.handle(listOf(reply), chunk).single()
+                            session.processingStatus.value = null
+                            session.update { it.upsertMessage(replyNodeId, reply) }
+                            session.replyMessageId.value = reply.id
+                            appEventBus.tryEmit(
+                                AppEvent.ChatGenerationUpdate(conversationId, reply, senderName)
+                            )
+                            val tools = reply.parts.filterIsInstance<UIMessagePart.ServerTool>()
+                            if (tools != hermesTools) {
+                                hermesTools = tools
+                                saveTurnCheckpoint(session)
+                            }
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            session.processingStatus.value = null
+                            val finished = session.finishGeneration()
+                            appEventBus.emit(
+                                AppEvent.ChatGenerationEnded(
+                                    conversationId = conversationId,
+                                    senderName = senderName,
+                                    contentPreview = finished.currentMessages.lastOrNull()
+                                        ?.toText()?.take(50)?.trim() ?: "",
+                                )
+                            )
+                        }
+                    }
+                    _generationDoneFlow.emit(conversationId)
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) { resumed.cancelBeforeCollect() }
+                    appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+                    throw e
+                } catch (e: Exception) {
+                    resumed.abandonBeforeCollect(e)
+                    appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+                    reportFailure(session, e, R.string.error_title_generation)
+                }
+            }
+            session.setJob(job, cancelPrevious = false)
+        }
+    }
 
     private fun prepareUserParts(settings: Settings, conversation: Conversation, parts: List<UIMessagePart>) =
         if (settings.usesHermes(conversation)) parts else parts.replaceUserRegexes(settings.getStoredAssistantOf(conversation))

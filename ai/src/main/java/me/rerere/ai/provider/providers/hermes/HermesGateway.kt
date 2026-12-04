@@ -1,19 +1,26 @@
 package me.rerere.ai.provider.providers.hermes
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -29,6 +36,8 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,6 +48,15 @@ import okhttp3.WebSocketListener
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+sealed interface HermesAnswerResult {
+    data object Confirmed : HermesAnswerResult
+    data object HandledElsewhere : HermesAnswerResult
+    data class Cancelled(val summary: String) : HermesAnswerResult
+    data class Unconfirmed(val message: String = "发送失败") : HermesAnswerResult
+}
 
 class HermesAsk internal constructor(
     val id: JsonPrimitive,
@@ -46,7 +64,7 @@ class HermesAsk internal constructor(
     val params: JsonObject,
     val conversationId: String,
     val connectionKey: String,
-    private val respond: suspend (HermesAsk, JsonObject) -> Boolean,
+    private val respond: suspend (HermesAsk, JsonObject) -> HermesAnswerResult,
 ) {
     val isApproval: Boolean get() = method == "approval"
 
@@ -71,30 +89,83 @@ class HermesAsk internal constructor(
                 .filter { it.isNotBlank() }.distinct().joinToString("\n")
         }
 
-    suspend fun answer(result: JsonObject) = respond(this, result)
+    suspend fun answer(result: JsonObject): HermesAnswerResult = respond(this, result)
 }
 
 private fun JsonObject.string(key: String): String? =
     (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
 /** 每次拨号重新取票。持久会话 ID 跨连接保留，运行时 ID 以当前连接的回执为准。 */
-class HermesGateway(
+class HermesGateway internal constructor(
     baseUrl: String,
     private val token: String,
     private val conversationId: String,
     initialStoredId: String?,
-    private val saveSessionId: (String) -> Unit,
+    private val ephemeral: Boolean = false,
+    private val ticketCallFactory: Call.Factory = ticketHttpClient,
+    private val webSocketFactory: WebSocket.Factory = httpClient,
+    private val ticketTimeoutMs: Long = DEFAULT_TICKET_TIMEOUT_MS,
+    private val connectTimeoutMs: Long = DEFAULT_CONNECT_TIMEOUT_MS,
+    private val interruptTimeoutMs: Long = DEFAULT_INTERRUPT_TIMEOUT_MS,
+    private val answerAckTimeoutMs: Long = DEFAULT_ANSWER_ACK_TIMEOUT_MS,
+    private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
+    private val saveSessionId: (String?) -> Unit,
 ) {
+    constructor(
+        baseUrl: String,
+        token: String,
+        conversationId: String,
+        initialStoredId: String?,
+        ephemeral: Boolean = false,
+        saveSessionId: (String?) -> Unit,
+    ) : this(
+        baseUrl = baseUrl,
+        token = token,
+        conversationId = conversationId,
+        initialStoredId = initialStoredId,
+        ephemeral = ephemeral,
+        ticketCallFactory = ticketHttpClient,
+        webSocketFactory = httpClient,
+        saveSessionId = saveSessionId,
+    )
+
     data class RequestKey(val connectionKey: String, val conversationId: String, val id: JsonPrimitive)
 
     companion object {
+        private const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
+        private const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
+        private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
+        private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
+        private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
+        private const val MAX_RETRY_BACKOFF_MS = 15_000L
+        private const val MAX_SETTLED_OUTCOMES = 64
+
+        private val DEFAULT_APPROVAL_CHOICES = JsonArray(
+            listOf("once", "session", "always", "deny").map(::JsonPrimitive),
+        )
+
         private val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .build()
+
+        private val ticketHttpClient = httpClient.newBuilder()
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(0, TimeUnit.SECONDS)
+            .build()
+
         private val pendingRequests = MutableStateFlow<Map<RequestKey, HermesAsk>>(emptyMap())
         val pending = pendingRequests.asStateFlow()
+    }
+
+    private class SessionInvalidatedException(message: String) : IOException(message)
+
+    private class WatcherHandle(val retryLimit: Int?) {
+        val outcome = CompletableDeferred<Throwable?>()
+        var failures = 0
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -102,51 +173,175 @@ class HermesGateway(
     private val connectionKey = HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
     private val stateLock = Any()
+    private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val resumedTurnsChannel = Channel<ResumedTurn>(Channel.UNLIMITED)
+
+    class ResumedTurn internal constructor(
+        val chunks: Flow<StreamChunk>,
+        private val onCancelBeforeCollect: suspend () -> Unit,
+        private val onAbandonBeforeCollect: (Throwable) -> Unit,
+    ) {
+        suspend fun cancelBeforeCollect() = onCancelBeforeCollect()
+        fun abandonBeforeCollect(cause: Throwable) = onAbandonBeforeCollect(cause)
+    }
+
     private var connection: Connection? = null
     private var turn: Turn? = null
     private var storedSessionId = initialStoredId
-    private var stopped = false
+    private var closed = false
+    private var watcherJob: Job? = null
+    private val watchers = mutableSetOf<WatcherHandle>()
 
     suspend fun ensureConnected() {
-        connectIfNeeded(recovering = false)
+        connectIfNeeded() ?: throw IOException("Hermes 连接已关闭")
     }
 
-    private suspend fun connectIfNeeded(recovering: Boolean): Connection? {
+    private suspend fun connectIfNeeded(): Connection? {
         connectionMutex.withLock {
-            val storedId = synchronized(stateLock) {
-                if (recovering && stopped) return null
-                if (!recovering) stopped = false
-                connection?.takeIf { it.ready.isCompleted }?.let { return it }
-                storedSessionId
-            }
-            val method = if (storedId == null) "session.create" else "session.resume"
-            val params = buildJsonObject {
-                put("source", "gui")
-                if (storedId != null) {
-                    put("session_id", storedId)
-                    put("omit_messages", true)
-                    put("defer_history", true)
+            val (existing, storedId, hasActiveTurn) = synchronized(stateLock) {
+                if (closed) return null
+                val readyConn = connection?.takeIf {
+                    it.ready.isCompleted && !it.ready.isCancelled && !it.disconnected.isCompleted
                 }
+                Triple(readyConn, storedSessionId, turn != null)
             }
-            return openConnection(method, params, storedId, recovering)
+            if (existing != null) return existing
+            if (storedId == null) {
+                return openConnection("session.create", createSessionParams(), null)
+            }
+            return try {
+                openConnection(
+                    method = "session.resume",
+                    params = resumeSessionParams(storedId, includeMessages = hasActiveTurn),
+                    storedId = storedId,
+                )
+            } catch (e: SessionInvalidatedException) {
+                invalidateStoredSession(e)
+                if (synchronized(stateLock) { closed }) return null
+                openConnection("session.create", createSessionParams(), null)
+            }
         }
     }
 
+    private fun createSessionParams(): JsonObject = buildJsonObject {
+        put("source", "gui")
+    }
+
+    private fun resumeSessionParams(storedId: String, includeMessages: Boolean): JsonObject = buildJsonObject {
+        put("source", "gui")
+        put("session_id", storedId)
+        put("omit_messages", !includeMessages)
+        put("defer_history", !includeMessages)
+    }
+
+    private fun invalidateStoredSession(cause: Throwable) {
+        val shouldClear = synchronized(stateLock) {
+            val hadId = storedSessionId != null
+            storedSessionId = null
+            failTurn(IOException("Hermes 会话已失效，已重建新会话", cause))
+            hadId
+        }
+        if (shouldClear) {
+            runCatching { saveSessionId(null) }
+        }
+    }
+
+    /**
+     * 订阅唯一的连接保活循环。多个调用方（页面恢复 + 活跃轮次）共享同一个 watcherJob，
+     * 避免并发抢占 connectionMutex 和重复取票。
+     */
     suspend fun watchConnection(retryLimit: Int? = null) {
-        var failures = 0
-        while (true) {
-            try {
-                val current = connectIfNeeded(recovering = true) ?: return
-                current.disconnected.await()
-                failures = 0
-            } catch (e: TimeoutCancellationException) {
-                if (retryLimit != null && ++failures >= retryLimit) {
-                    throw IOException("恢复 Hermes 会话超时", e)
+        val handle = WatcherHandle(retryLimit)
+        val registered = synchronized(stateLock) {
+            if (closed) return
+            watchers.add(handle)
+            ensureWatcherLocked()
+            true
+        }
+        if (!registered) return
+        try {
+            val error = handle.outcome.await() ?: return
+            throw error
+        } finally {
+            val jobToCancel = synchronized(stateLock) {
+                watchers.remove(handle)
+                if (watchers.isEmpty()) {
+                    val job = watcherJob
+                    watcherJob = null
+                    job
+                } else {
+                    null
                 }
-            } catch (e: IOException) {
-                if (retryLimit != null && ++failures >= retryLimit) throw e
             }
-            delay(1_000L * (failures + 1))
+            jobToCancel?.cancel()
+        }
+    }
+
+    suspend fun collectResumedTurns(collector: (ResumedTurn) -> Unit) {
+        for (resumed in resumedTurnsChannel) {
+            collector(resumed)
+        }
+    }
+
+    private fun ensureWatcherLocked() {
+        if (closed || watchers.isEmpty()) return
+        if (watcherJob?.isActive == true) return
+        watcherJob = watcherScope.launch {
+            runWatcherLoop()
+        }
+    }
+
+    private suspend fun runWatcherLoop() {
+        val myJob = currentCoroutineContext()[Job]
+        var backoffStep = 0
+        var fatalError: Throwable? = null
+        try {
+            while (currentCoroutineContext().isActive) {
+                val current = try {
+                    connectIfNeeded() ?: return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: IOException) {
+                    backoffStep++
+                    val shouldContinue = synchronized(stateLock) {
+                        val iterator = watchers.iterator()
+                        while (iterator.hasNext()) {
+                            val watcher = iterator.next()
+                            watcher.failures++
+                            if (watcher.retryLimit != null && watcher.failures >= watcher.retryLimit) {
+                                iterator.remove()
+                                watcher.outcome.complete(e)
+                            }
+                        }
+                        watchers.isNotEmpty() && !closed
+                    }
+                    if (!shouldContinue) return
+                    delay(minOf(retryBaseDelayMs * (backoffStep + 1), MAX_RETRY_BACKOFF_MS))
+                    continue
+                } catch (e: Throwable) {
+                    fatalError = e
+                    synchronized(stateLock) {
+                        watchers.forEach { it.outcome.complete(e) }
+                        watchers.clear()
+                    }
+                    return
+                }
+                backoffStep = 0
+                synchronized(stateLock) {
+                    watchers.forEach { it.failures = 0 }
+                }
+                current.disconnected.await()
+                val shouldContinue = synchronized(stateLock) { watchers.isNotEmpty() && !closed }
+                if (!shouldContinue) return
+                delay(retryBaseDelayMs)
+            }
+        } finally {
+            synchronized(stateLock) {
+                if (watcherJob === myJob) {
+                    watcherJob = null
+                    if (fatalError == null && watchers.isNotEmpty() && !closed) ensureWatcherLocked()
+                }
+            }
         }
     }
 
@@ -154,23 +349,27 @@ class HermesGateway(
         method: String,
         params: JsonObject,
         storedId: String?,
-        recovering: Boolean,
     ): Connection? {
-        val ticket = withContext(Dispatchers.IO) { fetchTicket() }
+        val ticket = fetchTicket()
         val wsUrl = base.replaceFirst("http", "ws") + "/api/ws"
-        val req = Request.Builder()
-            .url(wsUrl)
-            .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
-            .build()
+        val req = try {
+            Request.Builder()
+                .url(wsUrl)
+                .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+                .build()
+        } catch (e: IllegalArgumentException) {
+            throw IOException("无效的 Hermes 网关地址", e)
+        }
         val current = synchronized(stateLock) {
-            if (recovering && stopped) return null
+            if (closed) return null
             Connection(method, params, storedId).also {
                 connection = it
-                it.socket = httpClient.newWebSocket(req, it)
+                it.socket = webSocketFactory.newWebSocket(req, it)
             }
         }
         try {
-            withTimeout(30_000L) { current.ready.await() }
+            withTimeoutOrNull(connectTimeoutMs) { current.ready.await() }
+                ?: throw IOException("连接 Hermes 网关超时")
         } catch (e: Exception) {
             synchronized(stateLock) { current.disconnect(e) }
             throw e
@@ -178,24 +377,48 @@ class HermesGateway(
         return current
     }
 
-    private fun fetchTicket(): String {
-        val req = Request.Builder()
-            .url("$base/api/auth/ws-ticket")
-            .header("Authorization", "Bearer $token")
-            .post("".toRequestBody("application/json".toMediaType()))
-            .build()
-        val call = httpClient.newCall(req)
-        call.timeout().timeout(20, TimeUnit.SECONDS)
-        call.execute().use { res ->
-            val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw IOException("取票失败：HTTP ${res.code}")
-            val result = try {
-                json.parseToJsonElement(body) as? JsonObject
-            } catch (e: IllegalArgumentException) {
-                throw IOException("取票响应不是 JSON 对象", e)
-            }
-            return result?.string("ticket") ?: throw IOException("响应里没有 ticket")
+    private suspend fun fetchTicket(): String {
+        val req = try {
+            Request.Builder()
+                .url("$base/api/auth/ws-ticket")
+                .header("Authorization", "Bearer $token")
+                .post("".toRequestBody("application/json".toMediaType()))
+                .build()
+        } catch (e: IllegalArgumentException) {
+            throw IOException("无效的 Hermes 网关地址", e)
         }
+        val call = ticketCallFactory.newCall(req)
+        return withTimeoutOrNull(ticketTimeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        try {
+                            response.use { res ->
+                                val body = res.body?.string().orEmpty()
+                                if (!res.isSuccessful) {
+                                    throw IOException("取票失败：HTTP ${res.code}")
+                                }
+                                val result = try {
+                                    json.parseToJsonElement(body) as? JsonObject
+                                } catch (e: IllegalArgumentException) {
+                                    throw IOException("取票响应不是 JSON 对象", e)
+                                }
+                                val ticket = result?.string("ticket")
+                                    ?: throw IOException("响应里没有 ticket")
+                                if (cont.isActive) cont.resume(ticket)
+                            }
+                        } catch (e: Exception) {
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+                    }
+                })
+            }
+        } ?: throw IOException("取票超时")
     }
 
     private inner class Connection(
@@ -210,11 +433,15 @@ class HermesGateway(
         private var nextId = 4L
         private var executionGeneration: JsonPrimitive? = null
         private var canonical = false
-        private var resumedRunning = false
+        private var resumedRunning: Boolean? = null
+        private var resumedFinalText: String? = null
+        private var sawLiveEventDuringResume = false
+        private var justFinishedTurn = false
         private val requests = mutableMapOf<JsonPrimitive, RequestState>()
         private val replies = mutableMapOf<Long, CompletableDeferred<JsonObject>>()
         private val approvalReplies = mutableMapOf<Long, RequestState>()
         private val settledDuringResume = mutableSetOf<JsonPrimitive>()
+        private val settledOutcomes = LinkedHashMap<JsonPrimitive, HermesAnswerResult>()
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
@@ -237,9 +464,10 @@ class HermesGateway(
         private fun handleServerRequest(id: JsonPrimitive, method: String, rawParams: JsonElement?) {
             val params = rawParams as? JsonObject
             val error = when {
+                ephemeral -> -32601 to "Server requests disabled"
                 method != "approval" && method != "clarify" -> -32601 to "Unsupported server request"
                 params == null -> -32602 to "Invalid request parameters"
-                sessionId != null && params.string("session_id") != sessionId ->
+                sessionId != null && !matchesSession(params.string("session_id")) ->
                     4404 to "No active chat for this request"
                 else -> null
             }
@@ -250,7 +478,11 @@ class HermesGateway(
                 })
                 return
             }
-            registerRequest(id, method, checkNotNull(params))
+            val validParams = checkNotNull(params)
+            validParams.requestId("execution_generation")?.let { executionGeneration = it }
+            val normalized = normalizeApprovalParams(method, validParams, id)
+            registerRequest(id, method, normalized)
+            if (turn == null && ready.isCompleted) ensureResumedTurn()
         }
 
         private fun registerRequest(
@@ -258,19 +490,92 @@ class HermesGateway(
             method: String,
             params: JsonObject,
             viaRpc: Boolean = false,
+            extraIds: List<JsonPrimitive> = emptyList(),
         ) {
-            if (id in requests || id in settledDuringResume) return
+            if (ephemeral) return
+            val candidateIds = buildList {
+                add(id)
+                params.requestId("prompt_id")?.let { if (it !in this) add(it) }
+                params.requestId("request_id")?.let { if (it !in this) add(it) }
+                extraIds.forEach { if (it !in this) add(it) }
+            }
+            if (candidateIds.any { it in settledDuringResume }) return
+            val existing = findRequest(candidateIds)
+            if (existing != null) {
+                existing.addAliases(candidateIds)
+                existing.turn?.startRequest(existing)
+                return
+            }
             val ask = HermesAsk(id, method, params, conversationId, connectionKey, ::answer)
-            val request = RequestState(ask, viaRpc, turn)
+            val request = RequestState(ask, viaRpc, turn, candidateIds)
             requests[id] = request
             request.turn?.startRequest(request)
             pendingRequests.update { it + (ask.key to ask) }
         }
 
-        private suspend fun answer(ask: HermesAsk, result: JsonObject): Boolean {
-            val attempt = synchronized(stateLock) {
-                val request = requests[ask.id] ?: return false
-                if (request.ask !== ask || request.attempt != null) return false
+        private fun findRequest(candidateIds: List<JsonPrimitive>): RequestState? =
+            candidateIds.firstNotNullOfOrNull { requests[it] }
+                ?: requests.values.firstOrNull { existing -> existing.allIds().any { it in candidateIds } }
+
+        private fun findRequest(id: JsonPrimitive): RequestState? =
+            requests[id] ?: requests.values.firstOrNull { id in it.allIds() }
+
+        private fun normalizeApprovalParams(
+            method: String,
+            params: JsonObject,
+            fallbackId: JsonPrimitive,
+        ): JsonObject {
+            if (method != "approval") return params
+            val nestedParams = params["params"] as? JsonObject
+            val merged = if (nestedParams != null) {
+                buildJsonObject {
+                    nestedParams.forEach { (key, value) -> put(key, value) }
+                    params.forEach { (key, value) ->
+                        if (key != "params") put(key, value)
+                    }
+                }
+            } else {
+                params
+            }
+            return buildJsonObject {
+                merged.forEach { (key, value) -> put(key, value) }
+                val hasPromptId = merged.requestId("prompt_id") != null
+                if (!hasPromptId && canonical) {
+                    put("prompt_id", fallbackId)
+                }
+                if (merged["execution_generation"].unlessNull() == null && executionGeneration != null) {
+                    put("execution_generation", executionGeneration!!)
+                }
+                if (merged.string("session_id") == null && sessionId != null) {
+                    put("session_id", sessionId!!)
+                }
+                val existingChoices = (merged["choices"] as? JsonArray)?.takeIf { it.isNotEmpty() }
+                if (existingChoices == null) {
+                    val allowed = (merged["allowed_choices"] as? JsonArray)?.takeIf { it.isNotEmpty() }
+                    put("choices", allowed ?: DEFAULT_APPROVAL_CHOICES)
+                }
+            }
+        }
+
+        private suspend fun answer(ask: HermesAsk, result: JsonObject): HermesAnswerResult {
+            val started: AnswerStart = synchronized(stateLock) {
+                val request = requests[ask.id]
+                if (request == null) {
+                    val candidateIds = buildList {
+                        add(ask.id)
+                        ask.params.requestId("prompt_id")?.let { if (it !in this) add(it) }
+                        ask.params.requestId("request_id")?.let { if (it !in this) add(it) }
+                    }
+                    val settled = candidateIds.firstNotNullOfOrNull { settledOutcomes[it] }
+                    val msg = if (disconnected.isCompleted) "连接已断开，请重试" else "发送失败"
+                    return@synchronized AnswerStart.Immediate(settled ?: HermesAnswerResult.Unconfirmed(msg))
+                }
+                if (request.ask !== ask) {
+                    return@synchronized AnswerStart.Immediate(HermesAnswerResult.Unconfirmed("发送失败"))
+                }
+                request.attempt?.let { inFlight ->
+                    return@synchronized AnswerStart.InFlight(request, inFlight, owner = false)
+                }
                 val choice = result.string("choice")
                 val rpcId = if (request.viaRpc) nextId++ else null
                 val pending = AnswerAttempt(choice, rpcId)
@@ -281,45 +586,163 @@ class HermesGateway(
                     } else {
                         approvalReplies[rpcId] = request
                         send(rpcId, "approval.respond", sessionParams {
-                            if (canonical) {
-                                put("prompt_id", ask.id)
-                                val generation = ask.params["execution_generation"] ?: executionGeneration
-                                put("execution_generation", generation ?: throw IOException("缺少审批所属轮次"))
+                            val promptId = ask.params.requestId("prompt_id")
+                            val requestId = ask.params.requestId("request_id")
+                            if (canonical || promptId != null) {
+                                put("prompt_id", promptId ?: ask.id)
+                                val generation = ask.params["execution_generation"].unlessNull() ?: executionGeneration
+                                if (generation != null) {
+                                    put("execution_generation", generation)
+                                } else if (canonical) {
+                                    throw IOException("缺少审批所属轮次")
+                                }
                             } else {
-                                put("request_id", ask.id)
+                                put("request_id", requestId ?: ask.id)
                             }
                             put("choice", choice)
                         })
                     }
-                } catch (_: IOException) {
-                    completeAnswer(request, confirmed = false)
+                } catch (e: IOException) {
+                    val message = e.message?.takeIf { it.isNotBlank() && !it.startsWith("发送失败：") } ?: "发送失败"
+                    return@synchronized AnswerStart.Immediate(
+                        abandonAttempt(request, pending, HermesAnswerResult.Unconfirmed(message)),
+                    )
                 }
-                request to pending
+                AnswerStart.InFlight(request, pending, owner = true)
             }
-            val (request, pending) = attempt
+            if (started is AnswerStart.Immediate) return started.result
+            val inFlight = started as AnswerStart.InFlight
+            val request = inFlight.request
+            val pending = inFlight.attempt
+            if (!inFlight.owner) {
+                return withTimeoutOrNull(answerAckTimeoutMs) { pending.outcome.await() }
+                    ?: HermesAnswerResult.Unconfirmed("未收到服务端确认，请重试")
+            }
             try {
-                return withTimeoutOrNull(10_000L) { pending.confirmed.await() } == true
+                return withTimeoutOrNull(answerAckTimeoutMs) { pending.outcome.await() }
+                    ?: synchronized(stateLock) {
+                        resolveUnconfirmedAttempt(request, pending, "未收到服务端确认，请重试")
+                    }
             } finally {
                 synchronized(stateLock) {
-                    if (request.attempt === pending) completeAnswer(request, confirmed = false)
+                    if (request.attempt === pending) {
+                        resolveUnconfirmedAttempt(request, pending, "未收到服务端确认，请重试")
+                    }
                 }
             }
         }
 
-        private fun completeAnswer(request: RequestState, confirmed: Boolean) {
-            val attempt = request.attempt ?: return
-            request.attempt = null
-            attempt.rpcId?.let { approvalReplies.remove(it) }
-            // A reverse request only confirms that it was resolved, without identifying the responder.
-            val summary = when {
-                !confirmed -> "发送失败"
-                !request.viaRpc -> "服务器已处理"
-                attempt.choice == "deny" -> "已拒绝"
-                else -> "已允许"
+        private fun abandonAttempt(
+            request: RequestState,
+            pending: AnswerAttempt,
+            result: HermesAnswerResult,
+        ): HermesAnswerResult {
+            if (request.attempt !== pending) {
+                return pending.outcome.completedOrNull() ?: result
             }
-            if (confirmed) removeRequest(request)
-            request.turn?.recordRequest(request, summary, failed = !confirmed || attempt.choice == "deny")
-            attempt.confirmed.complete(confirmed)
+            request.attempt = null
+            pending.rpcId?.let { approvalReplies.remove(it) }
+            // 未收到服务端确认：绝不提前向时间线写 FAILED，保留卡片与 IN_PROGRESS 状态待确认/重试。
+            pending.outcome.complete(result)
+            return result
+        }
+
+        private fun resolveUnconfirmedAttempt(
+            request: RequestState,
+            pending: AnswerAttempt,
+            message: String,
+        ): HermesAnswerResult {
+            if (request.attempt !== pending) {
+                return pending.outcome.completedOrNull() ?: HermesAnswerResult.Unconfirmed(message)
+            }
+            val settlement = request.pendingServerSettlement
+            if (settlement != null) {
+                return finalizeFromServerSettlement(request, settlement)
+            }
+            return abandonAttempt(request, pending, HermesAnswerResult.Unconfirmed(message))
+        }
+
+        private fun recordSettledOutcome(request: RequestState, outcome: HermesAnswerResult) {
+            for (id in request.allIds()) {
+                settledOutcomes[id] = outcome
+            }
+            while (settledOutcomes.size > MAX_SETTLED_OUTCOMES) {
+                val eldest = settledOutcomes.keys.firstOrNull() ?: break
+                settledOutcomes.remove(eldest)
+            }
+        }
+
+        private fun finalizeFromServerSettlement(
+            request: RequestState,
+            settlement: ServerSettlement,
+        ): HermesAnswerResult {
+            val attempt = request.attempt
+            request.attempt = null
+            request.pendingServerSettlement = null
+            attempt?.rpcId?.let { approvalReplies.remove(it) }
+            removeRequest(request)
+            val display = serverSettlementDisplay(
+                settlement = settlement,
+                isViaRpc = request.viaRpc,
+                hadLocalAttempt = attempt != null,
+            )
+            recordSettledOutcome(request, display.outcome)
+            request.turn?.recordRequest(request, display.summary, failed = display.failed)
+            attempt?.outcome?.complete(display.outcome)
+            return display.outcome
+        }
+
+        private fun handleApprovalRespondReply(
+            request: RequestState,
+            result: JsonObject?,
+            error: JsonObject?,
+        ) {
+            val attempt = request.attempt ?: return
+            when (classifyApprovalReply(result, error, request.pendingServerSettlement)) {
+                ApprovalReplyKind.CONFIRMED -> {
+                    request.attempt = null
+                    request.pendingServerSettlement = null
+                    attempt.rpcId?.let { approvalReplies.remove(it) }
+                    removeRequest(request)
+                    val denied = attempt.choice == "deny"
+                    val summary = if (denied) "已拒绝" else "已允许"
+                    recordSettledOutcome(request, HermesAnswerResult.Confirmed)
+                    request.turn?.recordRequest(request, summary, failed = denied)
+                    attempt.outcome.complete(HermesAnswerResult.Confirmed)
+                }
+
+                ApprovalReplyKind.HANDLED_ELSEWHERE -> {
+                    request.attempt = null
+                    request.pendingServerSettlement = null
+                    attempt.rpcId?.let { approvalReplies.remove(it) }
+                    removeRequest(request)
+                    recordSettledOutcome(request, HermesAnswerResult.HandledElsewhere)
+                    request.turn?.recordRequest(request, "已在其他客户端处理", failed = false)
+                    attempt.outcome.complete(HermesAnswerResult.HandledElsewhere)
+                }
+
+                ApprovalReplyKind.CANCELLED -> {
+                    val settlement = request.pendingServerSettlement
+                        ?: ServerSettlement(
+                            reason = error.cancelReason() ?: result.cancelReason() ?: "cancelled",
+                            handledByOther = false,
+                        )
+                    finalizeFromServerSettlement(request, settlement)
+                }
+
+                ApprovalReplyKind.UNCONFIRMED -> {
+                    val sessionGone = error?.isSessionGoneError() == true
+                    val message = error?.string("message") ?: "发送失败"
+                    abandonAttempt(
+                        request,
+                        attempt,
+                        HermesAnswerResult.Unconfirmed(message),
+                    )
+                    if (sessionGone) {
+                        disconnect(IOException(message))
+                    }
+                }
+            }
         }
 
         private fun replyToRequest(id: JsonPrimitive, key: String, value: JsonObject) {
@@ -339,23 +762,29 @@ class HermesGateway(
             }
         }
 
-        private fun settleRequest(id: JsonPrimitive, reason: String?) {
+        private fun settleRequest(id: JsonPrimitive, reason: String?, payload: JsonObject? = null) {
             if (!ready.isCompleted) settledDuringResume.add(id)
-            val request = requests[id] ?: return
+            val request = findRequest(id) ?: return
+            val normalizedReason = normalizeSettleReason(reason)
+            val handledByOther = payload.indicatesOtherResponder()
             removeRequest(request)
+            val settlement = ServerSettlement(normalizedReason, handledByOther)
             if (request.attempt != null) {
-                if (reason != "resolved" || !request.viaRpc) {
-                    completeAnswer(request, confirmed = reason == "resolved")
+                if (normalizedReason == "resolved" && request.viaRpc && !handledByOther) {
+                    // 等待 approval.respond 回执以区分本端抢答成功还是其他客户端抢先。
+                    request.pendingServerSettlement = settlement
+                    return
                 }
+                finalizeFromServerSettlement(request, settlement)
                 return
             }
-            val summary = when (reason) {
-                "timeout" -> "等待超时"
-                "resolved" -> "已在其他客户端处理"
-                "interrupted" -> "已中断"
-                else -> "请求已撤回"
-            }
-            request.turn?.recordRequest(request, summary, failed = reason != "resolved")
+            val display = serverSettlementDisplay(
+                settlement = settlement,
+                isViaRpc = request.viaRpc,
+                hadLocalAttempt = false,
+            )
+            recordSettledOutcome(request, display.outcome)
+            request.turn?.recordRequest(request, display.summary, failed = display.failed)
         }
 
         private fun handleReply(obj: JsonObject) {
@@ -364,59 +793,131 @@ class HermesGateway(
             val error = obj["error"] as? JsonObject
             val result = obj["result"] as? JsonObject
             approvalReplies.remove(id)?.let { request ->
-                val confirmed = error == null && (result?.string("status") == "resolved" ||
-                    ((result?.get("resolved") as? JsonPrimitive)?.longOrNull ?: 0L) > 0)
-                completeAnswer(request, confirmed)
+                handleApprovalRespondReply(request, result, error)
                 return
             }
-            when (id) {
-                2L -> {
+            when {
+                id == 2L -> {
                     if (sessionId != null) return
-                    if (error != null) throw IOException(error.string("message") ?: "会话连接失败")
+                    if (error != null) {
+                        if (resumeId != null && error.isInvalidSessionError()) {
+                            throw SessionInvalidatedException(error.string("message") ?: "会话已失效")
+                        }
+                        throw IOException(error.string("message") ?: "会话连接失败")
+                    }
                     val data = result ?: throw IOException("响应里没有会话结果")
                     sessionId = data.string("session_id") ?: throw IOException("响应里没有 session_id")
                     val stored = data.string("stored_session_id") ?: resumeId
                         ?: throw IOException("响应里没有 stored_session_id")
-                    if (stored != storedSessionId) {
+                    if (!ephemeral && stored != storedSessionId) {
                         saveSessionId(stored)
                         storedSessionId = stored
                     }
-                    executionGeneration = data.requestId("execution_generation")
-                    canonical = data["authority_epoch"] != null
+                    data.requestId("execution_generation")?.let { executionGeneration = it }
+                    if (data["authority_epoch"].unlessNull() != null) canonical = true
                     if (resumeId == null) {
                         ready.complete(Unit)
                         return
                     }
-                    resumedRunning = (data["running"] as? JsonPrimitive)?.booleanOrNull != false
+                    resumedRunning = (data["running"] as? JsonPrimitive)?.booleanOrNull
+                        ?: when (data.string("status")?.lowercase()) {
+                            "running", "active", "streaming", "in_progress" -> true
+                            "idle", "completed", "finished", "stopped" -> false
+                            else -> null
+                        }
+                    val catchUp = extractResumedAssistantText(data, turn?.promptText)
+                    resumedFinalText = catchUp
+                    if (turn != null && !sawLiveEventDuringResume && !catchUp.isNullOrEmpty()) {
+                        turn?.catchUpText(catchUp)
+                    }
                     (data["open_requests"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().forEach { entry ->
                         val requestId = entry.requestId("id") ?: return@forEach
                         val method = entry.string("method") ?: return@forEach
                         if (method != "approval" && method != "clarify") return@forEach
-                        val params = entry["params"] as? JsonObject ?: return@forEach
-                        registerRequest(requestId, method, params)
+                        val rawParams = entry["params"] as? JsonObject ?: return@forEach
+                        val enriched = buildJsonObject {
+                            rawParams.forEach { (key, value) -> put(key, value) }
+                            if (rawParams.requestId("prompt_id") == null) {
+                                entry.requestId("prompt_id")?.let { put("prompt_id", it) }
+                            }
+                            if (rawParams.requestId("request_id") == null) {
+                                entry.requestId("request_id")?.let { put("request_id", it) }
+                            }
+                            if (rawParams["execution_generation"].unlessNull() == null) {
+                                entry["execution_generation"].unlessNull()?.let { put("execution_generation", it) }
+                            }
+                        }
+                        val extraIds = listOfNotNull(
+                            entry.requestId("prompt_id"),
+                            entry.requestId("request_id"),
+                        )
+                        registerRequest(
+                            requestId,
+                            method,
+                            normalizeApprovalParams(method, enriched, requestId),
+                            extraIds = extraIds,
+                        )
                     }
                     send(3L, "approval.pending", sessionParams())
                 }
 
-                3L -> {
+                id == 3L -> {
                     if (error != null && error.requestId("code")?.longOrNull != -32601L) {
+                        if (error.isInvalidSessionError()) {
+                            throw SessionInvalidatedException(error.string("message") ?: "会话已失效")
+                        }
                         throw IOException(error.string("message") ?: "读取待审批请求失败")
                     }
-                    (result?.get("approvals") as? JsonArray).orEmpty().filterIsInstance<JsonObject>().forEach { entry ->
-                        val approvalId = entry.requestId("request_id") ?: return@forEach
-                        if (requests.values.none { it.ask.params.requestId("request_id") == approvalId }) {
-                            registerRequest(approvalId, "approval", entry, viaRpc = true)
-                        }
+                    result?.requestId("execution_generation")?.let { executionGeneration = it }
+                    if (result?.get("authority_epoch").unlessNull() != null) canonical = true
+                    val entries = ((result?.get("approvals") ?: result?.get("pending") ?: result?.get("requests")) as? JsonArray)
+                        .orEmpty()
+                        .filterIsInstance<JsonObject>()
+                    entries.forEach { entry ->
+                        val nested = entry["params"] as? JsonObject
+                        val promptId = entry.requestId("prompt_id") ?: nested?.requestId("prompt_id")
+                        val requestId = entry.requestId("request_id") ?: nested?.requestId("request_id")
+                        val rawId = entry.requestId("id") ?: nested?.requestId("id")
+                        val approvalId = (promptId ?: requestId ?: rawId) ?: return@forEach
+                        val candidateIds = listOfNotNull(approvalId, promptId, requestId, rawId).distinct()
+                        val normalized = normalizeApprovalParams("approval", entry, approvalId)
+                        registerRequest(
+                            approvalId,
+                            "approval",
+                            normalized,
+                            viaRpc = true,
+                            extraIds = candidateIds,
+                        )
                     }
                     settledDuringResume.clear()
-                    if (!resumedRunning && requests.isEmpty()) finishTurn(null)
+                    val activeIds = requests.values.flatMap { it.allIds() }.toSet()
+                    if (turn != null) {
+                        turn?.reconcileResolvedRequests(activeIds)
+                        if (resumedRunning == false && requests.isEmpty() && !sawLiveEventDuringResume) {
+                            finishTurn(resumedFinalText)
+                        }
+                    } else if (!ephemeral && !justFinishedTurn && (resumedRunning == true || requests.isNotEmpty())) {
+                        ensureResumedTurn()
+                    }
                     ready.complete(Unit)
                 }
 
-                turn?.requestId -> {
-                    if (error != null) failTurn(IOException(error.string("message") ?: "提交失败"))
+                turn?.submitConnection === this && id == turn?.requestId -> {
+                    result?.requestId("execution_generation")?.let { executionGeneration = it }
+                    if (error != null) {
+                        val failure = IOException(error.string("message") ?: "提交失败")
+                        failTurn(failure)
+                        if (error.isInvalidSessionError()) {
+                            disconnect(failure)
+                        }
+                    }
                 }
             }
+        }
+
+        private fun matchesSession(eventSessionId: String?): Boolean {
+            if (eventSessionId == null || sessionId == null) return true
+            return eventSessionId == sessionId || eventSessionId == storedSessionId
         }
 
         private fun sessionParams(fields: JsonObjectBuilder.() -> Unit = {}) =
@@ -448,10 +949,33 @@ class HermesGateway(
             }
         }
 
+        private fun ensureResumedTurn(): Turn? {
+            if (ephemeral) return null
+            turn?.let { return it }
+            justFinishedTurn = false
+            val resumed = Turn(requestId = null, submitConnection = null, promptText = null)
+            turn = resumed
+            for (request in requests.values) {
+                if (request.turn == null || request.turn?.finished?.isCompleted == true) {
+                    request.turn = resumed
+                    resumed.startRequest(request)
+                }
+            }
+            resumedTurnsChannel.trySend(
+                ResumedTurn(
+                    chunks = resumed.events.receiveAsFlow(),
+                    onCancelBeforeCollect = { interruptIfActive(resumed) },
+                    onAbandonBeforeCollect = { cause -> failTurnIfActive(resumed, cause) },
+                ),
+            )
+            return resumed
+        }
+
         private fun handleEvent(params: JsonObject) {
-            val eventSessionId = params.string("session_id")
-            if (sessionId != null && eventSessionId != null && eventSessionId != sessionId) return
+            if (!matchesSession(params.string("session_id"))) return
             val payload = params["payload"] as? JsonObject
+            payload?.requestId("execution_generation")?.let { executionGeneration = it }
+            if (payload?.get("authority_epoch").unlessNull() != null) canonical = true
             when (params.string("type")) {
                 "gateway.ready" -> {
                     send(1L, "client.capabilities", buildJsonObject {
@@ -460,24 +984,98 @@ class HermesGateway(
                             put("version", "provider-1")
                             put("kind", "mobile")
                         })
-                        put("server_requests", true)
+                        put("server_requests", !ephemeral)
                     })
                     send(2L, sessionMethod, sessionParams)
                 }
 
-                "request.cancel" -> payload?.requestId("id")?.let { settleRequest(it, payload.string("reason")) }
-                "approval.request" -> payload?.requestId("prompt_id")?.let {
-                    registerRequest(it, "approval", payload, viaRpc = true)
+                "request.cancel" -> payload?.requestId("id")?.let {
+                    settleRequest(it, payload.string("reason"), payload)
                 }
-                "approval.settled" -> payload?.requestId("prompt_id")?.let { settleRequest(it, "resolved") }
-                "message.delta" -> payload?.string("text")?.let { turn?.text(it) }
-                "reasoning.delta" -> payload?.string("text")?.let { turn?.reasoning(it) }
-                "tool.start" -> payload?.let { turn?.toolStart(it) }
-                "tool.complete" -> payload?.let { turn?.toolComplete(it) }
-                "message.complete", "turn.end" -> finishTurn(payload?.string("text"))
+
+                "approval.request" -> {
+                    val body = payload ?: return
+                    val id = body.requestId("prompt_id")
+                        ?: body.requestId("request_id")
+                        ?: body.requestId("id")
+                        ?: return
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    val normalized = normalizeApprovalParams("approval", body, id)
+                    registerRequest(id, "approval", normalized, viaRpc = true)
+                    if (turn == null && ready.isCompleted) ensureResumedTurn()
+                }
+
+                "approval.settled" -> {
+                    val body = payload ?: return
+                    val id = body.requestId("prompt_id")
+                        ?: body.requestId("request_id")
+                        ?: body.requestId("id")
+                        ?: return
+                    settleRequest(id, body.settledReason(), body)
+                }
+
+                "turn.start" -> {
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    if (turn == null && ready.isCompleted) ensureResumedTurn()
+                }
+
+                "message.delta" -> payload?.string("text")?.let { delta ->
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    val active = turn ?: ensureResumedTurn()
+                    active?.text(delta)
+                }
+
+                "reasoning.delta" -> payload?.string("text")?.let { delta ->
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    val active = turn ?: ensureResumedTurn()
+                    active?.reasoning(delta)
+                }
+
+                "tool.start" -> payload?.let {
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    val active = turn ?: ensureResumedTurn()
+                    active?.toolStart(it)
+                }
+
+                "tool.complete" -> payload?.let {
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = false
+                    val active = turn ?: ensureResumedTurn()
+                    active?.toolComplete(it)
+                }
+
+                "message.complete" -> {
+                    val text = payload?.string("text")
+                    if (turn != null) {
+                        justFinishedTurn = true
+                        finishTurn(text)
+                    } else if (!text.isNullOrEmpty() && !justFinishedTurn && !ephemeral) {
+                        ensureResumedTurn()
+                        justFinishedTurn = true
+                        finishTurn(text)
+                    }
+                }
+
+                "turn.end" -> {
+                    if (turn != null) {
+                        justFinishedTurn = true
+                        finishTurn(payload?.string("text"))
+                    }
+                }
 
                 "error", "turn.error" -> {
-                    failTurn(IOException(payload?.string("message") ?: "网关报错"))
+                    justFinishedTurn = true
+                    val failure = IOException(payload?.string("message") ?: "网关报错")
+                    clearRequests("本轮出错")
+                    failTurn(failure)
+                    if (payload?.isInvalidSessionError() == true) {
+                        disconnect(failure)
+                    }
                 }
             }
         }
@@ -500,13 +1098,18 @@ class HermesGateway(
 
         fun disconnect(cause: Throwable, graceful: Boolean = false) {
             if (connection === this) connection = null
-            for (request in requests.values.toList()) {
-                completeAnswer(request, confirmed = false)
+            val allRequests = (requests.values + approvalReplies.values).toSet()
+            for (request in allRequests) {
+                val pending = request.attempt
+                if (pending != null) {
+                    resolveUnconfirmedAttempt(request, pending, "连接已断开，请重试")
+                }
                 removeRequest(request)
             }
-            approvalReplies.values.toSet().forEach { completeAnswer(it, confirmed = false) }
+            approvalReplies.clear()
             replies.values.forEach { it.completeExceptionally(cause) }
             replies.clear()
+            if (ephemeral) failTurn(cause)
             ready.completeExceptionally(cause)
             disconnected.complete(Unit)
             if (!graceful || socket?.close(1000, null) != true) socket?.cancel()
@@ -516,8 +1119,9 @@ class HermesGateway(
         fun submit(text: String): Flow<StreamChunk> {
             if (sessionId == null) throw IOException("会话尚未连接")
             check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
-            val current = Turn(nextId++)
-            send(current.requestId, "prompt.submit", sessionParams {
+            justFinishedTurn = false
+            val current = Turn(requestId = nextId++, submitConnection = this, promptText = text)
+            send(current.requestId!!, "prompt.submit", sessionParams {
                 put("text", text)
                 put("submission_id", UUID.randomUUID().toString())
             })
@@ -526,14 +1130,27 @@ class HermesGateway(
         }
 
         fun clearRequests(summary: String) {
-            for (request in requests.values.toList()) {
+            val allRequests = (requests.values + approvalReplies.values).toSet()
+            for (request in allRequests) {
+                val pending = request.attempt
                 removeRequest(request)
-                if (request.attempt == null) {
+                if (pending == null) {
                     request.turn?.recordRequest(request, summary, failed = true)
                 } else {
-                    completeAnswer(request, confirmed = false)
+                    val settlement = request.pendingServerSettlement
+                    if (settlement != null) {
+                        finalizeFromServerSettlement(request, settlement)
+                    } else {
+                        request.attempt = null
+                        pending.rpcId?.let { approvalReplies.remove(it) }
+                        val outcome = HermesAnswerResult.Cancelled(summary)
+                        recordSettledOutcome(request, outcome)
+                        request.turn?.recordRequest(request, summary, failed = true)
+                        pending.outcome.complete(outcome)
+                    }
                 }
             }
+            approvalReplies.clear()
         }
 
         private fun send(id: Long, method: String, params: JsonObject) {
@@ -554,28 +1171,66 @@ class HermesGateway(
             value != JsonNull && (value.isString || value.booleanOrNull == null)
         }
 
-    private class RequestState(val ask: HermesAsk, val viaRpc: Boolean, val turn: Turn?) {
+    private data class ServerSettlement(val reason: String?, val handledByOther: Boolean)
+
+    private data class SettlementDisplay(
+        val summary: String,
+        val failed: Boolean,
+        val outcome: HermesAnswerResult,
+    )
+
+    private enum class ApprovalReplyKind {
+        CONFIRMED,
+        HANDLED_ELSEWHERE,
+        CANCELLED,
+        UNCONFIRMED,
+    }
+
+    private sealed interface AnswerStart {
+        data class Immediate(val result: HermesAnswerResult) : AnswerStart
+        data class InFlight(val request: RequestState, val attempt: AnswerAttempt, val owner: Boolean) : AnswerStart
+    }
+
+    private class RequestState(
+        val ask: HermesAsk,
+        val viaRpc: Boolean,
+        var turn: Turn?,
+        initialIds: List<JsonPrimitive>,
+    ) {
         var attempt: AnswerAttempt? = null
+        var pendingServerSettlement: ServerSettlement? = null
+        private val aliasIds = LinkedHashSet<JsonPrimitive>(initialIds)
+
+        fun addAliases(ids: Collection<JsonPrimitive>) {
+            aliasIds.addAll(ids)
+        }
+
+        fun allIds(): List<JsonPrimitive> = aliasIds.toList()
     }
 
     private class AnswerAttempt(val choice: String?, val rpcId: Long?) {
-        val confirmed = CompletableDeferred<Boolean>()
+        val outcome = CompletableDeferred<HermesAnswerResult>()
     }
 
-    private inner class Turn(val requestId: Long) {
+    private inner class Turn(
+        val requestId: Long?,
+        val submitConnection: Connection?,
+        val promptText: String?,
+    ) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
         val finished = CompletableDeferred<Unit>()
-        private val requestIds = mutableSetOf<JsonPrimitive>()
+        private val requestToolCallIds = mutableMapOf<JsonPrimitive, String>()
+        private val openRequests = mutableMapOf<String, Set<JsonPrimitive>>()
         private val toolIds = mutableSetOf<String>()
         private var textId: String? = null
         private var reasoningId: String? = null
-        private var hasText = false
+        private val emittedText = StringBuilder()
 
         fun text(delta: String) {
             endReasoning()
             val id = textId ?: UUID.randomUUID().toString().also { textId = it }
             events.trySend(StreamChunk.TextDelta(id, delta))
-            hasText = true
+            emittedText.append(delta)
         }
 
         fun reasoning(delta: String) {
@@ -616,29 +1271,68 @@ class HermesGateway(
             ))
         }
 
-        fun startRequest(request: RequestState) {
+        fun startRequest(request: RequestState): String {
+            val ids = request.allIds()
+            val existingToolId = ids.firstNotNullOfOrNull { requestToolCallIds[it] }
+            if (existingToolId != null) {
+                ids.forEach { requestToolCallIds[it] = existingToolId }
+                openRequests[existingToolId]?.let { existing ->
+                    openRequests[existingToolId] = existing + ids
+                }
+                return existingToolId
+            }
             val ask = request.ask
-            if (!requestIds.add(ask.id)) return
+            val toolCallId = "hermes-request:${ask.id}"
+            ids.forEach { requestToolCallIds[it] = toolCallId }
+            openRequests[toolCallId] = ids.toSet()
             endText()
             endReasoning()
             events.trySend(StreamChunk.ServerToolStart(
-                id = "hermes-request:${ask.id}",
+                id = toolCallId,
                 toolName = if (ask.isApproval) "审批" else "澄清",
                 input = ask.description.takeIf { it.isNotBlank() }?.let(::JsonPrimitive),
             ))
+            return toolCallId
         }
 
         fun recordRequest(request: RequestState, summary: String, failed: Boolean = false) {
-            startRequest(request)
+            val toolCallId = startRequest(request)
+            openRequests.remove(toolCallId)
             events.trySend(StreamChunk.ServerToolEnd(
-                id = "hermes-request:${request.ask.id}",
+                id = toolCallId,
                 status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
                 metadata = buildJsonObject { put("summary", summary) },
             ))
         }
 
+        fun reconcileResolvedRequests(activeIds: Set<JsonPrimitive>) {
+            val resolvedToolIds = openRequests.entries
+                .filter { (_, ids) -> ids.none { it in activeIds } }
+                .map { it.key }
+            for (toolCallId in resolvedToolIds) {
+                openRequests.remove(toolCallId)
+                events.trySend(StreamChunk.ServerToolEnd(
+                    id = toolCallId,
+                    status = ServerToolStatus.COMPLETED,
+                    metadata = buildJsonObject { put("summary", "服务器已处理") },
+                ))
+            }
+        }
+
+        fun catchUpText(snapshot: String) {
+            if (snapshot.isEmpty()) return
+            val emitted = emittedText.toString()
+            when {
+                emitted.isEmpty() -> text(snapshot)
+                snapshot.length > emitted.length && snapshot.startsWith(emitted) ->
+                    text(snapshot.substring(emitted.length))
+            }
+        }
+
         fun finish(finalText: String?) {
-            if (!hasText && finalText != null) text(finalText)
+            if (!finalText.isNullOrEmpty()) {
+                catchUpText(finalText)
+            }
             endText()
             endReasoning()
             events.trySend(StreamChunk.Finish())
@@ -658,6 +1352,250 @@ class HermesGateway(
 
     private fun JsonElement?.unlessNull() = takeUnless { it == JsonNull }
 
+    private fun JsonObject.isSessionGoneError(): Boolean {
+        val text = errorText()
+        if (text.isBlank()) return false
+        return "session_not_found" in text ||
+            "session not found" in text ||
+            "no such session" in text ||
+            "unknown session" in text ||
+            "invalid session" in text ||
+            "missing session" in text ||
+            "会话不存在" in text ||
+            "会话已失效" in text ||
+            ("session" in text && (
+                "not found" in text ||
+                    "does not exist" in text ||
+                    "expired" in text ||
+                    "deleted" in text ||
+                    "gone" in text ||
+                    "closed" in text ||
+                    "invalid" in text
+                ))
+    }
+
+    private fun JsonObject.isInvalidSessionError(): Boolean {
+        val code = (get("code") as? JsonPrimitive)?.longOrNull
+        if (code in setOf(401L, 403L, 4401L, 4403L, 429L, 500L, 502L, 503L, 504L, -32601L)) return false
+        val text = errorText()
+        if ("unauthorized" in text || "forbidden" in text || "permission" in text ||
+            "rate limit" in text || "internal error" in text
+        ) {
+            return false
+        }
+        if (code in setOf(404L, 4404L, 410L, 4410L, -32004L)) return true
+        if (text.isBlank()) return false
+        return isSessionGoneError() || "not found" in text || "does not exist" in text
+    }
+
+    private fun JsonObject.errorText(): String = listOfNotNull(
+        string("message"),
+        (get("data") as? JsonPrimitive)?.contentOrNull,
+        (get("data") as? JsonObject)?.string("code"),
+        (get("data") as? JsonObject)?.string("reason"),
+        (get("data") as? JsonObject)?.string("message"),
+    ).joinToString(" ").lowercase()
+
+    private fun JsonObject?.indicatesOtherResponder(): Boolean {
+        if (this == null) return false
+        if ((get("handled_by_other") as? JsonPrimitive)?.booleanOrNull == true) return true
+        if ((get("other_client") as? JsonPrimitive)?.booleanOrNull == true) return true
+        val reason = string("reason")?.lowercase()
+        if (reason in setOf("resolved_elsewhere", "other_client", "handled_elsewhere", "already_resolved")) {
+            return true
+        }
+        val responder = (string("resolved_by") ?: string("responder"))?.lowercase()
+        return responder == "other" || responder == "other_client"
+    }
+
+    private fun JsonObject.settledReason(): String? {
+        val raw = string("reason") ?: string("status") ?: return "resolved"
+        return normalizeSettleReason(raw)
+    }
+
+    private fun normalizeSettleReason(raw: String?): String? = when (raw?.lowercase()) {
+        null -> null
+        "resolved", "approved", "denied", "allowed", "settled", "completed",
+        "resolved_elsewhere", "other_client", "handled_elsewhere", "already_resolved" -> "resolved"
+        "timeout", "timed_out", "expired" -> "timeout"
+        "interrupted" -> "interrupted"
+        else -> raw.lowercase()
+    }
+
+    private fun JsonObject?.cancelReason(): String? {
+        if (this == null) return null
+        val text = listOfNotNull(string("reason"), string("status"), errorText())
+            .joinToString(" ")
+            .lowercase()
+        return when {
+            "timeout" in text || "timed_out" in text || "timed out" in text || "expired" in text -> "timeout"
+            "interrupted" in text -> "interrupted"
+            "cancel" in text || "withdraw" in text -> "cancelled"
+            else -> null
+        }
+    }
+
+    private fun serverSettlementDisplay(
+        settlement: ServerSettlement,
+        isViaRpc: Boolean,
+        hadLocalAttempt: Boolean,
+    ): SettlementDisplay = when (settlement.reason) {
+        "timeout" -> SettlementDisplay("等待超时", failed = true, HermesAnswerResult.Cancelled("等待超时"))
+        "interrupted" -> SettlementDisplay("已中断", failed = true, HermesAnswerResult.Cancelled("已中断"))
+        "resolved" -> when {
+            !hadLocalAttempt || settlement.handledByOther -> SettlementDisplay(
+                summary = "已在其他客户端处理",
+                failed = false,
+                outcome = HermesAnswerResult.HandledElsewhere,
+            )
+            !isViaRpc -> SettlementDisplay(
+                summary = "服务器已处理",
+                failed = false,
+                outcome = HermesAnswerResult.Confirmed,
+            )
+            else -> SettlementDisplay(
+                summary = "服务器已处理",
+                failed = false,
+                outcome = HermesAnswerResult.Confirmed,
+            )
+        }
+        else -> SettlementDisplay("请求已撤回", failed = true, HermesAnswerResult.Cancelled("请求已撤回"))
+    }
+
+    private fun classifyApprovalReply(
+        result: JsonObject?,
+        error: JsonObject?,
+        settlement: ServerSettlement?,
+    ): ApprovalReplyKind {
+        if (error == null) {
+            val status = result?.string("status")?.lowercase()
+            val resolvedCount = (result?.get("resolved") as? JsonPrimitive)?.longOrNull
+            val resolvedBool = (result?.get("resolved") as? JsonPrimitive)?.booleanOrNull
+            val okBool = (result?.get("ok") as? JsonPrimitive)?.booleanOrNull
+            val acceptedBool = (result?.get("accepted") as? JsonPrimitive)?.booleanOrNull
+            val appliedBool = (result?.get("applied") as? JsonPrimitive)?.booleanOrNull
+            val alreadyResolved =
+                (result?.get("already_resolved") as? JsonPrimitive)?.booleanOrNull == true ||
+                    (result?.get("already_settled") as? JsonPrimitive)?.booleanOrNull == true
+            val handledByOther = result.indicatesOtherResponder()
+            val resultCancel = result.cancelReason()
+            return when {
+                status in setOf("timeout", "timed_out", "expired", "interrupted", "cancelled", "canceled", "withdrawn") ||
+                    resultCancel != null -> ApprovalReplyKind.CANCELLED
+
+                alreadyResolved || handledByOther ||
+                    status in setOf(
+                        "already_resolved",
+                        "already_settled",
+                        "already_handled",
+                        "settled",
+                        "stale",
+                        "not_found",
+                        "not_pending",
+                        "missing",
+                        "noop",
+                        "ignored",
+                        "superseded",
+                        "conflict",
+                        "duplicate",
+                    ) ||
+                    resolvedCount == 0L ||
+                    resolvedBool == false -> ApprovalReplyKind.HANDLED_ELSEWHERE
+
+                (status in setOf("resolved", "accepted", "approved", "denied", "applied", "ok")) ||
+                    (resolvedCount != null && resolvedCount > 0L) ||
+                    resolvedBool == true ||
+                    okBool == true ||
+                    acceptedBool == true ||
+                    appliedBool == true -> ApprovalReplyKind.CONFIRMED
+
+                settlement?.reason == "resolved" -> ApprovalReplyKind.HANDLED_ELSEWHERE
+                settlement != null -> ApprovalReplyKind.CANCELLED
+                else -> ApprovalReplyKind.UNCONFIRMED
+            }
+        }
+        if (settlement != null) {
+            return if (settlement.reason == "resolved") {
+                ApprovalReplyKind.HANDLED_ELSEWHERE
+            } else {
+                ApprovalReplyKind.CANCELLED
+            }
+        }
+        if (error.isSessionGoneError()) {
+            return ApprovalReplyKind.UNCONFIRMED
+        }
+        val code = (error["code"] as? JsonPrimitive)?.longOrNull
+        val text = error.errorText()
+        return when {
+            code == 409L || code == 4409L || code == 404L || code == 4404L || code == 410L ||
+                "already resolved" in text ||
+                "already settled" in text ||
+                "already answered" in text ||
+                "already handled" in text ||
+                "already decided" in text ||
+                "already completed" in text ||
+                "handled by another" in text ||
+                "other client" in text ||
+                "superseded" in text ||
+                "stale" in text ||
+                "conflict" in text ||
+                "not pending" in text ||
+                "no pending" in text ||
+                "not found" in text ||
+                "unknown prompt" in text ||
+                "unknown request" in text ||
+                "no such approval" in text ||
+                "no active approval" in text -> ApprovalReplyKind.HANDLED_ELSEWHERE
+
+            "timeout" in text || "timed out" in text || "expired" in text ||
+                "interrupted" in text || "cancelled" in text || "canceled" in text ->
+                ApprovalReplyKind.CANCELLED
+
+            else -> ApprovalReplyKind.UNCONFIRMED
+        }
+    }
+
+    private fun extractResumedAssistantText(data: JsonObject, promptText: String?): String? {
+        data.string("final_text")?.let { return it }
+        data.string("last_assistant_text")?.let { return it }
+        data.string("partial_text")?.let { return it }
+        data.string("current_text")?.let { return it }
+        val messages = (data["messages"] as? JsonArray)
+            ?.filterIsInstance<JsonObject>()
+            .orEmpty()
+        if (messages.isEmpty()) return null
+        val targetPrompt = promptText?.trim()
+        val lastUserIndex = messages.indexOfLast { it.string("role") == "user" }
+        if (lastUserIndex < 0) return null
+        if (!targetPrompt.isNullOrEmpty() &&
+            messages[lastUserIndex].extractMessageText().trim() != targetPrompt
+        ) {
+            return null
+        }
+        if (lastUserIndex >= messages.lastIndex) return null
+        val assistantText = messages.subList(lastUserIndex + 1, messages.size)
+            .filter { it.string("role") == "assistant" }
+            .map { it.extractMessageText() }
+            .filter { it.isNotEmpty() }
+            .joinToString("")
+        return assistantText.takeIf { it.isNotEmpty() }
+    }
+
+    private fun JsonObject.extractMessageText(): String {
+        string("text")?.let { return it }
+        return when (val content = get("content")) {
+            is JsonPrimitive -> content.contentOrNull.orEmpty()
+            is JsonArray -> content.filterIsInstance<JsonObject>()
+                .filter { it.string("type") == null || it.string("type") == "text" }
+                .mapNotNull { it.string("text") ?: it.string("content") }
+                .joinToString("")
+            else -> ""
+        }
+    }
+
+    private fun <T> CompletableDeferred<T>.completedOrNull(): T? =
+        if (isCompleted && !isCancelled) runCatching { getCompleted() }.getOrNull() else null
+
     private fun JsonObject?.indicatesFailure(): Boolean {
         if (this == null) return false
         val error = get("error").unlessNull()
@@ -676,33 +1614,81 @@ class HermesGateway(
 
     suspend fun interrupt() {
         val active = synchronized(stateLock) { turn } ?: return
-        var acknowledged = false
+        interruptTurn(active)
+    }
+
+    private suspend fun interruptIfActive(expected: Turn) {
+        val active = synchronized(stateLock) { turn.takeIf { it === expected } } ?: return
+        interruptTurn(active)
+    }
+
+    private suspend fun interruptTurn(active: Turn) {
+        var lastConnection: Connection? = null
         try {
-            withTimeoutOrNull(8_000L) {
-                ensureConnected()
-                val current = synchronized(stateLock) {
-                    if (turn !== active) null else connection
-                } ?: return@withTimeoutOrNull
-                acknowledged = current.interrupt()
-                if (acknowledged) active.finished.await()
+            withTimeoutOrNull(interruptTimeoutMs) {
+                while (synchronized(stateLock) { turn === active && !closed }) {
+                    val current = try {
+                        connectIfNeeded()
+                    } catch (_: IOException) {
+                        if (synchronized(stateLock) { turn !== active || closed }) break
+                        delay(500L)
+                        continue
+                    } ?: break
+                    lastConnection = current
+                    if (synchronized(stateLock) { turn !== active }) break
+                    val sentAck = try {
+                        current.interrupt()
+                    } catch (_: IOException) {
+                        false
+                    }
+                    if (synchronized(stateLock) { turn !== active }) break
+                    if (sentAck) {
+                        val ended = select {
+                            active.finished.onAwait { true }
+                            current.disconnected.onAwait { false }
+                        }
+                        if (ended) break
+                    } else if (!current.disconnected.isCompleted) {
+                        break
+                    }
+                }
             }
-        } catch (_: IOException) {
-            // The persisted session can still be resumed after a failed interrupt.
         } finally {
             synchronized(stateLock) {
-                stopped = acknowledged && turn !== active
-                if (turn === active) failTurn(IOException("Hermes 中断未确认"))
-                connection?.disconnect(IOException("停止 Hermes 轮次"), graceful = acknowledged)
+                if (turn === active) {
+                    failTurn(IOException("Hermes 中断未确认"))
+                    // 仅当服务端未在超时内收尾本轮时，断开真正卡住的那条连接；
+                    // 绝不停止恢复协程，也不打断并发重连中的新连接或已确认的健康连接。
+                    if (lastConnection != null && connection === lastConnection) {
+                        lastConnection.disconnect(IOException("停止 Hermes 轮次"), graceful = false)
+                    }
+                }
             }
         }
     }
 
-    internal fun close() {
+    private fun failTurnIfActive(expected: Turn, cause: Throwable) {
         synchronized(stateLock) {
-            val cause = IOException("Hermes 连接已关闭")
-            connection?.disconnect(cause, graceful = true)
+            if (turn !== expected) return
             failTurn(cause)
         }
+    }
+
+    internal fun close() {
+        val jobToCancel = synchronized(stateLock) {
+            closed = true
+            val cause = IOException("Hermes 连接已关闭")
+            watchers.forEach { it.outcome.complete(null) }
+            watchers.clear()
+            val job = watcherJob
+            watcherJob = null
+            connection?.disconnect(cause, graceful = true)
+            failTurn(cause)
+            resumedTurnsChannel.close()
+            job
+        }
+        jobToCancel?.cancel()
+        watcherScope.cancel()
     }
 
     private fun finishTurn(text: String?) {

@@ -47,9 +47,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAnswerResult
 import me.rerere.ai.provider.providers.hermes.HermesAsk
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProvider
+import me.rerere.rikkahub.service.ChatService
+import org.koin.compose.koinInject
+import kotlin.uuid.Uuid
 
 @Composable
 fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String) {
@@ -57,9 +61,15 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
         HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)
     }
     val context = LocalContext.current
+    val chatService = koinInject<ChatService>()
     val scope = rememberCoroutineScope()
     LaunchedEffect(connectionKey, conversationId) {
-        HermesProvider.recover(context, provider, conversationId)
+        val id = Uuid.parseOrNull(conversationId)
+        if (id != null) {
+            chatService.watchHermesSession(id, provider)
+        } else {
+            HermesProvider.recover(context, provider, conversationId)
+        }
     }
     val pending by HermesGateway.pending.collectAsStateWithLifecycle()
     val asks = pending.values.filter { it.conversationId == conversationId && it.connectionKey == connectionKey }
@@ -73,9 +83,19 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
             key(ask.id, ask) {
                 HermesRequestCard(ask) { result, onFinished ->
                     scope.launch {
-                        val sent = ask.answer(result)
-                        if (!sent) Toast.makeText(context, "发送失败", Toast.LENGTH_SHORT).show()
-                        onFinished()
+                        try {
+                            when (val outcome = ask.answer(result)) {
+                                HermesAnswerResult.Confirmed -> Unit
+                                HermesAnswerResult.HandledElsewhere ->
+                                    Toast.makeText(context, "已在其他客户端处理", Toast.LENGTH_SHORT).show()
+                                is HermesAnswerResult.Cancelled ->
+                                    Toast.makeText(context, outcome.summary, Toast.LENGTH_SHORT).show()
+                                is HermesAnswerResult.Unconfirmed ->
+                                    Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                            }
+                        } finally {
+                            onFinished()
+                        }
                     }
                 }
             }

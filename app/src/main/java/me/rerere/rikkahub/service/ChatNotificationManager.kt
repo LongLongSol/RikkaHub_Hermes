@@ -82,7 +82,7 @@ class ChatNotificationManager(
                 ) return@collect
                 for (request in approvals) {
                     if (request in notified) continue
-                    val conversationId = Uuid.parse(request.conversationId)
+                    val conversationId = Uuid.parseOrNull(request.conversationId) ?: continue
                     val notificationId = Triple(request.connectionKey, request.conversationId, request.id).hashCode()
                     val sent = context.sendNotification(CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID, notificationId) {
                         title = "Hermes 需要审批"
