@@ -57,6 +57,8 @@ import org.koin.compose.koinInject
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
+    canRemove: Boolean = true,
+    canDraw: Boolean = true,
 ) {
     val filesManager: FilesManager = koinInject()
     val managedFiles by filesManager.observe().collectAsState(initial = emptyList())
@@ -110,7 +112,7 @@ internal fun MediaFileInputRow(
             initialPage = images.indexOf(start).coerceAtLeast(0),
             onDismissRequest = { previewing = null },
             actions = { page ->
-                IconButton(
+                if (canDraw) IconButton(
                     onClick = {
                         previewing = null
                         drawingOn = images.getOrNull(page)
@@ -157,7 +159,7 @@ internal fun MediaFileInputRow(
                                 )
                             }
                         },
-                        onRemove = { removePart(part, part.url) },
+                        onRemove = if (canRemove) ({ removePart(part, part.url) }) else null,
                         onClick = { previewing = part },
                     )
                 }
@@ -171,7 +173,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.Video01) },
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (canRemove) ({ removePart(part, part.url) }) else null
                     )
                 }
 
@@ -184,7 +186,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.MusicNote03) },
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (canRemove) ({ removePart(part, part.url) }) else null
                     )
                 }
 
@@ -197,7 +199,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (canRemove) ({ removePart(part, part.url) }) else null
                     )
                 }
 
@@ -211,7 +213,7 @@ internal fun MediaFileInputRow(
 private fun AttachmentChip(
     title: String,
     leading: @Composable () -> Unit,
-    onRemove: () -> Unit,
+    onRemove: (() -> Unit)?,
     onClick: (() -> Unit)? = null,
 ) {
     Surface(
@@ -239,7 +241,7 @@ private fun AttachmentChip(
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
             )
-            Box(
+            if (onRemove != null) Box(
                 modifier = Modifier
                     .clip(CircleShape)
                     .size(26.dp)
@@ -248,7 +250,7 @@ private fun AttachmentChip(
             ) {
                 Icon(
                     imageVector = HugeIcons.Cancel01,
-                    contentDescription = null,
+                    contentDescription = stringResource(R.string.delete),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp)
                 )

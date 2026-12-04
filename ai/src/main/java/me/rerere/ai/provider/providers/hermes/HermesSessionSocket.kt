@@ -80,8 +80,10 @@ internal class HermesSessionSocket(
     private val base: String,
     private val token: String,
     private val calls: Call.Factory = HermesGateway.ticketHttpClient,
-    private val sockets: WebSocket.Factory = HermesGateway.httpClient,
+    sockets: WebSocket.Factory? = null,
 ) {
+    private val attachmentSocket = if (sockets == null) HermesAttachmentSocket() else null
+    private val sockets = sockets ?: checkNotNull(attachmentSocket)
     private val connectMutex = Mutex()
     private val lock = Any()
     private var current: Wire? = null
@@ -115,6 +117,7 @@ internal class HermesSessionSocket(
             current.also { current = null }
         }
         wire?.disconnect(IOException("Hermes 连接已关闭"))
+        attachmentSocket?.close()
     }
 
     internal inner class Link(

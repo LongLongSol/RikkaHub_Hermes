@@ -20,10 +20,13 @@ import me.rerere.ai.ui.UIMessagePart
 internal class HermesSessionState(
     private val scope: CoroutineScope,
     private val gateway: HermesGateway,
+    private val rememberAttachment: (String, UIMessagePart) -> Unit,
 ) {
     var messages by mutableStateOf(emptyList<UIMessage>())
         private set
     var running by mutableStateOf(false)
+        private set
+    var sending by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
         private set
@@ -31,6 +34,7 @@ internal class HermesSessionState(
     private var subscription: Job? = null
     private var watcher: Job? = null
     private var turn: Job? = null
+    private var upload: Job? = null
 
     suspend fun open() {
         subscription = scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -55,16 +59,30 @@ internal class HermesSessionState(
         }
     }
 
-    fun send(text: String): Boolean {
-        if (text.isBlank() || running) return false
-        try {
-            val chunks = gateway.submit(text)
-            messages = messages + UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(text)))
-            collectTurn(chunks)
-            return true
-        } catch (e: Exception) {
-            error = e.message ?: "发送失败"
-            return false
+    fun send(parts: List<UIMessagePart>, onSent: () -> Unit) {
+        if (parts.isEmpty() || running || sending) return
+        sending = true
+        error = null
+        upload = scope.launch {
+            try {
+                val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val attachments = parts.filterNot { it is UIMessagePart.Text }.map { it.hermesAttachment() }
+                val chunks = if (attachments.isEmpty()) {
+                    gateway.ensureConnected()
+                    gateway.submit(text)
+                } else {
+                    gateway.submitAttachments(text, attachments, rememberAttachment)
+                }
+                messages = messages + UIMessage(role = MessageRole.USER, parts = parts)
+                onSent()
+                collectTurn(chunks)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.hermesAttachmentMessage()
+            } finally {
+                sending = false
+            }
         }
     }
 
@@ -83,7 +101,7 @@ internal class HermesSessionState(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: "本轮回复失败"
+                error = e.hermesAttachmentMessage()
             } finally {
                 running = false
             }
@@ -95,6 +113,7 @@ internal class HermesSessionState(
     }
 
     fun close() {
+        upload?.cancel()
         turn?.cancel()
         watcher?.cancel()
         subscription?.cancel()

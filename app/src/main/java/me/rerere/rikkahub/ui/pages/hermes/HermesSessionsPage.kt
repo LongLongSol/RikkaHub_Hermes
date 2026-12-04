@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,6 +42,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.core.net.toUri
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.ui.components.ai.MediaFileInputRow
+import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
+import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.hooks.ChatInputState
+import org.koin.compose.koinInject
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -100,7 +111,9 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
 
     suspend fun open(row: HermesSessionSummary) {
         rooms.remove(row.id)?.close()
-        val room = HermesSessionState(scope, sessions.gateway(row.id))
+        val room = HermesSessionState(scope, sessions.gateway(row.id)) { ref, part ->
+            sessions.rememberAttachment(row.id, ref, part)
+        }
         try {
             room.open()
             rooms[row.id] = room
@@ -132,6 +145,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
 
     fun backToList() {
         selected?.id?.let { id ->
+            if (rooms[id]?.sending == true) return
             if (rooms[id]?.running == false) rooms.remove(id)?.close()
         }
         selected = null
@@ -153,7 +167,10 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                 },
                 navigationIcon = {
                     when {
-                        current != null -> TextButton(onClick = ::backToList) { Text("会话列表") }
+                        current != null -> TextButton(
+                            enabled = rooms[current.id]?.sending != true,
+                            onClick = ::backToList,
+                        ) { Text("会话列表") }
                         onExit != null -> TextButton(onClick = onExit) { Text("返回") }
                     }
                 },
@@ -174,7 +191,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                             },
                         ) { Text("新建") }
                     } else {
-                        SessionMenu(current, !busy, { rename = it }, { delete = it })
+                        SessionMenu(current, !busy && rooms[current.id]?.sending != true, { rename = it }, { delete = it })
                     }
                 },
             )
@@ -325,7 +342,35 @@ private fun HermesSessionChat(
 ) {
     val model = provider.models.firstOrNull()
     val listState = rememberLazyListState()
-    var input by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val files: FilesManager = koinInject()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val input = remember { ChatInputState() }
+    var importing by remember { mutableStateOf(false) }
+    var inputNotice by remember { mutableStateOf<String?>(null) }
+    var showAttachments by remember { mutableStateOf(false) }
+    val picker = rememberChatAttachmentPickerActions(
+        inputState = input,
+        setting = LocalSettings.current,
+        onAttachmentAdded = {},
+        importAttachment = { uri, image -> importHermesAttachment(context, files, uri, image) },
+        onAttachmentError = { inputNotice = it.hermesAttachmentMessage() },
+        onImporting = { importing = it },
+    )
+
+    DisposableEffect(input, files) {
+        onDispose {
+            files.deleteChatFiles(input.messageContent.mapNotNull { part ->
+                when (part) {
+                    is UIMessagePart.Image -> part.url.toUri()
+                    is UIMessagePart.Document -> part.url.toUri()
+                    else -> null
+                }
+            })
+        }
+    }
+
     val messages = room.messages
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex)
@@ -354,22 +399,55 @@ private fun HermesSessionChat(
         }
         HermesRequestPanel(provider, requestScope, watch = false)
         room.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+        inputNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+        if (input.messageContent.isNotEmpty()) {
+            MediaFileInputRow(state = input, canRemove = !room.sending, canDraw = false)
+        }
+        OutlinedTextField(
+            state = input.textContent,
+            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
+            enabled = !room.sending,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            label = { Text("消息") },
+        )
         Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                modifier = Modifier.weight(1f),
-                label = { Text("消息") },
-                maxLines = 4,
+            Box(Modifier.weight(1f)) {
+                TextButton(
+                    enabled = !room.sending && !importing,
+                    onClick = { showAttachments = true },
+                ) { Text("添加附件") }
+                DropdownMenu(expanded = showAttachments, onDismissRequest = { showAttachments = false }) {
+                    for ((label, action) in listOf(
+                        "相册" to picker.onPickImage,
+                        "拍照" to picker.onTakePicture,
+                        "文件与 PDF" to picker.onPickFile,
+                    )) {
+                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                            showAttachments = false
+                            inputNotice = null
+                            action()
+                        })
+                    }
+                }
+            }
+            HermesDictation(
+                enabled = !room.sending,
+                onStatus = { inputNotice = it },
+                onTranscript = input::appendText,
             )
-            if (room.running) {
-                FilledTonalButton(onClick = room::interrupt) { Text("停止") }
-            } else {
-                Button(enabled = input.isNotBlank(), onClick = { if (room.send(input)) input = "" }) { Text("发送") }
+            when {
+                room.sending -> Text("正在发送…")
+                room.running -> FilledTonalButton(onClick = room::interrupt) { Text("停止") }
+                else -> Button(enabled = !importing && !input.isEmpty(), onClick = {
+                    focus.clearFocus()
+                    keyboard?.hide()
+                    inputNotice = null
+                    room.send(input.getContents(), input::clearInput)
+                }) { Text("发送") }
             }
         }
     }

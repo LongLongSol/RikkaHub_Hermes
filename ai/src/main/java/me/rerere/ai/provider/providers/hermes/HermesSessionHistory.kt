@@ -20,7 +20,10 @@ import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 /** Project the gateway's display history into the same parts used by the live stream. */
-internal fun decodeHermesHistory(snapshot: JsonObject): List<UIMessage> {
+internal fun decodeHermesHistory(
+    snapshot: JsonObject,
+    localAttachment: (String) -> UIMessagePart? = { null },
+): List<UIMessage> {
     val messages = mutableListOf<UIMessage>()
     val running = (snapshot["running"] as? JsonPrimitive)?.booleanOrNull == true ||
         snapshot.string("status") in setOf("running", "active", "streaming", "in_progress")
@@ -61,12 +64,15 @@ internal fun decodeHermesHistory(snapshot: JsonObject): List<UIMessage> {
             ?.let { Instant.fromEpochMilliseconds((it * 1000).toLong()) } ?: Clock.System.now()
         val text = row.string("text") ?: row["content"].historyText()
         when (row.string("role")) {
-            "user" -> if (text.isNotEmpty()) {
-                messages.add(UIMessage(
-                    role = MessageRole.USER,
-                    parts = listOf(UIMessagePart.Text(text)),
-                    createdAt = time.toLocalDateTime(TimeZone.currentSystemDefault()),
-                ))
+            "user" -> {
+                val parts = userHistoryParts(row, text, localAttachment)
+                if (parts.isNotEmpty()) {
+                    messages.add(UIMessage(
+                        role = MessageRole.USER,
+                        parts = parts,
+                        createdAt = time.toLocalDateTime(TimeZone.currentSystemDefault()),
+                    ))
+                }
             }
 
             "assistant" -> appendAssistant(buildList {
@@ -108,8 +114,14 @@ internal fun decodeHermesHistory(snapshot: JsonObject): List<UIMessage> {
         val inflight = snapshot["inflight"] as? JsonObject
         val user = inflight?.string("user")
         val lastUser = messages.lastOrNull { it.role == MessageRole.USER }
-        if (user != null && lastUser?.toText()?.trim() != user.trim()) {
-            messages.add(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text(user))))
+        if (user != null) {
+            val parts = userHistoryParts(null, user, localAttachment)
+            val inflightText = parts.filterIsInstance<UIMessagePart.Text>()
+            if (lastUser == null || (lastUser.parts != parts &&
+                    (inflightText.isEmpty() || lastUser.parts.filterIsInstance<UIMessagePart.Text>() != inflightText))
+            ) {
+                if (parts.isNotEmpty()) messages.add(UIMessage(role = MessageRole.USER, parts = parts))
+            }
         }
         val partial = inflight?.string("assistant") ?: snapshot.string("partial_text")
         val last = messages.lastOrNull()
@@ -123,6 +135,74 @@ internal fun decodeHermesHistory(snapshot: JsonObject): List<UIMessage> {
         }
     }
     return messages
+}
+
+// Same leading vision notes and trailing native image hints as Hermes ui-tui/src/lib/imageNotes.ts.
+private val visionNote = Regex("""^\[The user (?:sent|attached) an image[\s\S]*?image_url: ([^\n]+?)(?: ~)?\](?:\n\n|$)""")
+private val nativeHint = Regex("""\[Image attached(?: at)?: ([^\n]+)]""")
+private val nativeHints = Regex("""\n\n((?:\[Image attached(?: at)?: [^\n]+]\n?)+)$""")
+
+private fun userHistoryParts(
+    row: JsonObject?,
+    text: String,
+    localAttachment: (String) -> UIMessagePart?,
+): List<UIMessagePart> {
+    val inlineImages = (row?.get("content") as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
+        .filter { it.string("type") in setOf("image_url", "input_image", "image") }
+        .mapNotNull { part ->
+            val url = (part["image_url"] as? JsonObject)?.string("url")
+                ?: part.string("image_url") ?: part.string("url")
+            url?.takeIf { it.startsWith("data:image/") && it.substringAfter(";base64,", "").isNotBlank() }
+        }
+    var displayText = if (row?.string("text") == null && row?.get("content") is JsonArray) {
+        (row["content"] as JsonArray).filterIsInstance<JsonObject>()
+            .filter { it.string("type") in setOf(null, "text", "input_text") }
+            .joinToString("") { it.historyText() }
+    } else {
+        text
+    }
+    val body = mutableListOf<String>()
+    val attachments = mutableListOf<UIMessagePart>()
+    val imageRefs = mutableListOf<String>()
+    while (true) {
+        val note = visionNote.find(displayText) ?: break
+        imageRefs.add(note.groupValues[1].trim())
+        displayText = displayText.drop(note.value.length)
+    }
+    if (imageRefs.isEmpty()) {
+        nativeHints.find(displayText)?.let { hints ->
+            imageRefs.addAll(nativeHint.findAll(hints.groupValues[1]).map { it.groupValues[1].trim() })
+            displayText = displayText.substring(0, hints.range.first)
+        }
+    }
+    var imageIndex = 0
+    fun appendImage(value: String) {
+        val local = localAttachment(value) as? UIMessagePart.Image
+        val inline = inlineImages.getOrNull(imageIndex++)?.let { UIMessagePart.Image(it) }
+        val image = local ?: inline
+        if (image != null) attachments.add(image)
+        else body.add("图片附件：${value.substringAfterLast('/').ifBlank { value }}")
+    }
+    imageRefs.forEach(::appendImage)
+    for (line in displayText.lines()) {
+        val directive = line.substringBefore(':')
+        val value = line.substringAfter(':', "").referenceValue()
+        if (directive !in setOf("@image", "@file") || value.isBlank()) {
+            body.add(line)
+            continue
+        }
+        if (directive == "@image") {
+            appendImage(value)
+        } else {
+            val name = value.substringAfterLast('/').ifBlank { value }
+            val mime = if (name.endsWith(".pdf", true)) "application/pdf" else "application/octet-stream"
+            attachments.add(localAttachment(value) as? UIMessagePart.Document ?: UIMessagePart.Document("", name, mime))
+        }
+    }
+    if (imageIndex == 0) {
+        attachments.addAll(inlineImages.map { UIMessagePart.Image(it) })
+    }
+    return listOfNotNull(body.joinToString("\n").trim().takeIf(String::isNotEmpty)?.let { UIMessagePart.Text(it) }) + attachments
 }
 
 private fun JsonElement?.historyText(): String = when (this) {

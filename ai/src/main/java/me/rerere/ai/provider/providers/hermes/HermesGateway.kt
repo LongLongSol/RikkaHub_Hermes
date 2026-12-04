@@ -6,6 +6,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -125,6 +127,9 @@ class HermesGateway internal constructor(
     initialReplayState: HermesReplayState = HermesReplayState(),
     private val saveReplayState: (HermesReplayState) -> Unit = {},
     private val sharedSocket: HermesSessionSocket? = null,
+    private val localAttachment: (String) -> UIMessagePart? = { null },
+    private val isAttachmentQueueUncertain: (String) -> Boolean = { false },
+    private val markAttachmentQueueUncertain: (String) -> Unit = {},
     private val saveSessionId: (String?) -> Unit,
 ) {
     constructor(
@@ -1180,11 +1185,15 @@ class HermesGateway internal constructor(
                 turn?.submitConnection === this && id == turn?.requestId -> {
                     result?.requestId("execution_generation")?.let { executionGeneration = it }
                     if (error != null) {
-                        val failure = IOException(error.string("message") ?: "提交失败")
+                        val failure = HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
+                            error.string("message") ?: "提交失败")
+                        turn?.submitAck?.completeExceptionally(failure)
                         failTurn(failure)
                         if (error.isInvalidSessionError()) {
                             disconnect(failure)
                         }
+                    } else {
+                        turn?.submitAck?.complete(Unit)
                     }
                 }
             }
@@ -1214,8 +1223,14 @@ class HermesGateway internal constructor(
         private suspend fun rpc(method: String, params: JsonObject): JsonObject {
             val (id, response) = synchronized(stateLock) {
                 val id = nextId++
-                send(id, method, params)
-                id to deferredReply(id)
+                val reply = deferredReply(id)
+                try {
+                    send(id, method, params)
+                } catch (e: IOException) {
+                    replies.remove(id)
+                    throw e
+                }
+                id to reply
             }
             try {
                 return response.await()
@@ -1281,7 +1296,7 @@ class HermesGateway internal constructor(
             val data = serverSnapshot ?: return
             serverSnapshot = null
             val running = resumedRunning == true
-            val messages = decodeHermesHistory(data)
+            val messages = decodeHermesHistory(data, localAttachment)
             val last = messages.lastOrNull()
             val partial = data.inflightText().takeIf { running }
             val streamPartial = partial != null && (last?.parts?.lastOrNull() as? UIMessagePart.Text)?.text == partial
@@ -1483,6 +1498,7 @@ class HermesGateway internal constructor(
             approvalReplies.clear()
             replies.values.forEach { it.completeExceptionally(cause) }
             replies.clear()
+            turn?.takeIf { it.submitConnection === this }?.submitAck?.completeExceptionally(cause)
             if (ephemeral) failTurn(cause)
             ready.completeExceptionally(cause)
             disconnected.complete(Unit)
@@ -1492,17 +1508,47 @@ class HermesGateway internal constructor(
             link = null
         }
 
-        fun submit(text: String): Flow<StreamChunk> {
+        suspend fun attachmentRpc(method: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject {
+            val response = withTimeoutOrNull(60_000L) { rpc(method, sessionParams(fields)) }
+                ?: throw IOException("Hermes 附件请求超时：$method")
+            val error = response["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.string("message") ?: "Hermes 附件请求失败")
+            }
+            return response["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少附件结果")
+        }
+
+        val explicitAttachments get() = sessionAuthority
+
+        fun checkAttachmentQueue() {
+            if (!sessionAuthority && sessionId?.let(isAttachmentQueueUncertain) == true) {
+                throw IOException("此会话有未确认撤回的图片，请在原客户端检查待发送附件，或开启新会话。")
+            }
+        }
+
+        fun markAttachmentQueueUncertain() {
+            sessionId?.let(this@HermesGateway.markAttachmentQueueUncertain)
+        }
+
+        fun submit(text: String, images: List<JsonObject> = emptyList(), ack: CompletableDeferred<Unit>? = null): Flow<StreamChunk> {
             if (sessionId == null) throw IOException("会话尚未连接")
+            checkAttachmentQueue()
             check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
             justFinishedTurn = false
             lastTurnEnded = false
-            val current = Turn(requestId = nextId++, submitConnection = this, promptText = text)
-            send(current.requestId!!, "prompt.submit", sessionParams {
-                put("text", text)
-                put("submission_id", UUID.randomUUID().toString())
-            })
+            val current = Turn(requestId = nextId++, submitConnection = this, promptText = text, submitAck = ack)
             turn = current
+            try {
+                send(current.requestId!!, "prompt.submit", sessionParams {
+                    put("text", text)
+                    put("submission_id", UUID.randomUUID().toString())
+                    if (images.isNotEmpty()) put("attachments", JsonArray(images))
+                })
+            } catch (e: IOException) {
+                failTurn(e)
+                throw e
+            }
             return current.events.receiveAsFlow()
         }
 
@@ -1593,6 +1639,7 @@ class HermesGateway internal constructor(
         val requestId: Long?,
         val submitConnection: Connection?,
         val promptText: String?,
+        val submitAck: CompletableDeferred<Unit>? = null,
     ) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
         val finished = CompletableDeferred<Unit>()
@@ -2014,6 +2061,92 @@ class HermesGateway internal constructor(
         current.submit(text)
     }
 
+    suspend fun submitAttachments(
+        text: String,
+        attachments: List<HermesAttachment>,
+        remembered: (String, UIMessagePart) -> Unit,
+    ): Flow<StreamChunk> {
+        val current = connectIfNeeded() ?: throw IOException("网关未连接")
+        current.checkAttachmentQueue()
+        val explicit = current.explicitAttachments
+        if (explicit && attachments.count(HermesAttachment::isImage) > 10) {
+            throw IOException("Hermes 每条消息最多支持 10 张图片。")
+        }
+        val images = mutableListOf<JsonObject>()
+        val queuedPaths = mutableListOf<String>()
+        val refs = mutableListOf<String>()
+        val localParts = mutableMapOf<String, UIMessagePart>()
+        var imageRequestPending = false
+        val ack = CompletableDeferred<Unit>()
+        try {
+            if (!explicit) current.attachmentRpc("session.activate") { put("omit_messages", true) }
+            for (attachment in attachments.filterNot { it.isImage }) {
+                val data = attachment.readBase64()
+                val result = current.attachmentRpc("file.attach") {
+                    put("data_url", "data:${attachment.mime};base64,$data")
+                    put("name", attachment.name)
+                }
+                val ref = result.string("ref_text")?.takeIf { it.startsWith("@file:") }
+                    ?: throw IOException("Hermes 未返回文件引用")
+                refs.add(ref)
+                localParts[ref.removePrefix("@file:").referenceValue()] = attachment.part
+            }
+            for (attachment in attachments.filter { it.isImage }) {
+                val data = attachment.readBase64()
+                imageRequestPending = !explicit
+                val result = try {
+                    current.attachmentRpc("image.attach_bytes") {
+                        put("filename", attachment.name)
+                        put("content_base64", data)
+                    }
+                } catch (e: HermesRpcException) {
+                    imageRequestPending = false
+                    throw e
+                }
+                val path = result.string("path")?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("Hermes 未返回图片路径")
+                imageRequestPending = false
+                if (explicit) {
+                    val mime = result.string("mime") ?: throw IOException("Hermes 未返回图片格式")
+                    images.add(buildJsonObject {
+                        put("path", path)
+                        put("mime", mime)
+                    })
+                } else {
+                    queuedPaths.add(path)
+                    val count = (result["count"] as? JsonPrimitive)?.longOrNull
+                    if (count != null && count != queuedPaths.size.toLong()) {
+                        current.markAttachmentQueueUncertain()
+                        throw IOException("Hermes 会话已有待发送图片，请先在原客户端处理")
+                    }
+                }
+                localParts[path] = attachment.part
+            }
+            val prompt = (listOf(
+                text.ifBlank { if (images.isNotEmpty() || queuedPaths.isNotEmpty()) "请查看附件图片。" else "" },
+            ) + refs).filter(String::isNotBlank).joinToString("\n")
+            val chunks = synchronized(stateLock) {
+                if (connection !== current) throw IOException("上传期间 Hermes 连接已断开")
+                current.submit(prompt, images, ack)
+            }
+            withTimeoutOrNull(60_000L) { ack.await() } ?: throw IOException("未收到发送确认，请重新打开会话查看")
+            localParts.forEach(remembered)
+            return chunks
+        } catch (e: Exception) {
+            val rollbackFailed = withContext(NonCancellable) {
+                queuedPaths.asReversed().map { path ->
+                    runCatching { current.attachmentRpc("image.detach") { put("path", path) } }.isFailure
+                }.any { it }
+            }
+            if (imageRequestPending || rollbackFailed) {
+                current.markAttachmentQueueUncertain()
+                if (e is CancellationException) throw e
+                throw IOException("图片撤回状态未确认，请在原客户端检查待发送附件", e)
+            }
+            throw e
+        }
+    }
+
     suspend fun interrupt() {
         val active = synchronized(stateLock) { turn } ?: return
         interruptTurn(active)
@@ -2096,6 +2229,7 @@ class HermesGateway internal constructor(
     private fun finishTurn(text: String?) {
         val active = turn
         connection?.clearRequests("本轮已结束")
+        active?.submitAck?.complete(Unit)
         active?.finish(text)
         active?.finished?.complete(Unit)
         turn = null
@@ -2104,6 +2238,7 @@ class HermesGateway internal constructor(
     fun failTurn(cause: Throwable) {
         synchronized(stateLock) {
             val active = turn ?: return
+            active.submitAck?.completeExceptionally(cause)
             active.events.close(cause)
             active.finished.complete(Unit)
             turn = null

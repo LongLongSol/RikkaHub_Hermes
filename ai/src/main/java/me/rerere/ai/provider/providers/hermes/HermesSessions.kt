@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -9,6 +10,9 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessagePart
+import android.net.Uri
+import java.io.File
 import java.io.Closeable
 import java.io.IOException
 
@@ -88,7 +92,10 @@ class HermesSessions(context: Context, private val provider: ProviderSetting.Her
             throw IOException("Hermes 未确认删除会话")
         }
         val key = keyPrefix + id
-        storage.edit().remove(key).remove("$key:seq").remove("$key:epoch").remove("$key:rt").apply()
+        val edit = storage.edit().remove(key).remove("$key:seq").remove("$key:epoch").remove("$key:rt")
+        storage.all.keys.filter { it.startsWith("$key:attachment:") || it.startsWith("$key:uncertain:") }
+            .forEach(edit::remove)
+        edit.apply()
     }
 
     fun gateway(id: String): HermesGateway {
@@ -101,9 +108,35 @@ class HermesSessions(context: Context, private val provider: ProviderSetting.Her
             initialReplayState = HermesProvider.loadReplayState(storage, key),
             saveReplayState = { HermesProvider.persistReplayState(storage, key, it) },
             sharedSocket = socket,
+            isAttachmentQueueUncertain = { runtime -> storage.getBoolean("$key:uncertain:$runtime", false) },
+            markAttachmentQueueUncertain = { runtime -> storage.edit().putBoolean("$key:uncertain:$runtime", true).commit() },
+            localAttachment = { ref ->
+                val encoded = storage.getString("$key:attachment:$ref", null)
+                    ?: storage.getString("$key:attachment:image:${ref.substringAfterLast('/')}", null)
+                encoded?.let { json ->
+                    runCatching { Json.decodeFromString<UIMessagePart>(json) }.getOrNull()
+                        ?.takeIf { part ->
+                            val url = when (part) {
+                                is UIMessagePart.Image -> part.url
+                                is UIMessagePart.Document -> part.url
+                                else -> ""
+                            }
+                            Uri.parse(url).path?.let { File(it).isFile } == true
+                        }
+                }
+            },
         ) { stored ->
             if (!storage.edit().putString(key, stored).commit()) throw IOException("无法保存 Hermes 会话 ID")
         }
+    }
+
+    fun rememberAttachment(id: String, ref: String, part: UIMessagePart) {
+        val key = "$keyPrefix$id:attachment:"
+        val encoded = Json.encodeToString<UIMessagePart>(part)
+        val edit = storage.edit().putString(key + ref, encoded)
+        // Native-media admission moves the staged file to a digest directory and keeps its basename.
+        if (part is UIMessagePart.Image) edit.putString("${key}image:${ref.substringAfterLast('/')}", encoded)
+        edit.apply()
     }
 
     fun requestScope(id: String) = "server:$id"

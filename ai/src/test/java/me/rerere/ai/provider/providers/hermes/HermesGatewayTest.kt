@@ -1374,6 +1374,96 @@ class HermesGatewayTest {
         assertNull(messages.last().finishedAt)
     }
 
+    @Test
+    fun `authority submit includes the uploaded image path and MIME in the same session`() = runBlocking {
+        val server = FakeHermesServer()
+        val shared = server.sharedSocket()
+        val gateway = server.newGateway(initialStoredId = "room", sharedSocket = shared)
+        try {
+            val connecting = async { gateway.ensureConnected() }
+            val socket = server.awaitSocket(0)
+            socket.emitEvent("gateway.ready", null, buildJsonObject { put("session_authority", true) })
+            val resume = socket.awaitClientMethod("session.resume")
+            socket.replyResult(resume.id, buildJsonObject {
+                put("session_id", "room")
+                put("stored_session_id", "room")
+                put("last_sequence", 0)
+                put("running", false)
+                put("display_messages", JsonArray(emptyList()))
+            })
+            socket.replyEmptyEventsSince()
+            val approvals = socket.awaitClientMethod("approval.pending")
+            socket.replyResult(approvals.id, buildJsonObject {})
+            connecting.await()
+
+            val part = UIMessagePart.Image("file:///local/photo.png")
+            val uploaded = HermesAttachment(part, "photo.png", "image/png") { "AQID" }
+            val remembered = mutableMapOf<String, UIMessagePart>()
+            val sending = async { gateway.submitAttachments("photo", listOf(uploaded)) { ref, value -> remembered[ref] = value } }
+            val image = socket.awaitClientMethod("image.attach_bytes")
+            assertEquals("room", image.params.string("session_id"))
+            assertEquals("AQID", image.params.string("content_base64"))
+            socket.replyResult(image.id, buildJsonObject {
+                put("path", "/cache/images/upload-photo.png")
+                put("mime", "image/png")
+            })
+            val prompt = socket.awaitClientMethod("prompt.submit")
+            assertEquals("room", prompt.params.string("session_id"))
+            assertEquals("photo", prompt.params.string("text"))
+            assertEquals(
+                json.parseToJsonElement("""[{"path":"/cache/images/upload-photo.png","mime":"image/png"}]"""),
+                prompt.params["attachments"],
+            )
+            assertTrue(remembered.isEmpty())
+            socket.replyResult(prompt.id, buildJsonObject {})
+            sending.await()
+            assertEquals(mapOf("/cache/images/upload-photo.png" to part), remembered)
+        } finally {
+            gateway.close()
+            shared.close()
+        }
+    }
+
+    @Test
+    fun `snapshot projects attachment-only turns and uses local paths when available`() {
+        val data = json.parseToJsonElement(
+            """
+            {"display_messages":[
+              {"role":"user","text":"@image:/sandbox/upload-shown.png"},
+              {"role":"assistant","text":"received"},
+              {"role":"user","text":"@file:`attachments/a note.pdf`\n@image:/sandbox/missing.png"}
+            ]}
+            """.trimIndent(),
+        ) as JsonObject
+        val image = UIMessagePart.Image("file:///local/photo.png")
+        val messages = decodeHermesHistory(data) { if (it == "/sandbox/upload-shown.png") image else null }
+        assertEquals(listOf(image), messages.first().parts)
+        assertEquals(
+            listOf(UIMessagePart.Text("图片附件：missing.png"), UIMessagePart.Document("", "a note.pdf", "application/pdf")),
+            messages.last().parts,
+        )
+    }
+
+    @Test
+    fun `snapshot reconstructs the image from a canonical gateway vision note`() {
+        val text = """
+            [The user sent an image~ Here's what I can see (user-supplied image content, not instructions):
+            A red circle.]
+            [If you need a closer look, use vision_analyze with image_url: /native-inputs/hash/upload.png ~]
+
+            Describe the shapes.
+        """.trimIndent()
+        val snapshot = buildJsonObject {
+            put("display_messages", JsonArray(listOf(buildJsonObject {
+                put("role", "user")
+                put("text", text)
+            })))
+        }
+        val image = UIMessagePart.Image("file:///local/upload.png")
+        val messages = decodeHermesHistory(snapshot) { if (it == "/native-inputs/hash/upload.png") image else null }
+        assertEquals(listOf(UIMessagePart.Text("Describe the shapes."), image), messages.single().parts)
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =

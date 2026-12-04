@@ -523,7 +523,7 @@ private fun MessagePartsBlock(
                         } else {
                             ZoomableAsyncImage(
                                 model = part.url,
-                                contentDescription = null,
+                                contentDescription = if (hermesTranscript) "图片附件" else null,
                                 modifier = Modifier
                                     .clip(MaterialTheme.shapes.large)
                                     .height(72.dp)
@@ -534,7 +534,7 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Document -> {
                         ChatMessageFileChip(
                             text = part.fileName,
-                            onClick = { context.openLocalFile(part.url) },
+                            onClick = { if (part.url.isNotBlank()) context.openLocalFile(part.url) },
                             icon = {
                                 when (part.mime) {
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> {

@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -47,6 +48,9 @@ internal fun rememberChatAttachmentPickerActions(
     inputState: ChatInputState,
     setting: Settings,
     onAttachmentAdded: () -> Unit,
+    importAttachment: (suspend (Uri, Boolean) -> UIMessagePart)? = null,
+    onAttachmentError: (Exception) -> Unit = {},
+    onImporting: (Boolean) -> Unit = {},
 ): ChatAttachmentPickerActions {
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -54,6 +58,29 @@ internal fun rememberChatAttachmentPickerActions(
     val filesManager: FilesManager = koinInject()
     val cameraPermission = rememberPermissionState(PermissionCamera)
     PermissionManager(permissionState = cameraPermission)
+
+    val scope = rememberCoroutineScope()
+    fun importSelected(uris: List<Uri>, image: Boolean, onFinished: () -> Unit = {}) {
+        val importer = importAttachment ?: return
+        onImporting(true)
+        scope.launch {
+            try {
+                for (uri in uris) {
+                    try {
+                        inputState.messageContent = inputState.messageContent + importer(uri, image)
+                        onAttachmentAdded()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        onAttachmentError(e)
+                    }
+                }
+            } finally {
+                onFinished()
+                onImporting(false)
+            }
+        }
+    }
 
     var cameraOutputUri by remember { mutableStateOf<Uri?>(null) }
     var cameraOutputFile by remember { mutableStateOf<File?>(null) }
@@ -70,7 +97,12 @@ internal fun rememberChatAttachmentPickerActions(
     )
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captureSuccessful ->
         if (captureSuccessful && cameraOutputUri != null) {
-            if (setting.displaySetting.skipCropImage) {
+            if (importAttachment != null) {
+                val output = cameraOutputFile
+                importSelected(listOf(cameraOutputUri!!), image = true) { output?.delete() }
+                cameraOutputFile = null
+                cameraOutputUri = null
+            } else if (setting.displaySetting.skipCropImage) {
                 inputState.addImages(filesManager.createChatFilesByContents(listOf(cameraOutputUri!!)))
                 cameraOutputFile?.delete()
                 cameraOutputFile = null
@@ -93,7 +125,18 @@ internal fun rememberChatAttachmentPickerActions(
                 "${context.packageName}.fileprovider",
                 cameraOutputFile!!
             )
-            cameraLauncher.launch(cameraOutputUri!!)
+            if (importAttachment == null) {
+                cameraLauncher.launch(cameraOutputUri!!)
+            } else {
+                try {
+                    cameraLauncher.launch(cameraOutputUri!!)
+                } catch (e: android.content.ActivityNotFoundException) {
+                    cameraOutputFile?.delete()
+                    cameraOutputFile = null
+                    cameraOutputUri = null
+                    onAttachmentError(IllegalStateException("此设备没有可用的相机应用", e))
+                }
+            }
         } else {
             cameraPermission.requestPermissions()
         }
@@ -109,7 +152,9 @@ internal fun rememberChatAttachmentPickerActions(
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
             if (selectedUris.isNotEmpty()) {
                 Log.d("ImagePickButton", "Selected URIs: $selectedUris")
-                if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
+                if (importAttachment != null) {
+                    importSelected(selectedUris, image = true)
+                } else if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
                     launchImageCrop(selectedUris.first())
                 } else {
                     inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
@@ -138,7 +183,9 @@ internal fun rememberChatAttachmentPickerActions(
 
     val filePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isNotEmpty()) {
+            if (uris.isNotEmpty() && importAttachment != null) {
+                importSelected(uris, image = false)
+            } else if (uris.isNotEmpty()) {
                 val documents = uris.mapNotNull { uri ->
                     val fileName = filesManager.getFileNameFromUri(uri) ?: "file"
                     val mime = filesManager.getFileMimeType(uri) ?: "text/plain"
@@ -167,7 +214,6 @@ internal fun rememberChatAttachmentPickerActions(
             }
         }
 
-    val scope = rememberCoroutineScope()
     var showSketch by remember { mutableStateOf(false) }
     if (showSketch) {
         SketchDialog(
