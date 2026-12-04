@@ -162,6 +162,8 @@ fun HighlightCodeBlock(
         null
     }
     if (presentation == CodeBlockPresentation.ProgressiveSvg && targetSvg == null) {
+        // The fence closed but nothing in it parsed as SVG; mark the slot instead of leaving it blank.
+        if (complete) RenderFailurePlaceholder(modifier)
         return
     }
 
@@ -567,12 +569,17 @@ private fun ProgressiveHtmlPreview(code: String, complete: Boolean) {
     var streamingSnapshot by remember { mutableStateOf<ProgressiveHtmlSnapshot?>(null) }
     var shellMounted by remember { mutableStateOf(false) }
     var finalSnapshot by remember { mutableStateOf<ProgressiveHtmlSnapshot?>(null) }
+    var parseFailed by remember { mutableStateOf(false) }
 
     LaunchedEffect(complete) {
         if (complete) {
             if (shellMounted) {
                 snapshotFlow { currentCode }.collectLatest { markup ->
-                    finalSnapshot = withContext(Dispatchers.Default) { completeProgressiveHtml(markup) }
+                    val parsed = withContext(Dispatchers.Default) {
+                        runCatching { completeProgressiveHtml(markup) }.getOrNull()
+                    }
+                    parseFailed = parsed == null
+                    finalSnapshot = parsed
                 }
             }
         } else {
@@ -591,6 +598,10 @@ private fun ProgressiveHtmlPreview(code: String, complete: Boolean) {
     }
 
     if (!complete && streamingSnapshot == null) return
+    if (parseFailed) {
+        RenderFailurePlaceholder()
+        return
+    }
 
     // Keep the shell while the final snapshot is parsed. Changing documents keeps the measured height.
     val useShell = if (complete) shellMounted && finalSnapshot?.hasScript != true else true
