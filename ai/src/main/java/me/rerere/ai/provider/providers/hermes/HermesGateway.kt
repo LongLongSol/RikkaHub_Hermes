@@ -4,7 +4,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -32,11 +35,27 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+class HermesAsk internal constructor(
+    val id: String,
+    val method: String,
+    val params: JsonObject,
+    val conversationId: String,
+    val connectionKey: String,
+    private val respond: (HermesAsk, JsonObject) -> Unit,
+) {
+    fun answer(result: JsonObject) = respond(this, result)
+}
+
 /** 每次拨号重新取票。持久会话 ID 跨连接保留，运行时 ID 以当前连接的回执为准。 */
 class HermesGateway(
     baseUrl: String,
     private val token: String,
 ) {
+    companion object {
+        private val pendingRequests = MutableStateFlow<List<HermesAsk>>(emptyList())
+        val pending = pendingRequests.asStateFlow()
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -44,6 +63,7 @@ class HermesGateway(
         .build()
 
     private val base = baseUrl.trimEnd('/')
+    private val connectionKey = HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
     private val stateLock = Any()
     private var connection: Connection? = null
@@ -130,21 +150,55 @@ class HermesGateway(
         var sessionId: String? = null
         private var nextId = 3L
         private var turn: Turn? = null
+        private val requests = mutableMapOf<String, HermesAsk>()
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
             synchronized(stateLock) {
                 if (connection !== this) return
                 try {
-                    if (obj.string("method") == "event") {
-                        handleEvent(obj["params"] as? JsonObject ?: return)
-                    } else {
-                        handleReply(obj)
+                    val method = obj.string("method")
+                    val id = (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    when {
+                        method != null && id != null -> handleServerRequest(id, method, obj["params"])
+                        method == "event" -> handleEvent(obj["params"] as? JsonObject ?: return)
+                        else -> handleReply(obj)
                     }
                 } catch (e: IOException) {
                     disconnect(e)
                 }
             }
+        }
+
+        private fun handleServerRequest(id: String, method: String, rawParams: JsonElement?) {
+            if (method != "approval" && method != "clarify") return
+            val params = rawParams as? JsonObject ?: return
+            if (params.string("session_id") != sessionId || id in requests) return
+            val conversationId = turn?.conversationId ?: return
+            val ask = HermesAsk(id, method, params, conversationId, connectionKey, ::answer)
+            requests[id] = ask
+            pendingRequests.update { it + ask }
+        }
+
+        private fun answer(ask: HermesAsk, result: JsonObject) {
+            synchronized(stateLock) {
+                if (requests[ask.id] !== ask) return
+                val reply = buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", ask.id)
+                    put("result", result)
+                }
+                if (socket?.send(reply.toString()) == true) {
+                    removeRequest(ask.id)
+                } else {
+                    disconnect(IOException("发送失败：${ask.method}"))
+                }
+            }
+        }
+
+        private fun removeRequest(id: String) {
+            val ask = requests.remove(id) ?: return
+            pendingRequests.update { it - ask }
         }
 
         private fun handleReply(obj: JsonObject) {
@@ -181,11 +235,13 @@ class HermesGateway(
                             put("version", "provider-1")
                             put("kind", "mobile")
                         })
-                        put("server_requests", false)
+                        put("server_requests", true)
                     })
                     send(2L, sessionMethod, sessionParams)
                 }
 
+                "request.cancel" -> payload?.string("id")?.let(::removeRequest)
+                // TODO: 处理 approval.pending 对跨轮次审批的维持。
                 "message.delta" -> payload?.string("text")?.let { turn?.text(it) }
                 "reasoning.delta" -> payload?.string("text")?.let { turn?.reasoning(it) }
                 "tool.start" -> payload?.let { turn?.toolStart(it) }
@@ -217,6 +273,11 @@ class HermesGateway(
 
         fun disconnect(cause: Throwable) {
             if (connection === this) connection = null
+            if (requests.isNotEmpty()) {
+                val disconnectedRequests = requests.values.toSet()
+                requests.clear()
+                pendingRequests.update { it - disconnectedRequests }
+            }
             ready.completeExceptionally(cause)
             turn?.events?.close(cause)
             turn = null
@@ -224,10 +285,10 @@ class HermesGateway(
             socket = null
         }
 
-        fun submit(text: String): Flow<StreamChunk> {
+        fun submit(text: String, conversationId: String?): Flow<StreamChunk> {
             val sid = sessionId ?: throw IOException("会话尚未连接")
             check(turn == null) { "会话已有请求正在运行" }
-            val current = Turn(nextId++)
+            val current = Turn(nextId++, conversationId)
             turn = current
             send(current.requestId, "prompt.submit", buildJsonObject {
                 put("session_id", sid)
@@ -248,7 +309,7 @@ class HermesGateway(
         }
     }
 
-    private inner class Turn(val requestId: Long) {
+    private inner class Turn(val requestId: Long, val conversationId: String?) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
         private val toolIds = mutableSetOf<String>()
         private var textId: String? = null
@@ -335,9 +396,9 @@ class HermesGateway(
     private fun JsonObject.string(key: String): String? =
         (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
-    suspend fun submit(text: String): Flow<StreamChunk> = synchronized(stateLock) {
+    suspend fun submit(text: String, conversationId: String? = null): Flow<StreamChunk> = synchronized(stateLock) {
         val current = connection ?: throw IOException("网关未连接")
-        current.submit(text)
+        current.submit(text, conversationId)
     }
 
     fun close() {

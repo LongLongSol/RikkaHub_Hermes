@@ -137,7 +137,11 @@ class ChatRequestFactory(
         val handler = StreamChunkHandler(turn.model)
         var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = turn.model.id)
         // Hermes 持有上下文并执行工具。原文直接进入流式请求，避免本地 agent 和消息转换器。
-        provider.streamText(turn.providerSetting, listOf(input), TextGenerationParams(model = turn.model))
+        provider.streamText(
+            turn.providerSetting,
+            listOf(input),
+            TextGenerationParams(model = turn.model, sessionId = turn.conversationId.toString()),
+        )
             .collect { chunk ->
                 reply = handler.handle(listOf(reply), chunk).single()
                 emit(AgentEvent.MessageUpdated(reply))

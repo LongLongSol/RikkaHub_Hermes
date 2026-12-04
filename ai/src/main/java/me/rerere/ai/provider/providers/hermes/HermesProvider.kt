@@ -67,7 +67,7 @@ class HermesProvider(
                 val gateway = entry.gateway
                 try {
                     gateway.ensureConnected()
-                    emitAll(gateway.submit(prompt))
+                    emitAll(gateway.submit(prompt, params.sessionId))
                 } catch (e: Exception) {
                     gateway.close()
                     sessions.remove(key, entry)
