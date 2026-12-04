@@ -74,6 +74,7 @@ import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -89,6 +90,7 @@ import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
+import me.rerere.rikkahub.ui.pages.hermes.HermesSessionsPage
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
@@ -123,6 +125,13 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
+
+    val isNewChat = conversation.messageNodes.isEmpty() && text == null && files.isEmpty() && nodeId == null
+    val hermes = currentChatModel?.findProvider(setting.providers) as? ProviderSetting.Hermes
+    if (hermes != null && isNewChat) {
+        HermesSessionsPage(hermes)
+        return
+    }
 
     // 新会话发出第一条消息前，跟随抽屉当前选中的文件夹（#2133）
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
@@ -341,7 +350,11 @@ private fun ChatPageContent(
                     hazeState = hazeState,
                     showCapsuleBackground = listScrolledUnderTopBar,
                     onNewChat = {
-                        navigateToChatPage(navController)
+                        if (currentProvider is ProviderSetting.Hermes) {
+                            navController.navigate(Screen.HermesSessions(currentProvider.id.toString()))
+                        } else {
+                            navigateToChatPage(navController)
+                        }
                     },
                     onShowOverview = {
                         selectionState.selecting = false

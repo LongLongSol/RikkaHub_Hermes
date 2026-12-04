@@ -61,6 +61,8 @@ import me.rerere.ui.toast.rememberToasterState
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.getCurrentChatModel
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
 import me.rerere.rikkahub.data.event.AppEvent
@@ -132,6 +134,8 @@ import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingMediaPage
 import me.rerere.rikkahub.ui.pages.setting.SettingMediaProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.ui.pages.hermes.HermesSessionsPage
 import me.rerere.rikkahub.ui.pages.setting.SettingHermesPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.quickstart.QuickStartPage
@@ -299,6 +303,7 @@ class RouteActivity : ComponentActivity() {
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
 
         val startScreen = Screen.Chat(
+            home = true,
             id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
                 Uuid.random().toString()
             } else {
@@ -362,12 +367,21 @@ class RouteActivity : ComponentActivity() {
                                 metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
                                     + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
                             ) { key ->
-                                ChatPage(
-                                    id = Uuid.parse(key.id),
-                                    text = key.text,
-                                    files = key.files.map { it.toUri() },
-                                    nodeId = key.nodeId?.let { Uuid.parse(it) }
-                                )
+                                val hermesHome = if (key.home && !settings.init) {
+                                    settings.getCurrentChatModel()?.findProvider(settings.providers) as? ProviderSetting.Hermes
+                                } else {
+                                    null
+                                }
+                                when {
+                                    key.home && settings.init -> Unit
+                                    hermesHome != null -> HermesSessionsPage(hermesHome)
+                                    else -> ChatPage(
+                                        id = Uuid.parse(key.id),
+                                        text = key.text,
+                                        files = key.files.map { it.toUri() },
+                                        nodeId = key.nodeId?.let { Uuid.parse(it) },
+                                    )
+                                }
                             }
 
                             entry<Screen.ShareHandler> { key ->
@@ -552,6 +566,14 @@ class RouteActivity : ComponentActivity() {
                                 SettingHermesPage()
                             }
 
+                            entry<Screen.HermesSessions> { key ->
+                                val provider = settings.providers.filterIsInstance<ProviderSetting.Hermes>()
+                                    .firstOrNull { it.id.toString() == key.providerId }
+                                if (provider != null) {
+                                    HermesSessionsPage(provider, onExit = { backStack.removeLastOrNull() })
+                                }
+                            }
+
                             entry<Screen.Debug> {
                                 DebugPage()
                             }
@@ -671,7 +693,8 @@ sealed interface Screen : NavKey {
         val id: String,
         val text: String? = null,
         val files: List<String> = emptyList(),
-        val nodeId: String? = null
+        val nodeId: String? = null,
+        val home: Boolean = false,
     ) : Screen
 
     @Serializable
@@ -803,6 +826,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingHermes : Screen
+
+    @Serializable
+    data class HermesSessions(val providerId: String) : Screen
 
     @Serializable
     data object Debug : Screen

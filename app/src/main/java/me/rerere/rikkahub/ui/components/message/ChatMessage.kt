@@ -113,6 +113,7 @@ fun ChatMessage(
     model: Model? = null,
     assistant: Assistant? = null,
     lastMessage: Boolean = false,
+    hermesTranscript: Boolean = false,
     onFork: () -> Unit,
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
@@ -199,7 +200,8 @@ fun ChatMessage(
                 model = model,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
-                onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                onUserMessageClick = onEdit.takeIf { !hermesTranscript && message.role == MessageRole.USER },
+                hermesTranscript = hermesTranscript,
             )
 
             message.translation?.let { translation ->
@@ -218,7 +220,7 @@ fun ChatMessage(
 
         val motionScheme = MaterialTheme.motionScheme
         AnimatedVisibility(
-            visible = showActions,
+            visible = showActions && !hermesTranscript,
             enter = slideInVertically(motionScheme.defaultSpatialSpec()) { it / 2 } +
                 fadeIn(motionScheme.defaultEffectsSpec()),
             exit = slideOutVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
@@ -310,12 +312,13 @@ private fun MessagePartsBlock(
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
+    hermesTranscript: Boolean = false,
 ) {
     val context = LocalContext.current
     // 消息输出HapticFeedback
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
-    val isHermes = model?.findProvider(settings.providers) is ProviderSetting.Hermes
+    val isHermes = hermesTranscript || model?.findProvider(settings.providers) is ProviderSetting.Hermes
     val displayAssistant = assistant.takeUnless { isHermes }
     val partsState by rememberUpdatedState(parts)
 

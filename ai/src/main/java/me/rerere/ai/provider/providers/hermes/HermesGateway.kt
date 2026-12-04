@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,20 +36,16 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 sealed interface HermesAnswerResult {
     data object Confirmed : HermesAnswerResult
@@ -73,6 +68,7 @@ data class HermesTranscriptMessage(
 data class HermesTranscriptSnapshot(
     val messages: List<HermesTranscriptMessage>,
     val running: Boolean,
+    val uiMessages: List<UIMessage> = emptyList(),
 )
 
 class HermesAsk internal constructor(
@@ -109,7 +105,7 @@ class HermesAsk internal constructor(
     suspend fun answer(result: JsonObject): HermesAnswerResult = respond(this, result)
 }
 
-private fun JsonObject.string(key: String): String? =
+internal fun JsonObject.string(key: String): String? =
     (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
 /** 每次拨号重新取票。持久会话 ID 跨连接保留，运行时 ID 以当前连接的回执为准。 */
@@ -128,6 +124,7 @@ class HermesGateway internal constructor(
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
     initialReplayState: HermesReplayState = HermesReplayState(),
     private val saveReplayState: (HermesReplayState) -> Unit = {},
+    private val sharedSocket: HermesSessionSocket? = null,
     private val saveSessionId: (String?) -> Unit,
 ) {
     constructor(
@@ -168,13 +165,13 @@ class HermesGateway internal constructor(
             listOf("once", "session", "always", "deny").map(::JsonPrimitive),
         )
 
-        private val httpClient = OkHttpClient.Builder()
+        internal val httpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(25, TimeUnit.SECONDS)
             .build()
 
-        private val ticketHttpClient = httpClient.newBuilder()
+        internal val ticketHttpClient = httpClient.newBuilder()
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
@@ -313,6 +310,7 @@ class HermesGateway internal constructor(
                     storedId = storedId,
                 )
             } catch (e: SessionInvalidatedException) {
+                if (sharedSocket != null) throw e
                 invalidateStoredSession(e)
                 if (synchronized(stateLock) { closed }) return null
                 openConnection("session.create", null)
@@ -332,9 +330,10 @@ class HermesGateway internal constructor(
     }
 
     /** truncated 兜底全量重建：不带 omit_messages / defer_history，让服务端返回完整会话历史。 */
-    private fun fullResumeSessionParams(storedId: String): JsonObject = buildJsonObject {
+    private fun fullResumeSessionParams(storedId: String, displayProjection: Boolean = false): JsonObject = buildJsonObject {
         put("source", "gui")
         put("session_id", storedId)
+        if (displayProjection) put("display_projection", true)
     }
 
     private fun invalidateStoredSession(cause: Throwable) {
@@ -472,21 +471,17 @@ class HermesGateway internal constructor(
         method: String,
         storedId: String?,
     ): Connection? {
-        val ticket = fetchTicket()
-        val wsUrl = base.replaceFirst("http", "ws") + "/api/ws"
-        val req = try {
-            Request.Builder()
-                .url(wsUrl)
-                .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
-                .build()
-        } catch (e: IllegalArgumentException) {
-            throw IOException("无效的 Hermes 网关地址", e)
-        }
+        val wire = sharedSocket?.connect()
+        val request = if (wire == null) socketRequest(base, token, ticketCallFactory, ticketTimeoutMs) else null
         val current = synchronized(stateLock) {
             if (closed) return null
             Connection(method, storedId).also {
                 connection = it
-                it.socket = webSocketFactory.newWebSocket(req, it)
+                if (wire != null) {
+                    it.attach(wire)
+                } else {
+                    it.socket = webSocketFactory.newWebSocket(checkNotNull(request), it)
+                }
             }
         }
         try {
@@ -499,50 +494,6 @@ class HermesGateway internal constructor(
         return current
     }
 
-    private suspend fun fetchTicket(): String {
-        val req = try {
-            Request.Builder()
-                .url("$base/api/auth/ws-ticket")
-                .header("Authorization", "Bearer $token")
-                .post("".toRequestBody("application/json".toMediaType()))
-                .build()
-        } catch (e: IllegalArgumentException) {
-            throw IOException("无效的 Hermes 网关地址", e)
-        }
-        val call = ticketCallFactory.newCall(req)
-        return withTimeoutOrNull(ticketTimeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                cont.invokeOnCancellation { call.cancel() }
-                call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isActive) cont.resumeWithException(e)
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        try {
-                            response.use { res ->
-                                val body = res.body?.string().orEmpty()
-                                if (!res.isSuccessful) {
-                                    throw IOException("取票失败：HTTP ${res.code}")
-                                }
-                                val result = try {
-                                    json.parseToJsonElement(body) as? JsonObject
-                                } catch (e: IllegalArgumentException) {
-                                    throw IOException("取票响应不是 JSON 对象", e)
-                                }
-                                val ticket = result?.string("ticket")
-                                    ?: throw IOException("响应里没有 ticket")
-                                if (cont.isActive) cont.resume(ticket)
-                            }
-                        } catch (e: Exception) {
-                            if (cont.isActive) cont.resumeWithException(e)
-                        }
-                    }
-                })
-            }
-        } ?: throw IOException("取票超时")
-    }
-
     private inner class Connection(
         private val sessionMethod: String,
         private val resumeId: String?,
@@ -550,12 +501,17 @@ class HermesGateway internal constructor(
         val ready = CompletableDeferred<Unit>()
         val disconnected = CompletableDeferred<Unit>()
         var socket: WebSocket? = null
+        private var link: HermesSessionSocket.Link? = null
+        private val authoritativeResume = sharedSocket != null && resumeId != null && turn == null
+        private var serverSnapshot: JsonObject? = null
+
         private var sessionId: String? = null
         private var nextId = 10L
         private var executionGeneration: JsonPrimitive? = null
         private var canonical = false
+        private var sessionAuthority = false
         private var initialResumeOmittedMessages = false
-        private var replayingEvents = false
+        private var replayingEvents = authoritativeResume
         private var requestedLastSeen = 0L
         private var truncatedRebuildPerformed = false
         private var truncatedSnapshotMessages: List<HermesTranscriptMessage> = emptyList()
@@ -572,8 +528,28 @@ class HermesGateway internal constructor(
         private val settledDuringResume = mutableSetOf<JsonPrimitive>()
         private val settledOutcomes = LinkedHashMap<JsonPrimitive, HermesAnswerResult>()
 
+        fun attach(wire: HermesSessionSocket.Wire) {
+            try {
+                link = wire.attach(
+                    storedId = resumeId,
+                    onFrame = ::receive,
+                    onClosed = { cause -> synchronized(stateLock) { disconnect(cause) } },
+                )
+                beginSession(wire.readyFrame)
+            } catch (e: IOException) {
+                disconnect(e)
+            }
+        }
+
+        private fun sendFrame(frame: JsonObject): Boolean =
+            link?.send(frame) ?: (socket?.send(frame.toString()) == true)
+
         override fun onMessage(webSocket: WebSocket, text: String) {
             val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+            receive(obj)
+        }
+
+        private fun receive(obj: JsonObject) {
             synchronized(stateLock) {
                 if (connection !== this) return
                 try {
@@ -916,7 +892,7 @@ class HermesGateway internal constructor(
                 put("id", id)
                 put(key, value)
             }
-            if (socket?.send(reply.toString()) != true) throw IOException("回传 Hermes 请求结果失败")
+            if (!sendFrame(reply)) throw IOException("回传 Hermes 请求结果失败")
         }
 
         private fun removeRequest(request: RequestState) {
@@ -972,9 +948,9 @@ class HermesGateway internal constructor(
                     }
                     val data = result ?: throw IOException("响应里没有会话结果")
                     sessionId = data.string("session_id") ?: throw IOException("响应里没有 session_id")
-                    val stored = data.string("stored_session_id") ?: resumeId
+                    val stored = data.string("stored_session_id") ?: data.string("session_key") ?: resumeId
                         ?: throw IOException("响应里没有 stored_session_id")
-                    if (!ephemeral && stored != storedSessionId) {
+                    if (!ephemeral && (stored != storedSessionId || authoritativeResume)) {
                         saveSessionId(stored)
                         storedSessionId = stored
                     }
@@ -987,16 +963,22 @@ class HermesGateway internal constructor(
                         ready.complete(Unit)
                         return
                     }
+                    if (authoritativeResume) serverSnapshot = data
                     resumedRunning = parseResumedRunning(data)
                     if (resumedRunning == true) lastTurnEnded = false
-                    resumedFinalText = extractResumedAssistantText(data, turn?.promptText)
+                    resumedFinalText = if (authoritativeResume) data.inflightText()
+                    else extractResumedAssistantText(data, turn?.promptText)
                     registerOpenRequests(data["open_requests"] as? JsonArray)
                     // 暂停即时事件分发，等待 session.events.since 按 seq 顺序补齐，避免实时帧抢跑导致丢帧/乱序。
                     replayingEvents = true
+                    if (authoritativeResume && watermarkSessionId != null && watermarkSessionId != sessionId) {
+                        resetWatermarkLocked(runtimeSid = sessionId)
+                    }
                     requestedLastSeen = lastSeenSeq
                     logInfo("session.events.since send: session_id=$sessionId last_seen=$requestedLastSeen")
                     send(3L, "session.events.since", sessionParams {
                         put("last_seen", requestedLastSeen)
+                        if (sessionAuthority) replayEpoch?.let { put("replay_epoch", it) }
                     })
                 }
 
@@ -1008,9 +990,10 @@ class HermesGateway internal constructor(
                         val code = error.requestId("code")?.longOrNull
                         logWarn("session.events.since failed: code=$code msg=${error.string("message")}")
                         if (code == -32601L && turn != null && initialResumeOmittedMessages && resumeId != null) {
-                            send(4L, "session.resume", fullResumeSessionParams(resumeId))
+                            send(4L, "session.resume", fullResumeSessionParams(resumeId, sessionAuthority))
                             return
                         }
+                        publishServerSnapshot()
                         replayingEvents = false
                         drainParkedLiveEvents()
                         if (turn != null && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
@@ -1034,17 +1017,23 @@ class HermesGateway internal constructor(
                             "count=${rawEvents.size} latest_seq=$latestSeq truncated=$truncated " +
                             "epoch=$respEpoch open_requests=${openReqs?.size ?: 0}",
                     )
-                    if (truncated && resumeId != null) {
+                    // Some gateways omit a snapshot sequence. Re-read after replay when there is
+                    // a gap so the replayed historical turns are covered by a server transcript.
+                    val maxEventSeq = rawEvents.maxOfOrNull { (it["seq"] as? JsonPrimitive)?.longOrNull ?: 0L } ?: 0L
+                    val replayHead = maxOf(latestSeq ?: 0L, maxEventSeq)
+                    val snapshotNeedsFence = serverSnapshot != null && serverSnapshot?.snapshotSequence() == null &&
+                        replayHead > requestedLastSeen
+                    if ((truncated || snapshotNeedsFence) && resumeId != null) {
                         pendingTruncatedOpenRequests = openReqs
-                        val maxEventSeq = rawEvents.mapNotNull { (it["seq"] as? JsonPrimitive)?.longOrNull }.maxOrNull() ?: 0L
-                        val headSeq = maxOf(if (epochChanged) 0L else lastSeenSeq, latestSeq ?: 0L, maxEventSeq)
+                        val headSeq = maxOf(if (epochChanged) 0L else lastSeenSeq, replayHead)
                         if (epochChanged) {
                             resetWatermarkLocked(headSeq, sessionId)
                         } else if (headSeq > lastSeenSeq) {
                             advanceWatermarkLocked(headSeq, sessionId)
                         }
-                        logInfo("session.events.since truncated -> full session.resume stored=$resumeId head_seq=$headSeq")
-                        send(4L, "session.resume", fullResumeSessionParams(resumeId))
+                        val reason = if (truncated) "truncated" else "snapshot has no sequence"
+                        logInfo("session.events.since $reason -> full session.resume stored=$resumeId head_seq=$headSeq")
+                        send(4L, "session.resume", fullResumeSessionParams(resumeId, sessionAuthority))
                         return
                     }
                     if (rawEvents.isEmpty() && latestSeq != null && latestSeq < lastSeenSeq &&
@@ -1056,6 +1045,9 @@ class HermesGateway internal constructor(
                         )
                         resetWatermarkLocked(latestSeq, sessionId)
                     }
+                    val coveredSeq = serverSnapshot?.snapshotSequence()
+                    if (coveredSeq != null) advanceWatermarkLocked(coveredSeq, sessionId)
+                    publishServerSnapshot()
                     val orderedEvents = rawEvents.sortedWith(
                         compareBy<JsonObject> { (it["seq"] as? JsonPrimitive)?.longOrNull ?: Long.MAX_VALUE },
                     )
@@ -1080,7 +1072,7 @@ class HermesGateway internal constructor(
                     }
                     val data = result ?: throw IOException("全量恢复响应里没有结果")
                     data.string("session_id")?.let { sessionId = it }
-                    val stored = data.string("stored_session_id") ?: resumeId
+                    val stored = data.string("stored_session_id") ?: data.string("session_key") ?: resumeId
                     if (!ephemeral && stored != null && stored != storedSessionId) {
                         saveSessionId(stored)
                         storedSessionId = stored
@@ -1088,14 +1080,18 @@ class HermesGateway internal constructor(
                     data.requestId("execution_generation")?.let { executionGeneration = it }
                     if (data["authority_epoch"].unlessNull() != null) canonical = true
                     adoptReplayEpochLocked(data.string("replay_epoch"))
-                    val snapshotSeq = (data["last_sequence"] as? JsonPrimitive)?.longOrNull
-                        ?: (data["latest_seq"] as? JsonPrimitive)?.longOrNull
+                    val snapshotSeq = data.snapshotSequence()
                     if (snapshotSeq != null && snapshotSeq > lastSeenSeq) {
                         advanceWatermarkLocked(snapshotSeq, sessionId)
                     }
                     resumedRunning = parseResumedRunning(data)
                     if (resumedRunning == true) lastTurnEnded = false
-                    resumedFinalText = extractResumedAssistantText(data, turn?.promptText)
+                    resumedFinalText = if (authoritativeResume) data.inflightText()
+                    else extractResumedAssistantText(data, turn?.promptText)
+                    if (authoritativeResume) {
+                        serverSnapshot = data
+                        publishServerSnapshot()
+                    }
                     truncatedSnapshotMessages = extractTranscriptMessages(data)
                     truncatedRebuildPerformed = true
                     registerOpenRequests(data["open_requests"] as? JsonArray)
@@ -1106,7 +1102,7 @@ class HermesGateway internal constructor(
                             turn?.catchUpText(resumedFinalText!!)
                         }
                     } else if (!ephemeral) {
-                        if (truncatedSnapshotMessages.isNotEmpty()) {
+                        if (!authoritativeResume && truncatedSnapshotMessages.isNotEmpty()) {
                             recoveryEventsChannel.trySend(
                                 RecoveryEvent.TranscriptRebuilt(
                                     HermesTranscriptSnapshot(
@@ -1275,27 +1271,56 @@ class HermesGateway internal constructor(
             return resumed
         }
 
+        private fun JsonObject.snapshotSequence(): Long? =
+            (get("last_sequence") as? JsonPrimitive)?.longOrNull ?: (get("latest_seq") as? JsonPrimitive)?.longOrNull
+
+        private fun JsonObject.inflightText(): String? =
+            (get("inflight") as? JsonObject)?.string("assistant") ?: string("partial_text")
+
+        private fun publishServerSnapshot() {
+            val data = serverSnapshot ?: return
+            serverSnapshot = null
+            val running = resumedRunning == true
+            val messages = decodeHermesHistory(data)
+            val last = messages.lastOrNull()
+            val partial = data.inflightText().takeIf { running }
+            val streamPartial = partial != null && (last?.parts?.lastOrNull() as? UIMessagePart.Text)?.text == partial
+            val initial = if (streamPartial && last != null) {
+                messages.dropLast(1) + last.copy(parts = last.parts.dropLast(1))
+            } else {
+                messages
+            }
+            recoveryEventsChannel.trySend(
+                RecoveryEvent.TranscriptRebuilt(HermesTranscriptSnapshot(emptyList(), running, initial)),
+            )
+            if (running) {
+                val active = ensureResumedTurn()
+                if (streamPartial && partial != null) active?.text(partial)
+                else active?.seedText(partial)
+            } else {
+                lastTurnEnded = true
+            }
+        }
+
+        private fun beginSession(payload: JsonObject?) {
+            sessionAuthority = sharedSocket != null && payload.hasSessionAuthority()
+            if (!sessionAuthority) adoptReplayEpochLocked(payload?.string("replay_epoch"))
+            if (sharedSocket == null) send(1L, "client.capabilities", hermesCapabilities(!ephemeral))
+            val params = if (sessionMethod == "session.resume" && resumeId != null) {
+                val includeMessages = authoritativeResume || (turn != null && replayEpoch == null && lastSeenSeq == 0L)
+                initialResumeOmittedMessages = !includeMessages
+                if (authoritativeResume) fullResumeSessionParams(resumeId, sessionAuthority)
+                else resumeSessionParams(resumeId, includeMessages = includeMessages)
+            } else {
+                createSessionParams()
+            }
+            send(2L, sessionMethod, params)
+        }
+
         private fun handleEvent(params: JsonObject) {
             val type = params.string("type")
             if (type == "gateway.ready") {
-                val payload = params["payload"] as? JsonObject
-                adoptReplayEpochLocked(payload?.string("replay_epoch"))
-                send(1L, "client.capabilities", buildJsonObject {
-                    put("client", buildJsonObject {
-                        put("name", "rikkahub")
-                        put("version", "provider-1")
-                        put("kind", "mobile")
-                    })
-                    put("server_requests", !ephemeral)
-                })
-                val sessionParams = if (sessionMethod == "session.resume" && resumeId != null) {
-                    val includeMessages = turn != null && replayEpoch == null && lastSeenSeq == 0L
-                    initialResumeOmittedMessages = !includeMessages
-                    resumeSessionParams(resumeId, includeMessages = includeMessages)
-                } else {
-                    createSessionParams()
-                }
-                send(2L, sessionMethod, sessionParams)
+                beginSession(params["payload"] as? JsonObject)
                 return
             }
             if (!matchesSession(params.string("session_id"))) return
@@ -1463,6 +1488,8 @@ class HermesGateway internal constructor(
             disconnected.complete(Unit)
             if (!graceful || socket?.close(1000, null) != true) socket?.cancel()
             socket = null
+            link?.detach()
+            link = null
         }
 
         fun submit(text: String): Flow<StreamChunk> {
@@ -1510,7 +1537,7 @@ class HermesGateway internal constructor(
                 put("method", method)
                 put("params", params)
             }
-            if (socket?.send(request.toString()) != true) throw IOException("发送失败：$method")
+            if (!sendFrame(request)) throw IOException("发送失败：$method")
         }
     }
 
@@ -1575,6 +1602,10 @@ class HermesGateway internal constructor(
         private var textId: String? = null
         private var reasoningId: String? = null
         private val emittedText = StringBuilder()
+
+        fun seedText(text: String?) {
+            if (text != null && emittedText.isEmpty()) emittedText.append(text)
+        }
 
         fun text(delta: String) {
             endReasoning()
@@ -2045,7 +2076,7 @@ class HermesGateway internal constructor(
         }
     }
 
-    internal fun close() {
+    fun close() {
         val jobToCancel = synchronized(stateLock) {
             closed = true
             val cause = IOException("Hermes 连接已关闭")

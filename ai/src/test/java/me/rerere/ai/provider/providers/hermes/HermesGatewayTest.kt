@@ -22,6 +22,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.UIMessagePart
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -1275,6 +1276,104 @@ class HermesGatewayTest {
         }
     }
 
+    @Test
+    fun `server sessions share one ticket and route replay and live frames by session`() = runBlocking {
+        val server = FakeHermesServer()
+        val shared = server.sharedSocket()
+        val alpha = server.newGateway(
+            initialStoredId = "stored-alpha",
+            initialReplayState = HermesReplayState(12L, "epoch", "live-alpha"),
+            sharedSocket = shared,
+        )
+        val beta = server.newGateway(
+            initialStoredId = "stored-beta",
+            initialReplayState = HermesReplayState(4L, "epoch", "live-beta"),
+            sharedSocket = shared,
+        )
+        try {
+            val first = async { alpha.ensureConnected() }
+            val socket = server.awaitSocket(0)
+            socket.emitGatewayReady("epoch")
+            val resumeAlpha = socket.awaitClientMethod("session.resume")
+            val second = async { beta.ensureConnected() }
+            val resumeBeta = socket.awaitClientMethod("session.resume")
+            assertEquals("stored-alpha", resumeAlpha.params.string("session_id"))
+            assertEquals("stored-beta", resumeBeta.params.string("session_id"))
+            assertTrue(resumeAlpha.id != resumeBeta.id)
+            assertNull(resumeAlpha.params["omit_messages"])
+
+            suspend fun finishResume(frame: ClientFrame, name: String, seq: Long) {
+                socket.replyResult(frame.id, buildJsonObject {
+                    put("session_id", "live-$name")
+                    put("session_key", "stored-$name")
+                    put("running", false)
+                    put("last_sequence", seq)
+                    put("messages", JsonArray(emptyList()))
+                })
+                val since = socket.awaitClientMethod("session.events.since")
+                assertEquals("live-$name", since.params.string("session_id"))
+                assertEquals(seq, (since.params["last_seen"] as JsonPrimitive).longOrNull)
+                socket.replyResult(since.id, buildJsonObject {
+                    put("events", JsonArray(emptyList()))
+                    put("latest_seq", seq)
+                    put("epoch", "epoch")
+                })
+                val approvals = socket.awaitClientMethod("approval.pending")
+                socket.replyResult(approvals.id, buildJsonObject {})
+            }
+
+            finishResume(resumeBeta, "beta", 4L)
+            finishResume(resumeAlpha, "alpha", 12L)
+            first.await()
+            second.await()
+            val alphaChunks = async { alpha.submit("alpha").toList() }
+            val submit = socket.awaitClientMethod("prompt.submit")
+            assertEquals("live-alpha", submit.params.string("session_id"))
+            socket.replyResult(submit.id, buildJsonObject {})
+            socket.emitEvent("message.delta", "live-beta", buildJsonObject { put("text", "other") }, 5)
+            socket.emitEvent("message.delta", "live-alpha", buildJsonObject { put("text", "alpha only") }, 13)
+            socket.emitEvent("message.complete", "live-alpha", buildJsonObject { put("text", "alpha only") }, 14)
+            assertEquals(listOf("alpha only"), alphaChunks.await().filterIsInstance<StreamChunk.TextDelta>().map { it.text })
+            assertEquals(14L, alpha.currentReplayState().lastSeenSeq)
+            assertEquals(5L, beta.currentReplayState().lastSeenSeq)
+            assertEquals(1, server.ticketRequests.get())
+            alpha.close()
+            assertFalse(socket.closed)
+        } finally {
+            alpha.close()
+            beta.close()
+            shared.close()
+        }
+    }
+
+    @Test
+    fun `server snapshot preserves visible reasoning tool results and current turn`() {
+        val data = json.parseToJsonElement(
+            """
+            {"running":true,"messages":[
+              {"role":"user","text":"previous turn"},
+              {"role":"assistant","reasoning_content":"thought"},
+              {"role":"tool","name":"read","tool_call_id":"call-1","args":{"path":"demo"},"content":"result"},
+              {"role":"assistant","text":"final"}
+            ],"inflight":{"user":"next turn","assistant":"partial"}}
+            """.trimIndent(),
+        ) as JsonObject
+
+        val messages = decodeHermesHistory(data)
+        val texts = messages.map { message ->
+            message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        }
+        assertEquals(listOf("previous turn", "final", "next turn", "partial"), texts)
+        val completed = messages[1]
+        assertEquals("thought", (completed.parts[0] as UIMessagePart.Reasoning).reasoning)
+        val tool = completed.parts[1] as UIMessagePart.ServerTool
+        assertEquals("call-1", tool.toolCallId)
+        assertEquals(JsonPrimitive("result"), tool.output)
+        assertEquals(ServerToolStatus.COMPLETED, tool.status)
+        assertNotNull(completed.finishedAt)
+        assertNull(messages.last().finishedAt)
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =
@@ -1292,6 +1391,19 @@ class HermesGatewayTest {
         private val sockets = CopyOnWriteArrayList<FakeWebSocket>()
         private val socketSignal = Channel<FakeWebSocket>(Channel.UNLIMITED)
 
+        private val calls = Call.Factory { req ->
+            val n = ticketRequests.incrementAndGet()
+            FakeImmediateCall(req, """{"ticket":"ticket-$n"}""")
+        }
+        private val webSockets = WebSocket.Factory { req, listener ->
+            FakeWebSocket(req, listener).also {
+                sockets.add(it)
+                socketSignal.trySend(it)
+            }
+        }
+
+        fun sharedSocket() = HermesSessionSocket("http://hermes.test", "tok", calls, webSockets)
+
         fun newGateway(
             conversationId: String = UUID.randomUUID().toString(),
             initialStoredId: String? = null,
@@ -1300,22 +1412,16 @@ class HermesGatewayTest {
             initialReplayState: HermesReplayState = HermesReplayState(),
             saveReplayState: (HermesReplayState) -> Unit = {},
             saveSessionId: (String?) -> Unit = {},
+            sharedSocket: HermesSessionSocket? = null,
         ): HermesGateway = HermesGateway(
             baseUrl = "http://hermes.test",
             token = "tok",
             conversationId = conversationId,
             initialStoredId = initialStoredId,
             ephemeral = ephemeral,
-            ticketCallFactory = Call.Factory { req ->
-                val n = ticketRequests.incrementAndGet()
-                FakeImmediateCall(req, """{"ticket":"ticket-$n"}""")
-            },
-            webSocketFactory = WebSocket.Factory { req, listener ->
-                FakeWebSocket(req, listener).also {
-                    sockets.add(it)
-                    socketSignal.trySend(it)
-                }
-            },
+            ticketCallFactory = calls,
+            webSocketFactory = webSockets,
+            sharedSocket = sharedSocket,
             ticketTimeoutMs = 2_000L,
             connectTimeoutMs = 2_000L,
             interruptTimeoutMs = 2_000L,

@@ -39,7 +39,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.data.hermes.HermesManager
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -51,6 +55,9 @@ import me.rerere.rikkahub.ui.theme.CustomColors
  */
 @Composable
 fun SettingHermesPage() {
+    val nav = LocalNavController.current
+    val providers = LocalSettings.current.providers.filterIsInstance<ProviderSetting.Hermes>()
+        .filter { it.enabled && it.apiKey.isNotBlank() }
     val config by HermesManager.config.collectAsStateWithLifecycle()
     val status by HermesManager.status.collectAsStateWithLifecycle()
     val error by HermesManager.error.collectAsStateWithLifecycle()
@@ -87,6 +94,11 @@ fun SettingHermesPage() {
                 .fillMaxSize()
                 .imePadding(),
         ) {
+            providers.forEach { provider ->
+                TextButton(onClick = { nav.navigate(Screen.HermesSessions(provider.id.toString())) }) {
+                    Text("${provider.name} 会话列表")
+                }
+            }
             Card(
                 modifier = Modifier
                     .fillMaxWidth()

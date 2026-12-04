@@ -115,17 +115,17 @@ class HermesProvider(
         private fun persistenceKey(provider: ProviderSetting.Hermes, conversationId: String) =
             "${sessionKey(provider.baseUrl, provider.apiKey)}:$conversationId"
 
-        private fun preferences(context: Context) =
+        internal fun preferences(context: Context) =
             context.applicationContext.getSharedPreferences("hermes_sessions", Context.MODE_PRIVATE)
 
-        private fun loadReplayState(storage: SharedPreferences, key: String): HermesReplayState =
+        internal fun loadReplayState(storage: SharedPreferences, key: String): HermesReplayState =
             HermesReplayState(
                 lastSeenSeq = storage.getLong("$key:seq", 0L).coerceAtLeast(0L),
                 replayEpoch = storage.getString("$key:epoch", null)?.takeIf { it.isNotBlank() },
                 runtimeSessionId = storage.getString("$key:rt", null)?.takeIf { it.isNotBlank() },
             )
 
-        private fun persistReplayState(storage: SharedPreferences, key: String, state: HermesReplayState) {
+        internal fun persistReplayState(storage: SharedPreferences, key: String, state: HermesReplayState) {
             val editor = storage.edit()
             if (state.lastSeenSeq > 0L) editor.putLong("$key:seq", state.lastSeenSeq) else editor.remove("$key:seq")
             if (state.replayEpoch != null) editor.putString("$key:epoch", state.replayEpoch) else editor.remove("$key:epoch")

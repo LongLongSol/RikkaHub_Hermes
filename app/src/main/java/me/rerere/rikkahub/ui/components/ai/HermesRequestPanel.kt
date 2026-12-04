@@ -56,19 +56,21 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
 @Composable
-fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String) {
+fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String, watch: Boolean = true) {
     val connectionKey = remember(provider.baseUrl, provider.apiKey) {
         HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)
     }
     val context = LocalContext.current
-    val chatService = koinInject<ChatService>()
     val scope = rememberCoroutineScope()
-    LaunchedEffect(connectionKey, conversationId) {
-        val id = Uuid.parseOrNull(conversationId)
-        if (id != null) {
-            chatService.watchHermesSession(id, provider)
-        } else {
-            HermesProvider.recover(context, provider, conversationId)
+    if (watch) {
+        val chatService = koinInject<ChatService>()
+        LaunchedEffect(connectionKey, conversationId) {
+            val id = Uuid.parseOrNull(conversationId)
+            if (id != null) {
+                chatService.watchHermesSession(id, provider)
+            } else {
+                HermesProvider.recover(context, provider, conversationId)
+            }
         }
     }
     val pending by HermesGateway.pending.collectAsStateWithLifecycle()

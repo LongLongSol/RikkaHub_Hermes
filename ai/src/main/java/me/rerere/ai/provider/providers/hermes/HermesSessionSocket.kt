@@ -1,0 +1,278 @@
+package me.rerere.ai.provider.providers.hermes
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal fun hermesCapabilities(serverRequests: Boolean) = buildJsonObject {
+    put("client", buildJsonObject {
+        put("name", "rikkahub")
+        put("version", "provider-1")
+        put("kind", "mobile")
+    })
+    put("server_requests", serverRequests)
+}
+
+internal suspend fun socketRequest(base: String, token: String, calls: Call.Factory, timeoutMs: Long): Request {
+    val ticketRequest = try {
+        Request.Builder()
+            .url("$base/api/auth/ws-ticket")
+            .header("Authorization", "Bearer $token")
+            .post("".toRequestBody("application/json".toMediaType()))
+            .build()
+    } catch (e: IllegalArgumentException) {
+        throw IOException("无效的 Hermes 网关地址", e)
+    }
+    val call = calls.newCall(ticketRequest)
+    val ticket = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine<String> { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            if (!it.isSuccessful) throw IOException("取票失败：HTTP ${it.code}")
+                            val data = Json.parseToJsonElement(it.body.string()) as? JsonObject
+                            val ticket = data?.string("ticket") ?: throw IOException("响应里没有 ticket")
+                            if (cont.isActive) cont.resume(ticket)
+                        }
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                }
+            })
+        }
+    } ?: throw IOException("取票超时")
+    return Request.Builder()
+        .url(base.replaceFirst("http", "ws") + "/api/ws")
+        .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+        .build()
+}
+
+class HermesRpcException(val code: Long?, message: String) : IOException(message)
+
+/** A physical Hermes connection. RPC replies are matched by wire id, notifications by session id. */
+internal class HermesSessionSocket(
+    private val base: String,
+    private val token: String,
+    private val calls: Call.Factory = HermesGateway.ticketHttpClient,
+    private val sockets: WebSocket.Factory = HermesGateway.httpClient,
+) {
+    private val connectMutex = Mutex()
+    private val lock = Any()
+    private var current: Wire? = null
+    private var closed = false
+
+    suspend fun connect(): Wire = connectMutex.withLock {
+        synchronized(lock) {
+            if (closed) throw IOException("Hermes 连接已关闭")
+            current?.let { if (!it.closed) return@withLock it }
+        }
+        val request = socketRequest(base, token, calls, 15_000L)
+        val wire = synchronized(lock) {
+            if (closed) throw IOException("Hermes 连接已关闭")
+            Wire().also {
+                current = it
+                it.socket = sockets.newWebSocket(request, it)
+            }
+        }
+        try {
+            withTimeoutOrNull(30_000L) { wire.ready.await() } ?: throw IOException("连接 Hermes 网关超时")
+            wire
+        } catch (e: Exception) {
+            wire.disconnect(e)
+            throw e
+        }
+    }
+
+    fun close() {
+        val wire = synchronized(lock) {
+            closed = true
+            current.also { current = null }
+        }
+        wire?.disconnect(IOException("Hermes 连接已关闭"))
+    }
+
+    internal inner class Link(
+        private val wire: Wire,
+        var storedId: String?,
+        val onFrame: (JsonObject) -> Unit,
+        val onClosed: (Throwable) -> Unit,
+    ) {
+        var runtimeId: String? = null
+        fun send(frame: JsonObject) = wire.send(this, frame)
+        fun detach() = wire.detach(this)
+    }
+
+    private data class Reply(
+        val link: Link?,
+        val id: JsonPrimitive,
+        val bindsSession: Boolean,
+        val deferred: CompletableDeferred<JsonObject>? = null,
+    )
+
+    internal inner class Wire : WebSocketListener() {
+        val ready = CompletableDeferred<Unit>()
+        var readyFrame: JsonObject? = null
+            private set
+        val sessionAuthority: Boolean get() = readyFrame.hasSessionAuthority()
+        var closed = false
+            private set
+        lateinit var socket: WebSocket
+        private var nextId = 1L
+        private val links = mutableSetOf<Link>()
+        private val replies = mutableMapOf<Long, Reply>()
+
+        fun attachedRuntime(storedId: String): String? = synchronized(lock) {
+            links.firstOrNull { it.storedId == storedId }?.runtimeId
+        }
+
+        fun attach(storedId: String?, onFrame: (JsonObject) -> Unit, onClosed: (Throwable) -> Unit): Link =
+            synchronized(lock) {
+                if (closed) throw IOException("Hermes 连接已关闭")
+                Link(this, storedId, onFrame, onClosed).also(links::add)
+            }
+
+        fun detach(link: Link) = synchronized(lock) {
+            links.remove(link)
+            replies.values.removeAll { it.link === link }
+        }
+
+        fun send(link: Link, frame: JsonObject): Boolean = synchronized(lock) {
+            if (closed || link !in links) return false
+            val method = frame.string("method") ?: return socket.send(frame.toString())
+            val id = frame["id"] as? JsonPrimitive ?: return false
+            val wireId = nextId++
+            replies[wireId] = Reply(link, id, method == "session.resume" || method == "session.create")
+            socket.send(JsonObject(frame + ("id" to JsonPrimitive(wireId))).toString()).also {
+                if (!it) replies.remove(wireId)
+            }
+        }
+
+        suspend fun rpc(method: String, params: JsonObject): JsonObject {
+            val deferred = CompletableDeferred<JsonObject>()
+            val id = synchronized(lock) {
+                if (closed) throw IOException("Hermes 连接已关闭")
+                val id = nextId++
+                replies[id] = Reply(null, JsonPrimitive(id), false, deferred)
+                if (!socket.send(requestFrame(id, method, params).toString())) {
+                    replies.remove(id)
+                    throw IOException("发送失败：$method")
+                }
+                id
+            }
+            val frame = try {
+                withTimeoutOrNull(30_000L) { deferred.await() } ?: throw IOException("Hermes 请求超时：$method")
+            } finally {
+                synchronized(lock) { replies.remove(id) }
+            }
+            val error = frame["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.string("message") ?: "Hermes 请求失败")
+            }
+            return frame["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少 result")
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+            val params = frame["params"] as? JsonObject
+            val method = frame.string("method")
+            if (method == "event" && params?.string("type") == "gateway.ready") {
+                synchronized(lock) {
+                    if (closed || ready.isCompleted) return
+                    readyFrame = params["payload"] as? JsonObject
+                    if (socket.send(requestFrame(nextId++, "client.capabilities", hermesCapabilities(true)).toString())) {
+                        ready.complete(Unit)
+                    }
+                }
+                return
+            }
+            if (method == null) {
+                val id = (frame["id"] as? JsonPrimitive)?.longOrNull ?: return
+                val reply = synchronized(lock) {
+                    val entry = replies.remove(id) ?: return
+                    if (entry.bindsSession) {
+                        val result = frame["result"] as? JsonObject
+                        entry.link?.let { link ->
+                            result?.string("session_id")?.let { link.runtimeId = it }
+                            (result?.string("stored_session_id") ?: result?.string("session_key"))?.let {
+                                link.storedId = it
+                            }
+                        }
+                    }
+                    entry
+                }
+                reply.deferred?.complete(frame)
+                reply.link?.onFrame?.invoke(JsonObject(frame + ("id" to reply.id)))
+                return
+            }
+            val sid = params?.string("session_id") ?: (params?.get("payload") as? JsonObject)?.string("session_id")
+            val target = if (sid != null) synchronized(lock) {
+                links.firstOrNull { it.runtimeId == sid || it.storedId == sid }
+            } else {
+                null
+            }
+            target?.onFrame?.invoke(frame)
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnect(t)
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            disconnect(IOException("连接被关闭（$code）"))
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            disconnect(IOException("连接被关闭（$code）"))
+        }
+
+        fun disconnect(cause: Throwable) {
+            val (subscribers, pending) = synchronized(lock) {
+                if (closed) return
+                closed = true
+                ready.completeExceptionally(cause)
+                val snapshot = links.toList() to replies.values.toList()
+                links.clear()
+                replies.clear()
+                snapshot
+            }
+            socket.cancel()
+            pending.forEach { it.deferred?.completeExceptionally(cause) }
+            subscribers.forEach { it.onClosed(cause) }
+        }
+    }
+}
+
+private fun requestFrame(id: Long, method: String, params: JsonObject) = buildJsonObject {
+    put("jsonrpc", "2.0")
+    put("id", id)
+    put("method", method)
+    put("params", params)
+}
+
+internal fun JsonObject?.hasSessionAuthority(): Boolean =
+    (this?.get("session_authority") as? JsonPrimitive)?.booleanOrNull == true
