@@ -3,16 +3,20 @@ package me.rerere.ai.provider.providers.hermes
 import android.content.Context
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import okhttp3.OkHttpClient
+import okio.ByteString.Companion.encodeUtf8
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
 /**
@@ -48,22 +52,51 @@ class HermesProvider(
         val prompt = messages.lastOrNull { it.role == MessageRole.USER }?.toText().orEmpty()
         if (prompt.isBlank()) return@flow
 
-        val gateway = HermesGateway(providerSetting.baseUrl, providerSetting.apiKey)
-        val textId = Uuid.random().toString()
-        try {
-            gateway.connect()
-            emit(StreamChunk.TextStart(textId))
-            gateway.submit(prompt)
-            gateway.events().collect { event ->
-                when (event) {
-                    is HermesGateway.Event.Delta -> emit(StreamChunk.TextDelta(textId, event.text))
-                    is HermesGateway.Event.Failed -> error(event.message)
-                    HermesGateway.Event.Done -> Unit
-                }
+        val key = sessionKey(providerSetting.baseUrl, providerSetting.apiKey)
+        while (true) {
+            val entry = sessions.computeIfAbsent(key) {
+                CachedSession(HermesGateway(providerSetting.baseUrl, providerSetting.apiKey))
             }
-            emit(StreamChunk.TextEnd(textId))
-        } finally {
-            gateway.close()
+            entry.turnMutex.withLock {
+                // 等待期间会话可能已被重置，或被上一轮失败清除。
+                if (sessions[key] !== entry) return@withLock
+
+                val gateway = entry.gateway
+                val textId = Uuid.random().toString()
+                try {
+                    gateway.ensureConnected()
+                    emit(StreamChunk.TextStart(textId))
+                    gateway.submit(prompt).collect { event ->
+                        when (event) {
+                            is HermesGateway.Event.Delta -> emit(StreamChunk.TextDelta(textId, event.text))
+                            HermesGateway.Event.Done -> Unit
+                        }
+                    }
+                } catch (e: Exception) {
+                    gateway.close()
+                    sessions.remove(key, entry)
+                    throw e
+                }
+                emit(StreamChunk.TextEnd(textId))
+                return@flow
+            }
+        }
+    }
+
+    private class CachedSession(val gateway: HermesGateway) {
+        val turnMutex = Mutex()
+    }
+
+    companion object {
+        private val sessions = ConcurrentHashMap<String, CachedSession>()
+
+        fun sessionKey(baseUrl: String, apiKey: String): String {
+            val base = baseUrl.trimEnd('/')
+            return "${base.length}:$base$apiKey".encodeUtf8().sha256().hex()
+        }
+
+        fun resetSession(key: String) {
+            sessions.remove(key)?.gateway?.close()
         }
     }
 }

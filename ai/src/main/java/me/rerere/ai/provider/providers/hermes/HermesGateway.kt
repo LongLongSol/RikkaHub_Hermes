@@ -5,12 +5,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -23,19 +27,14 @@ import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/**
- * 到一个 Hermes 网关的最小客户端：取票 → 升级 WebSocket → 建会话 → 提交 → 收增量。
- *
- * 每帧是一个完整 JSON 对象，没有换行分隔；票据 30 秒一次性，每次拨号重新取。
- */
+/** 每次拨号重新取票。持久会话 ID 跨连接保留，运行时 ID 以当前连接的回执为准。 */
 class HermesGateway(
-    private val baseUrl: String,
+    baseUrl: String,
     private val token: String,
 ) {
     sealed interface Event {
         data class Delta(val text: String) : Event
         data object Done : Event
-        data class Failed(val message: String) : Event
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -44,27 +43,67 @@ class HermesGateway(
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    private val channel = Channel<Event>(Channel.UNLIMITED)
-    private val ready = CompletableDeferred<Unit>()
-    private val session = CompletableDeferred<String>()
     private val base = baseUrl.trimEnd('/')
+    private val connectionMutex = Mutex()
+    private val stateLock = Any()
+    private var connection: Connection? = null
+    private var closed = false
 
-    private var socket: WebSocket? = null
-    private var nextId = 1L
+    @Volatile
+    var storedSessionId: String? = null
+        private set
 
-    fun events(): Flow<Event> = channel.receiveAsFlow()
+    suspend fun ensureConnected() {
+        connectionMutex.withLock {
+            if (synchronized(stateLock) { connection?.sessionId != null }) return
+            val storedId = storedSessionId
+            if (storedId == null) connect() else resumeLocked(storedId)
+        }
+    }
 
-    /** 取票、升级，等 gateway.ready 与 session.create 的返回。 */
-    suspend fun connect() {
+    suspend fun resume(storedId: String) {
+        connectionMutex.withLock {
+            if (synchronized(stateLock) { connection?.sessionId != null && storedSessionId == storedId }) {
+                return
+            }
+            resumeLocked(storedId)
+        }
+    }
+
+    private suspend fun connect() {
+        openConnection("session.create", buildJsonObject { put("source", "gui") })
+    }
+
+    private suspend fun resumeLocked(storedId: String) {
+        openConnection("session.resume", buildJsonObject {
+            put("session_id", storedId)
+            put("source", "gui")
+            put("omit_messages", true)
+            put("defer_history", true)
+        }, storedId)
+    }
+
+    private suspend fun openConnection(method: String, params: JsonObject, storedId: String? = null) {
         val ticket = withContext(Dispatchers.IO) { fetchTicket() }
         val wsUrl = base.replaceFirst("http", "ws") + "/api/ws"
         val req = Request.Builder()
             .url(wsUrl)
             .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
             .build()
-        socket = http.newWebSocket(req, listener)
-        ready.await()
-        session.await()
+        val current = synchronized(stateLock) {
+            if (closed) throw IOException("网关已关闭")
+            connection?.disconnect(IOException("连接已替换"))
+            Connection(method, params, storedId).also {
+                connection = it
+                it.socket = http.newWebSocket(req, it)
+            }
+        }
+        try {
+            withTimeout(30_000L) { current.ready.await() }
+        } catch (e: Exception) {
+            synchronized(stateLock) { current.disconnect(e) }
+            throw e
+        }
     }
 
     private fun fetchTicket(): String {
@@ -76,97 +115,157 @@ class HermesGateway(
         http.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw IOException("取票失败：HTTP ${res.code}")
-            return json.parseToJsonElement(body).jsonObject["ticket"]?.jsonPrimitive?.content
+            return (json.parseToJsonElement(body) as? JsonObject)?.string("ticket")
                 ?: throw IOException("响应里没有 ticket")
         }
     }
 
-    private val listener = object : WebSocketListener() {
+    private inner class Connection(
+        private val sessionMethod: String,
+        private val sessionParams: JsonObject,
+        private val resumeId: String?,
+    ) : WebSocketListener() {
+        val ready = CompletableDeferred<Unit>()
+        var socket: WebSocket? = null
+        var sessionId: String? = null
+        private var nextId = 3L
+        private var turn: Turn? = null
+
         override fun onMessage(webSocket: WebSocket, text: String) {
-            val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
-
-            // RPC 回执：session.create 拿运行时 id
-            val result = obj["result"]?.jsonObject
-            if (result != null) {
-                val sid = result["session_id"]?.jsonPrimitive?.content
-                if (sid != null && !session.isCompleted) session.complete(sid)
-                return
+            val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+            synchronized(stateLock) {
+                if (connection !== this) return
+                try {
+                    if (obj.string("method") == "event") {
+                        handleEvent(obj["params"] as? JsonObject ?: return)
+                    } else {
+                        handleReply(obj)
+                    }
+                } catch (e: IOException) {
+                    disconnect(e)
+                }
             }
+        }
 
-            if (obj["method"]?.jsonPrimitive?.content != "event") return
-            val params = obj["params"]?.jsonObject ?: return
-            val type = params["type"]?.jsonPrimitive?.content ?: return
-            val payload = params["payload"]?.jsonObject
+        private fun handleReply(obj: JsonObject) {
+            val id = (obj["id"] as? JsonPrimitive)?.longOrNull ?: return
+            val error = obj["error"] as? JsonObject
+            when (id) {
+                2L -> {
+                    if (ready.isCompleted) return
+                    if (error != null) throw IOException(error.string("message") ?: "会话连接失败")
+                    val result = obj["result"] as? JsonObject ?: throw IOException("响应里没有会话结果")
+                    val runtimeId = result.string("session_id")
+                        ?: throw IOException("响应里没有 session_id")
+                    storedSessionId = result.string("stored_session_id") ?: resumeId
+                        ?: throw IOException("响应里没有 stored_session_id")
+                    sessionId = runtimeId
+                    ready.complete(Unit)
+                }
 
-            when (type) {
+                turn?.requestId -> {
+                    if (error != null) throw IOException(error.string("message") ?: "提交失败")
+                }
+            }
+        }
+
+        private fun handleEvent(params: JsonObject) {
+            val eventSessionId = params.string("session_id")
+            if (sessionId != null && eventSessionId != null && eventSessionId != sessionId) return
+            val payload = params["payload"] as? JsonObject
+            when (params.string("type")) {
                 "gateway.ready" -> {
-                    send(request("client.capabilities", buildJsonObject {
+                    send(1L, "client.capabilities", buildJsonObject {
                         put("client", buildJsonObject {
                             put("name", "rikkahub")
                             put("version", "provider-1")
                             put("kind", "mobile")
                         })
                         put("server_requests", false)
-                    }))
-                    send(request("session.create", buildJsonObject { put("source", "gui") }))
-                    ready.complete(Unit)
+                    })
+                    send(2L, sessionMethod, sessionParams)
                 }
 
                 "message.delta" -> {
-                    val t = payload?.get("text")?.jsonPrimitive?.content ?: ""
-                    if (t.isNotEmpty()) channel.trySend(Event.Delta(t))
+                    val text = payload?.string("text")
+                    if (!text.isNullOrEmpty()) turn?.events?.trySend(Event.Delta(text))
                 }
 
                 "message.complete", "turn.end" -> {
-                    channel.trySend(Event.Done)
-                    channel.close()
+                    turn?.events?.let {
+                        it.trySend(Event.Done)
+                        it.close()
+                    }
+                    turn = null
                 }
 
-                "error", "turn.error" -> {
-                    val m = payload?.get("message")?.jsonPrimitive?.content ?: "网关报错"
-                    channel.trySend(Event.Failed(m))
-                    channel.close()
-                }
+                "error", "turn.error" -> throw IOException(payload?.string("message") ?: "网关报错")
             }
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (!ready.isCompleted) ready.completeExceptionally(t)
-            if (!session.isCompleted) session.completeExceptionally(t)
-            channel.trySend(Event.Failed(t.message ?: "连接断开"))
-            channel.close()
+            synchronized(stateLock) { disconnect(t) }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            synchronized(stateLock) {
+                webSocket.close(1000, null)
+                socket = null
+                disconnect(IOException("连接被关闭（$code）"))
+            }
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            channel.close()
-            if (!ready.isCompleted) ready.completeExceptionally(IOException("连接被关闭（$code）"))
+            synchronized(stateLock) { disconnect(IOException("连接被关闭（$code）")) }
+        }
+
+        fun disconnect(cause: Throwable) {
+            if (connection === this) connection = null
+            ready.completeExceptionally(cause)
+            turn?.events?.close(cause)
+            turn = null
+            socket?.cancel()
+            socket = null
+        }
+
+        fun submit(text: String): Flow<Event> {
+            val sid = sessionId ?: throw IOException("会话尚未连接")
+            check(turn == null) { "会话已有请求正在运行" }
+            val current = Turn(nextId++, Channel(Channel.UNLIMITED))
+            turn = current
+            send(current.requestId, "prompt.submit", buildJsonObject {
+                put("session_id", sid)
+                put("text", text)
+                put("submission_id", UUID.randomUUID().toString())
+            })
+            return current.events.receiveAsFlow()
+        }
+
+        private fun send(id: Long, method: String, params: JsonObject) {
+            val request = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put("method", method)
+                put("params", params)
+            }
+            if (socket?.send(request.toString()) != true) throw IOException("发送失败：$method")
         }
     }
 
-    private fun request(method: String, params: JsonObject): String =
-        buildJsonObject {
-            put("jsonrpc", "2.0")
-            put("id", nextId++)
-            put("method", method)
-            put("params", params)
-        }.toString()
+    private data class Turn(val requestId: Long, val events: Channel<Event>)
 
-    private fun send(payload: String) {
-        socket?.send(payload)
-    }
+    private fun JsonObject.string(key: String): String? =
+        (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
 
-    suspend fun submit(text: String) {
-        val sid = session.await()
-        send(request("prompt.submit", buildJsonObject {
-            put("session_id", sid)
-            put("text", text)
-            put("submission_id", UUID.randomUUID().toString())
-        }))
+    suspend fun submit(text: String): Flow<Event> = synchronized(stateLock) {
+        val current = connection ?: throw IOException("网关未连接")
+        current.submit(text)
     }
 
     fun close() {
-        runCatching { socket?.close(1000, "bye") }
-        socket = null
-        channel.close()
+        synchronized(stateLock) {
+            closed = true
+            connection?.disconnect(IOException("网关已关闭"))
+        }
     }
 }
