@@ -1963,4 +1963,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_connect_password">密码连接</string>
   <string name="hermes_input_hint">说点什么…</string>
   <string name="hermes_send">发送</string>
+  <string name="setting_provider_hermes">Hermes</string>
+  <string name="setting_provider_hermes_desc">连接到服务器上的 Hermes 智能体</string>
+  <string name="setting_provider_hermes_client_id">客户端 ID</string>
+  <string name="setting_provider_hermes_access_token">访问令牌</string>
 </resources>

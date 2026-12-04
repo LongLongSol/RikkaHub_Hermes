@@ -1961,4 +1961,8 @@
   <string name="hermes_connect_password">Use password</string>
   <string name="hermes_input_hint">Say something…</string>
   <string name="hermes_send">Send</string>
+  <string name="setting_provider_hermes">Hermes</string>
+  <string name="setting_provider_hermes_desc">Connect to a Hermes agent running on your server</string>
+  <string name="setting_provider_hermes_client_id">Client ID</string>
+  <string name="setting_provider_hermes_access_token">Access token</string>
 </resources>

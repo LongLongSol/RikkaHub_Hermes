@@ -77,6 +77,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkahub.R
@@ -582,6 +583,7 @@ private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
             ProviderSetting.Claude(),
             ProviderSetting.ChatGPT(),
             ProviderSetting.Grok(),
+            ProviderSetting.Hermes(),
         )
     }
 
@@ -629,15 +631,31 @@ private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 val typeName = template.typeName()
-                                AutoAIIcon(
-                                    name = typeName,
-                                    modifier = Modifier.size(40.dp)
-                                )
-                                Text(
-                                    text = typeName,
-                                    style = MaterialTheme.typography.titleMediumEmphasized,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                if (template is ProviderSetting.Hermes) {
+                                    Icon(
+                                        imageVector = HugeIcons.ServerStack01,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(40.dp),
+                                    )
+                                } else {
+                                    AutoAIIcon(
+                                        name = typeName,
+                                        modifier = Modifier.size(40.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = typeName,
+                                        style = MaterialTheme.typography.titleMediumEmphasized,
+                                    )
+                                    if (template is ProviderSetting.Hermes) {
+                                        Text(
+                                            text = stringResource(R.string.setting_provider_hermes_desc),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
                                 Icon(HugeIcons.ArrowRight01, contentDescription = null)
                             }
                         }
@@ -656,6 +674,7 @@ private fun ProviderSetting.typeName(): String = when (this) {
     is ProviderSetting.Claude -> "Claude"
     is ProviderSetting.ChatGPT -> stringResource(R.string.setting_provider_page_type_subscription, "ChatGPT")
     is ProviderSetting.Grok -> stringResource(R.string.setting_provider_page_type_subscription, "Grok")
+    is ProviderSetting.Hermes -> stringResource(R.string.setting_provider_hermes)
 }
 
 @Composable

@@ -5,6 +5,7 @@ import me.rerere.ai.provider.providers.chatgpt.ChatGPTProvider
 import me.rerere.ai.provider.providers.claude.ClaudeProvider
 import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.provider.providers.grok.GrokProvider
+import me.rerere.ai.provider.providers.hermes.HermesProvider
 import me.rerere.ai.provider.providers.openai.OpenAIProvider
 import me.rerere.ai.util.ImageEncodeCache
 import okhttp3.OkHttpClient
@@ -29,6 +30,7 @@ class ProviderManager(
         registerProvider("claude", ClaudeProvider(client, context))
         registerProvider("chatgpt", ChatGPTProvider(client, accountCredentials))
         registerProvider("grok", GrokProvider(client, accountCredentials))
+        registerProvider("hermes", HermesProvider(client, context))
     }
 
     /**
@@ -65,6 +67,7 @@ class ProviderManager(
             is ProviderSetting.Claude -> getProvider("claude")
             is ProviderSetting.ChatGPT -> getProvider("chatgpt")
             is ProviderSetting.Grok -> getProvider("grok")
+            is ProviderSetting.Hermes -> getProvider("hermes")
         } as Provider<T>
     }
 }

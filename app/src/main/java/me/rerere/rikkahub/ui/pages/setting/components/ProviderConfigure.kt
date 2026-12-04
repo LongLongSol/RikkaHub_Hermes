@@ -115,6 +115,7 @@ fun ProviderConfigure(
             is ProviderSetting.OpenAI -> ProviderConfigureOpenAI(provider, onEdit)
             is ProviderSetting.Google -> ProviderConfigureGoogle(provider, onEdit)
             is ProviderSetting.Claude -> ProviderConfigureClaude(provider, onEdit)
+            is ProviderSetting.Hermes -> ProviderConfigureHermes(provider, onEdit)
             is ProviderSetting.ChatGPT -> ProviderConfigureAccount(
                 provider = provider,
                 onEdit = onEdit,
@@ -144,6 +145,7 @@ fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): ProviderSettin
         ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI().baseUrl
         ProviderSetting.Google::class -> ProviderSetting.Google().baseUrl
         ProviderSetting.Claude::class -> ProviderSetting.Claude().baseUrl
+        ProviderSetting.Hermes::class -> ProviderSetting.Hermes().baseUrl
         else -> error("Unsupported provider type: $type")
     }
     val convertedBaseUrl = source?.baseUrl?.convertToTargetBaseUrl(targetDefaultBaseUrl) ?: targetDefaultBaseUrl
@@ -167,6 +169,12 @@ fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): ProviderSettin
             description = this.description, shortDescription = this.shortDescription,
             apiKey = apiKey, baseUrl = convertedBaseUrl
         )
+        ProviderSetting.Hermes::class -> ProviderSetting.Hermes(
+            id = this.id, enabled = this.enabled, name = this.name, models = this.models,
+            customHeaders = this.customHeaders, builtIn = this.builtIn,
+            description = this.description, shortDescription = this.shortDescription,
+            apiKey = apiKey, baseUrl = convertedBaseUrl
+        )
         else -> error("Unsupported provider type: $type")
     }
     // 沿用用户配的额度查询
@@ -182,6 +190,7 @@ internal fun ProviderSetting.ApiKey.defaultBaseUrlForReset(): String {
         is ProviderSetting.OpenAI -> ProviderSetting.OpenAI().baseUrl
         is ProviderSetting.Google -> ProviderSetting.Google().baseUrl
         is ProviderSetting.Claude -> ProviderSetting.Claude().baseUrl
+        is ProviderSetting.Hermes -> ProviderSetting.Hermes().baseUrl
     }
 }
 
@@ -355,6 +364,47 @@ private fun ProviderConfigureOpenAI(
             checked = provider.includeHistoryReasoning,
             onCheckedChange = { onEdit(provider.copy(includeHistoryReasoning = it)) },
             headlineContent = { Text(stringResource(R.string.setting_provider_page_include_history_reasoning)) },
+        )
+    }
+}
+
+@Composable
+private fun ProviderConfigureHermes(
+    provider: ProviderSetting.Hermes,
+    onEdit: (provider: ProviderSetting) -> Unit
+) {
+    CardGroup {
+        nameItem(provider, onEdit)
+        textFieldItem(
+            label = R.string.hermes_server_url,
+            value = provider.baseUrl,
+            onValueChange = { onEdit(provider.copy(baseUrl = it.trim())) },
+            isError = provider.baseUrl.isNotBlank() && !provider.baseUrl.isValidBaseUrl(),
+            trailingIcon = resetBaseUrlButton(provider) {
+                onEdit(provider.copy(baseUrl = provider.defaultBaseUrlForReset()))
+            },
+        )
+        textFieldItem(
+            label = R.string.hermes_issuer,
+            value = provider.issuer,
+            onValueChange = { onEdit(provider.copy(issuer = it.trim())) },
+        )
+        textFieldItem(
+            label = R.string.setting_provider_hermes_client_id,
+            value = provider.clientId,
+            onValueChange = { onEdit(provider.copy(clientId = it.trim())) },
+        )
+        textFieldItem(
+            label = R.string.hermes_username,
+            value = provider.username,
+            onValueChange = { onEdit(provider.copy(username = it.trim())) },
+        )
+        textFieldItem(
+            label = R.string.setting_provider_hermes_access_token,
+            value = provider.apiKey,
+            onValueChange = { onEdit(provider.copy(apiKey = it.trim())) },
+            secret = true,
+            maxLines = 3,
         )
     }
 }
