@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -23,9 +24,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -34,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -52,41 +56,64 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String)
     val connectionKey = remember(provider.baseUrl, provider.apiKey) {
         HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)
     }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(connectionKey, conversationId) {
+        HermesProvider.recover(context, provider, conversationId)
+    }
     val pending by HermesGateway.pending.collectAsStateWithLifecycle()
-    val ask = pending.firstOrNull { it.conversationId == conversationId && it.connectionKey == connectionKey }
-        ?: return
+    val asks = pending.values.filter { it.conversationId == conversationId && it.connectionKey == connectionKey }
+    if (asks.isEmpty()) return
 
-    key(ask) {
-        var submitted by remember { mutableStateOf(false) }
-        val haptic = LocalHapticFeedback.current
-        LaunchedEffect(ask) {
-            if (ask.isApproval) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = if (ask.isApproval) "需要审批" else "需要澄清",
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                )
-                val submit: (JsonObject) -> Unit = { result ->
-                    if (!submitted) {
-                        submitted = true
-                        ask.answer(result)
+    Column(
+        modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        asks.forEach { ask ->
+            key(ask.id, ask) {
+                HermesRequestCard(ask) { result, onFinished ->
+                    scope.launch {
+                        val sent = ask.answer(result)
+                        if (!sent) Toast.makeText(context, "发送失败", Toast.LENGTH_SHORT).show()
+                        onFinished()
                     }
                 }
-                if (ask.isApproval) {
-                    ApprovalRequest(ask, !submitted, submit)
-                } else {
-                    ClarifyRequest(ask, !submitted, submit)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HermesRequestCard(ask: HermesAsk, answer: (JsonObject, () -> Unit) -> Unit) {
+    var submitted by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(ask) {
+        if (ask.isApproval) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = if (ask.isApproval) "需要审批" else "需要澄清",
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.titleSmallEmphasized,
+            )
+            val submit: (JsonObject) -> Unit = { result ->
+                if (!submitted) {
+                    submitted = true
+                    answer(result) { submitted = false }
                 }
+            }
+            if (ask.isApproval) {
+                ApprovalRequest(ask, !submitted, submit)
+            } else {
+                ClarifyRequest(ask, !submitted, submit)
             }
         }
     }

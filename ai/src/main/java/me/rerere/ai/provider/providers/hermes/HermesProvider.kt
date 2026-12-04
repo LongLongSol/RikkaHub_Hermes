@@ -1,6 +1,12 @@
 package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -18,6 +24,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.encodeUtf8
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -30,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class HermesProvider(
     @Suppress("unused") private val client: OkHttpClient,
-    @Suppress("unused") context: Context? = null,
+    private val context: Context,
 ) : Provider<ProviderSetting.Hermes> {
 
     override suspend fun listModels(providerSetting: ProviderSetting.Hermes): List<Model> = listOf(
@@ -55,25 +62,27 @@ class HermesProvider(
             ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.originalUserText ?: it.text }.orEmpty()
         if (prompt.isBlank()) return@flow
 
-        val key = sessionKey(providerSetting.baseUrl, providerSetting.apiKey)
-        while (true) {
-            val entry = sessions.computeIfAbsent(key) {
-                CachedSession(HermesGateway(providerSetting.baseUrl, providerSetting.apiKey))
-            }
-            entry.turnMutex.withLock {
-                // 等待期间会话可能已被重置，或被上一轮失败清除。
-                if (sessions[key] !== entry) return@withLock
-
-                val gateway = entry.gateway
-                try {
-                    gateway.ensureConnected()
-                    emitAll(gateway.submit(prompt, params.sessionId))
-                } catch (e: Exception) {
-                    gateway.close()
-                    sessions.remove(key, entry)
-                    throw e
+        val conversationId = requireNotNull(params.sessionId)
+        val entry = session(context, providerSetting, conversationId)
+        entry.turnMutex.withLock {
+            val gateway = entry.gateway
+            gateway.ensureConnected()
+            val chunks = gateway.submit(prompt)
+            try {
+                coroutineScope {
+                    val reconnect = launch { gateway.watchConnection(retryLimit = 3) }
+                    try {
+                        emitAll(chunks)
+                    } finally {
+                        reconnect.cancelAndJoin()
+                    }
                 }
-                return@flow
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { gateway.interrupt() }
+                throw e
+            } catch (e: Exception) {
+                gateway.failTurn(e)
+                throw e
             }
         }
     }
@@ -90,8 +99,27 @@ class HermesProvider(
             return "${base.length}:$base$apiKey".encodeUtf8().sha256().hex()
         }
 
-        fun resetSession(key: String) {
-            sessions.remove(key)?.gateway?.close()
+        private fun persistenceKey(provider: ProviderSetting.Hermes, conversationId: String) =
+            "${sessionKey(provider.baseUrl, provider.apiKey)}:$conversationId"
+
+        private fun preferences(context: Context) =
+            context.applicationContext.getSharedPreferences("hermes_sessions", Context.MODE_PRIVATE)
+
+        private fun session(context: Context, provider: ProviderSetting.Hermes, conversationId: String): CachedSession {
+            val key = persistenceKey(provider, conversationId)
+            return sessions.computeIfAbsent(key) {
+                val storage = preferences(context)
+                val gateway = HermesGateway(provider.baseUrl, provider.apiKey, conversationId, storage.getString(key, null)) { id ->
+                    if (!storage.edit().putString(key, id).commit()) throw IOException("无法保存 Hermes 会话 ID")
+                }
+                CachedSession(gateway)
+            }
+        }
+
+        suspend fun recover(context: Context, provider: ProviderSetting.Hermes, conversationId: String) {
+            val key = persistenceKey(provider, conversationId)
+            if (!preferences(context).contains(key)) return
+            session(context, provider, conversationId).gateway.watchConnection()
         }
     }
 }

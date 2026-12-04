@@ -754,6 +754,7 @@ class ChatService(
             var afterCompression = false
             var compressionUseless = false
             var lastCheckpoint = TimeSource.Monotonic.markNow()
+            var hermesTools = emptyList<UIMessagePart.ServerTool>()
             try {
                 while (true) {
                     val replyNodeId = target.nodeId
@@ -795,9 +796,15 @@ class ChatService(
                                 )
                                 // 平时等这一轮结束才落库，中途进程崩溃或被杀时整轮的操作都没了 (#2377)。
                                 // 工具执行完是完整的一步，只在这里存，不会把生成到一半的内容写进库
-                                if (event.message.endsWithExecutedTool() &&
-                                    lastCheckpoint.elapsedNow() >= TurnCheckpointInterval
-                                ) {
+                                val checkpoint = if (isHermes) {
+                                    // 审批可能在第一秒开始等待。工具状态变化时立即保存，包括并行工具的结果。
+                                    val tools = event.message.parts.filterIsInstance<UIMessagePart.ServerTool>()
+                                    (tools != hermesTools).also { hermesTools = tools }
+                                } else {
+                                    event.message.endsWithExecutedTool() &&
+                                        lastCheckpoint.elapsedNow() >= TurnCheckpointInterval
+                                }
+                                if (checkpoint) {
                                     lastCheckpoint = TimeSource.Monotonic.markNow()
                                     saveTurnCheckpoint(session)
                                 }
@@ -1591,5 +1598,8 @@ class ChatService(
 }
 
 // 一批工具按顺序执行，最后一个有了结果就是都执行完了；模型开始回复后末尾是新内容，不再成立
-private fun UIMessage.endsWithExecutedTool(): Boolean =
-    (parts.lastOrNull() as? UIMessagePart.Tool)?.isExecuted == true
+private fun UIMessage.endsWithExecutedTool(): Boolean = when (val part = parts.lastOrNull()) {
+    is UIMessagePart.Tool -> part.isExecuted
+    is UIMessagePart.ServerTool -> part.isFinished
+    else -> false
+}

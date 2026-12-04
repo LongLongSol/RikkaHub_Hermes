@@ -72,7 +72,7 @@ class ChatNotificationManager(
         appScope.launch(Dispatchers.Default) {
             val notified = mutableMapOf<HermesAsk, Int>()
             combine(HermesGateway.pending, isForeground) { requests, foreground ->
-                requests.filter { it.isApproval } to foreground
+                requests.values.filter { it.isApproval } to foreground
             }.collect { (approvals, foreground) ->
                 notified.keys.filter { it !in approvals }.forEach { request ->
                     notified.remove(request)?.let(context::cancelNotification)
@@ -83,7 +83,7 @@ class ChatNotificationManager(
                 for (request in approvals) {
                     if (request in notified) continue
                     val conversationId = Uuid.parse(request.conversationId)
-                    val notificationId = request.id.hashCode()
+                    val notificationId = Triple(request.connectionKey, request.conversationId, request.id).hashCode()
                     val sent = context.sendNotification(CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID, notificationId) {
                         title = "Hermes 需要审批"
                         content = "打开会话查看待审批的动作"
