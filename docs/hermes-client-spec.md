@@ -30,10 +30,14 @@
 
 ## 四、当前进度（持续更新）
 
-- [x] 协议打通：取票 → WS → `session.create` → `prompt.submit` → delta
-- [x] 会话保持：`stored_session_id` + `session.resume` + Mutex 串行（提交 `c3e6ab12`，编译通过，真机未验证）
-- [ ] 原文透传：需要关掉 RikkaHub 的助手预设/时间提醒/上下文注入
-- [ ] 工具卡片 / 推理块 / 审批卡片
-- [ ] 会话列表与多会话
-- [ ] 断线补齐
-- [ ] 真机稳定运行（备机 adb 反复掉线，正在换 applicationId 绕开坏包）
+口径：`[x]` = 模拟器（API 35 / emulator-5580）上已按本合同验收并留证；真机复验单独列在最后一行。
+
+- [x] 协议打通：取票 → WS → `session.create` → `prompt.submit` → delta（`3be99795`、`4950aebd`）
+- [x] 会话保持：`stored_session_id` + `session.resume` + Mutex 串行（`c3e6ab12`）
+- [x] 原文透传：关掉助手预设/时间提醒/上下文注入（`bee267cb`）
+- [x] 工具卡片 / 推理块（`bee267cb`，`748f42fb` 修韧性）
+- [x] 审批 / 澄清 / 中断：四类决定、超时提示、状态机闭环（`c24891c2`、`44bf83b9`、`d2ecb344`）
+- [x] 断线补齐：seq 水位去重、`replay_epoch` 清水位、`open_requests` 补卡、`truncated` 全量 resume（`40412d79`）
+- [ ] 会话列表与多会话（M4b：`session.list` / 切换 / 新建 / 重命名 / 删除）
+- [ ] M5 附件、图片、语音
+- [ ] 真机稳定运行（备机 EUUSKZBAHAIVJNQ8 长期 offline，需插拔 USB 后复验上面各项）
