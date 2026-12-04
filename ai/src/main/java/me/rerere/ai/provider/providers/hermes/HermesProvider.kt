@@ -5,13 +5,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
@@ -25,6 +25,7 @@ import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
 import okio.ByteString.Companion.encodeUtf8
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -62,28 +63,38 @@ class HermesProvider(
             ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.originalUserText ?: it.text }.orEmpty()
         if (prompt.isBlank()) return@flow
 
-        val conversationId = requireNotNull(params.sessionId)
-        val entry = session(context, providerSetting, conversationId)
-        entry.turnMutex.withLock {
-            val gateway = entry.gateway
-            gateway.ensureConnected()
-            val chunks = gateway.submit(prompt)
-            try {
-                coroutineScope {
-                    val reconnect = launch { gateway.watchConnection(retryLimit = 3) }
-                    try {
-                        emitAll(chunks)
-                    } finally {
-                        reconnect.cancelAndJoin()
+        val conversationId = params.sessionId
+        val entry = if (conversationId != null) {
+            session(context, providerSetting, conversationId)
+        } else {
+            CachedSession(
+                HermesGateway(providerSetting.baseUrl, providerSetting.apiKey, UUID.randomUUID().toString(), null) {},
+            )
+        }
+        val gateway = entry.gateway
+        try {
+            entry.turnMutex.withLock {
+                gateway.ensureConnected()
+                val chunks = gateway.submit(prompt)
+                try {
+                    coroutineScope {
+                        val reconnect = launch { gateway.watchConnection(retryLimit = 3) }
+                        try {
+                            emitAll(chunks)
+                        } finally {
+                            reconnect.cancelAndJoin()
+                        }
                     }
+                } catch (e: CancellationException) {
+                    withContext(NonCancellable) { gateway.interrupt() }
+                    throw e
+                } catch (e: Exception) {
+                    gateway.failTurn(e)
+                    throw e
                 }
-            } catch (e: CancellationException) {
-                withContext(NonCancellable) { gateway.interrupt() }
-                throw e
-            } catch (e: Exception) {
-                gateway.failTurn(e)
-                throw e
             }
+        } finally {
+            if (conversationId == null) gateway.close()
         }
     }
 

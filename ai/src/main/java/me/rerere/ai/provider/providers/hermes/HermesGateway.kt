@@ -697,6 +697,14 @@ class HermesGateway(
         }
     }
 
+    internal fun close() {
+        synchronized(stateLock) {
+            val cause = IOException("Hermes 连接已关闭")
+            connection?.disconnect(cause, graceful = true)
+            failTurn(cause)
+        }
+    }
+
     private fun finishTurn(text: String?) {
         val active = turn
         connection?.clearRequests("本轮已结束")
