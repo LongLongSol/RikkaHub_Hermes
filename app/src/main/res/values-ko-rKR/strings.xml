@@ -291,7 +291,9 @@
   <string name="code_block_collapse">접기</string>
   <string name="code_block_copy">코드 복사</string>
   <string name="code_block_expand">펼치기</string>
+  <string name="code_block_fullscreen_preview">전체 화면 미리보기</string>
   <string name="code_block_preview">미리보기</string>
+  <string name="code_block_view_source">소스 코드 보기</string>
   <string name="collapse_translation">번역 접기</string>
   <string name="confirm">확인</string>
   <string name="confirm_delete">삭제 확인</string>
@@ -615,6 +617,8 @@
   <string name="setting_display_page_auto_collapse_thinking_title">사고 자동 접기</string>
   <string name="setting_display_page_auto_play_tts_desc">어시스턴트 메시지 생성 완료 후 TTS 자동 재생</string>
   <string name="setting_display_page_auto_play_tts_title">생성 후 TTS 자동 재생</string>
+  <string name="setting_display_page_auto_preview_svg_desc">응답을 생성하는 동안 SVG 코드 블록을 자동으로 미리 봅니다.</string>
+  <string name="setting_display_page_auto_preview_svg_title">SVG 자동 렌더링 사용</string>
   <string name="setting_display_page_chat_font_family_default">기본</string>
   <string name="setting_display_page_chat_font_family_monospace">고정폭</string>
   <string name="setting_display_page_chat_font_family_serif">명조체</string>
@@ -1936,4 +1940,10 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="setting_display_page_chat_scroll_mode_desc">메시지를 상단에 유지하거나 답변과 함께 스크롤합니다</string>
   <string name="setting_display_page_chat_scroll_mode_pin">내 메시지 고정</string>
   <string name="setting_display_page_chat_scroll_mode_follow">응답 따라가기</string>
+  <string name="setting_display_page_compact_preview_border_title">임베드 테두리 없음 사용</string>
+  <string name="setting_display_page_compact_preview_border_desc">SVG, HTML, Mermaid 미리보기에서 카드 테두리와 헤더를 숨기고 Markdown 표에서 바깥쪽 테두리를 숨깁니다.</string>
+  <string name="assistant_page_local_tools_phone_use_service_stopped">시스템 설정에는 접근성 서비스가 켜져 있다고 표시되지만 시스템에서 서비스를 중지했습니다(일부 휴대전화에서는 최근 앱 목록에서 앱을 밀어서 닫으면 이런 일이 발생합니다). 이 스위치를 껐다 켜서 설정을 연 다음, 설정에서 ‘RikkaHub Phone Use’를 껐다 켜세요. 최근 앱 목록에서 RikkaHub를 잠그고 자동 시작을 허용하면 재발을 방지할 수 있습니다.</string>
+  <string name="assistant_page_local_tools_phone_use_restart_service">접근성 설정에서 ‘RikkaHub Phone Use’를 껐다 켜세요</string>
+  <string name="setting_display_page_auto_preview_html_svg_title">HTML 자동 렌더링 사용</string>
+  <string name="setting_display_page_auto_preview_html_svg_desc">응답을 생성하는 동안 HTML 코드 블록을 자동으로 미리 봅니다.</string>
 </resources>

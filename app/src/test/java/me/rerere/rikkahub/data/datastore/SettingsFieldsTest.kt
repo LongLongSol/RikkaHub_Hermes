@@ -80,6 +80,39 @@ class SettingsFieldsTest {
     }
 
     @Test
+    fun `SVG and HTML auto preview defaults to on in new and existing display settings`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"showLineNumbers":true}""",
+        )
+
+        assertEquals(true, DisplaySetting().autoPreviewSvg)
+        assertEquals(true, DisplaySetting().autoPreviewHtmlSvg)
+        assertEquals(DisplaySetting(showLineNumbers = true), preferences.toSettings().displaySetting)
+    }
+
+    @Test
+    fun `HTML inherits the previous combined preview preference when unset`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"autoPreviewSvg":false}""",
+        )
+
+        val displaySetting = preferences.toSettings().displaySetting
+        assertEquals(false, displaySetting.autoPreviewSvg)
+        assertEquals(false, displaySetting.autoPreviewHtmlSvg)
+    }
+
+    @Test
+    fun `compact preview borders default to on for existing display settings`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.DISPLAY_SETTING to """{"autoPreviewSvg":false}""",
+        )
+
+        assertEquals(true, emptyPreferences().toSettings().displaySetting.enableCompactPreviewBorder)
+        assertEquals(true, preferences.toSettings().displaySetting.enableCompactPreviewBorder)
+        assertEquals(false, preferences.toSettings().displaySetting.autoPreviewSvg)
+    }
+
+    @Test
     fun `unknown reasoning level reads as auto`() {
         val preferences = mutablePreferencesOf(SettingsStore.FAST_MODEL_REASONING_LEVEL to "REMOVED_LEVEL")
 
@@ -117,7 +150,12 @@ private val SAMPLE = Settings(
     themeId = "custom",
     customThemes = listOf(CustomTheme(id = "theme", name = "Theme")),
     developerMode = true,
-    displaySetting = DisplaySetting(userNickname = "me"),
+    displaySetting = DisplaySetting(
+        userNickname = "me",
+        autoPreviewSvg = false,
+        autoPreviewHtmlSvg = true,
+        enableCompactPreviewBorder = false,
+    ),
     networkSetting = NetworkSetting(userAgent = "agent"),
     favoriteModels = listOf(id(30)),
     chatModelId = id(1),

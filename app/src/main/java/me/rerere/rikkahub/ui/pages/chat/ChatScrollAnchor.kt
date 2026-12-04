@@ -103,9 +103,9 @@ class ChatScrollAnchorState(val followReply: Boolean = false) {
     }
 }
 
-/** 加在置顶节点的消息本身上（不含加载行），量出它有多高 */
-internal fun Modifier.chatAnchorMessage(state: ChatScrollAnchorState): Modifier =
-    onSizeChanged { state.anchorMessageHeight = it.height }
+/** 加在每条消息上（不含加载行），量出置顶锚点的消息高度；非锚点消息不回写 */
+internal fun Modifier.chatAnchorMessage(state: ChatScrollAnchorState, nodeId: Uuid): Modifier =
+    onSizeChanged { if (state.nodeId == nodeId) state.anchorMessageHeight = it.height }
 
 private fun MessageNode.isAnchorable(): Boolean {
     val message = currentMessage
@@ -210,9 +210,9 @@ private data class AnchorLayout(
 )
 
 /** 最后一条消息至少有 [minHeight] 高，多出来的空白在消息下方 */
-internal fun Modifier.chatAnchorMinHeight(minHeight: IntState): Modifier = layout { measurable, constraints ->
+internal fun Modifier.chatAnchorMinHeight(minHeight: () -> Int): Modifier = layout { measurable, constraints ->
     val placeable = measurable.measure(constraints)
-    val height = maxOf(placeable.height, minHeight.intValue).coerceIn(constraints.minHeight, constraints.maxHeight)
+    val height = maxOf(placeable.height, minHeight()).coerceIn(constraints.minHeight, constraints.maxHeight)
     layout(placeable.width, height) { placeable.place(0, 0) }
 }
 

@@ -173,6 +173,10 @@ data class DisplaySetting(
     val codeBlockAutoWrap: Boolean = false,
     val codeBlockAutoCollapse: Boolean = false,
     val showLineNumbers: Boolean = false,
+    val autoPreviewSvg: Boolean = true,
+    // Older settings used autoPreviewSvg for both languages.
+    val autoPreviewHtmlSvg: Boolean = autoPreviewSvg,
+    val enableCompactPreviewBorder: Boolean = true,
     val ttsOnlyReadQuoted: Boolean = false,
     val ttsOnlyReadOutsideBrackets: Boolean = false,
     val autoPlayTTSAfterGeneration: Boolean = false,

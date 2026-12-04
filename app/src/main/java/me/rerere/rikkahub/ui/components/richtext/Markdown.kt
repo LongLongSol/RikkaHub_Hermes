@@ -1,29 +1,20 @@
 package me.rerere.rikkahub.ui.components.richtext
 
-import android.content.ClipData
 import android.graphics.Canvas
 import android.graphics.Paint
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -32,17 +23,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -51,21 +37,13 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
-import kotlinx.coroutines.launch
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Copy01
-import me.rerere.hugeicons.stroke.Download04
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
-import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.bettertext.latex.LatexInline
 import me.rerere.bettertext.markdown.InlineDecoration
-import me.rerere.bettertext.markdown.MarkdownBlock
 import me.rerere.bettertext.markdown.MarkdownComponents
 import me.rerere.bettertext.markdown.MarkdownInline
 import me.rerere.bettertext.markdown.plainText
@@ -76,7 +54,6 @@ import me.rerere.bettertext.text.InlineAlign
 import me.rerere.bettertext.text.InlineMetrics
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
-import kotlin.time.Clock
 
 @Preview(showBackground = true)
 @Composable
@@ -143,8 +120,10 @@ fun MarkdownBlock(
     streaming: Boolean = false,
     onClickCitation: (String) -> Unit = {}
 ) {
-    val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
-    val enableQuoteHighlight = LocalSettings.current.displaySetting.enableQuoteHighlight
+    val displaySetting = LocalSettings.current.displaySetting
+    val enableLatexRendering = displaySetting.enableLatexRendering
+    val enableQuoteHighlight = displaySetting.enableQuoteHighlight
+    val compactPreviewBorder = displaySetting.enableCompactPreviewBorder
     val fontSize = LocalTextStyle.current.merge(style).fontSize
     val density = LocalDensity.current
     val quoteColor = MaterialTheme.colorScheme.tertiary
@@ -162,7 +141,8 @@ fun MarkdownBlock(
     }
 
     val currentOnClickCitation by rememberUpdatedState(onClickCitation)
-    val components = remember(enableLatexRendering) {
+    val currentStreaming by rememberUpdatedState(streaming)
+    val components = remember(enableLatexRendering, compactPreviewBorder) {
         MarkdownComponents(
             codeBlock = { block ->
                 HighlightCodeBlock(
@@ -170,6 +150,7 @@ fun MarkdownBlock(
                     language = block.language ?: "plaintext",
                     modifier = Modifier.fillMaxWidth(),
                     completeCodeBlock = block.closed,
+                    isStreaming = !block.closed && currentStreaming,
                 )
             },
             image = { image, _ ->
@@ -188,7 +169,13 @@ fun MarkdownBlock(
             } else {
                 null
             },
-            table = { table -> TableCard(table) },
+            table = { table ->
+                if (compactPreviewBorder) {
+                    MaterialMarkdownDefaults.Table(table = table, outerBorder = null)
+                } else {
+                    MaterialMarkdownDefaults.Table(table = table)
+                }
+            },
             details = MaterialMarkdownDefaults.components.details,
             inlineMath = if (enableLatexRendering) {
                 { formula -> LatexInline.cached(formula, context) }
@@ -198,9 +185,13 @@ fun MarkdownBlock(
             inlineLink = { link -> citationWidget(link) { currentOnClickCitation(it) } },
             inlineCodePrefix = { code -> parseColorCode(code)?.let(::ColorSwatch) },
             textDecorations = { text ->
-                TEXT_COLOR.findAll(text).mapNotNull { match ->
-                    parseColorCode(match.value)?.let { InlineDecoration(match.range.first, ColorSwatch(it)) }
-                }.toList()
+                if ('#' in text || "rgb" in text) {
+                    TEXT_COLOR.findAll(text).mapNotNull { match ->
+                        parseColorCode(match.value)?.let { InlineDecoration(match.range.first, ColorSwatch(it)) }
+                    }.toList()
+                } else {
+                    emptyList()
+                }
             },
         )
     }
@@ -331,117 +322,4 @@ private fun parseColorCode(code: String): Color? {
         return Color(red = r, green = g, blue = b, alpha = (alpha * 255).roundToInt())
     }
     return null
-}
-
-// 表格卡片（工具栏 + 表格）
-@Composable
-private fun TableCard(table: MarkdownBlock.Table) {
-    val clipboardManager = LocalClipboard.current
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-
-    val tableCsv = remember(table) { buildTableCsv(table) }
-    // HTML 写出的表格没有 Markdown 源码，复制时退回到 CSV
-    val tableText = table.source ?: tableCsv
-
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        uri?.let {
-            scope.launch {
-                try {
-                    context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(tableCsv.toByteArray())
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .clip(MaterialTheme.shapes.large)
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "表格",
-                fontSize = 12.sp,
-                lineHeight = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.weight(1f))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val iconSize = 16.dp
-                val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-
-                Icon(
-                    imageVector = HugeIcons.Copy01,
-                    contentDescription = "Copy",
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            scope.launch {
-                                clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("table", tableText)))
-                            }
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
-
-                Icon(
-                    imageVector = HugeIcons.Download04,
-                    contentDescription = "Download",
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            createDocumentLauncher.launch(
-                                "table_${
-                                    Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                                }.csv"
-                            )
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
-            }
-        }
-        MaterialMarkdownDefaults.Table(
-            table = table,
-            outerBorder = null,
-            shape = RectangleShape,
-        )
-    }
-}
-
-// 构建CSV内容，对包含逗号/引号/换行的字段进行转义
-private fun buildTableCsv(table: MarkdownBlock.Table): String {
-    fun escape(field: String): String {
-        return if (field.any { it == ',' || it == '"' || it == '\n' }) {
-            "\"${field.replace("\"", "\"\"")}\""
-        } else {
-            field
-        }
-    }
-    return buildString {
-        appendLine(table.header.joinToString(",") { escape(it.content.plainText()) })
-        table.rows.forEach { row ->
-            appendLine(row.joinToString(",") { escape(it.content.plainText()) })
-        }
-    }
 }

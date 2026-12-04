@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
@@ -81,38 +83,47 @@ private class ReasoningState(
 
 @Composable
 private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<ReasoningState, Boolean> {
-    val settings = LocalSettings.current
+    val settings = LocalSettings.current.displaySetting
     val loading = reasoning.finishedAt == null
     val scrollState = rememberScrollState()
 
-    val state = remember(reasoning.createdAt) {
+    val state = remember(reasoning.createdAt, scrollState) {
         ReasoningState(
             scrollState = scrollState,
-            initialDuration = reasoning.finishedAt?.let { it - reasoning.createdAt }
-                ?: (Clock.System.now() - reasoning.createdAt)
+            initialDuration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt,
         )
     }
 
-    LaunchedEffect(reasoning.reasoning, loading) {
+    LaunchedEffect(state, loading, settings.showThinkingContent, settings.autoCloseThinking) {
         if (loading) {
-            if (!state.expandState.expanded && settings.displaySetting.showThinkingContent)
+            if (!state.expandState.expanded && settings.showThinkingContent) {
                 state.expandState = ReasoningCardState.Preview
-            scrollState.animateScrollTo(scrollState.maxValue)
-        } else {
-            if (state.expandState.expanded) {
-                state.expandState = if (settings.displaySetting.autoCloseThinking)
-                    ReasoningCardState.Collapsed
-                else
-                    ReasoningCardState.Expanded
+            }
+        } else if (state.expandState.expanded) {
+            state.expandState = if (settings.autoCloseThinking) {
+                ReasoningCardState.Collapsed
+            } else {
+                ReasoningCardState.Expanded
             }
         }
     }
 
-    LaunchedEffect(loading) {
-        if (loading) {
+    if (loading && state.expandState == ReasoningCardState.Preview) {
+        LaunchedEffect(scrollState) {
+            snapshotFlow { scrollState.maxValue }.collectLatest { maxValue ->
+                if (maxValue != Int.MAX_VALUE) scrollState.animateScrollTo(maxValue)
+            }
+        }
+    }
+
+    LaunchedEffect(state, reasoning.createdAt, reasoning.finishedAt) {
+        val finishedAt = reasoning.finishedAt
+        if (finishedAt != null) {
+            state.duration = finishedAt - reasoning.createdAt
+        } else {
             while (isActive) {
-                state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
-                delay(50)
+                state.duration = Clock.System.now() - reasoning.createdAt
+                delay(100)
             }
         }
     }
@@ -145,13 +156,14 @@ private fun ReasoningContent(
                     contentModifier
                         .graphicsLayer { alpha = 0.99f }
                         .drawWithCache {
+                            val fadeFraction = (fadeHeight / size.height.coerceAtLeast(1f)).coerceIn(0f, 0.5f)
                             val brush = Brush.verticalGradient(
                                 startY = 0f,
                                 endY = size.height,
                                 colorStops = arrayOf(
                                     0.0f to Color.Transparent,
-                                    (fadeHeight / size.height) to Color.Black,
-                                    (1 - fadeHeight / size.height) to Color.Black,
+                                    fadeFraction to Color.Black,
+                                    (1 - fadeFraction) to Color.Black,
                                     1.0f to Color.Transparent
                                 )
                             )
@@ -171,21 +183,21 @@ private fun ReasoningContent(
                 }
             }
     ) {
-        val reasoningContent = @Composable {
-            MarkdownBlock(
-                content = reasoning.reasoning.replaceRegexes(
-                    assistant = assistant,
-                    scope = AssistantAffectScope.ASSISTANT,
-                    visual = true,
-                ),
-                style = reasoningTextStyle,
-                streaming = loading,
-                modifier = Modifier.fillMaxSize(),
+        val content = remember(reasoning.reasoning, assistant) {
+            reasoning.reasoning.replaceRegexes(
+                assistant = assistant,
+                scope = AssistantAffectScope.ASSISTANT,
+                visual = true,
             )
         }
         // Markdown 由 BetterText 渲染，要用它自己的选择容器；生成中也可以选择
         SelectableContent {
-            reasoningContent()
+            MarkdownBlock(
+                content = content,
+                style = reasoningTextStyle,
+                streaming = loading,
+                modifier = Modifier.fillMaxSize(),
+            )
         }
     }
 }
@@ -199,8 +211,12 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     collapsedAdaptiveWidth: Boolean = false,
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
-    val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
-    val showThinkingTitle = loading && thinkingTitle != null
+    val thinkingTitle = if (loading) {
+        remember(reasoning.reasoning) { reasoning.reasoning.extractThinkingTitle() }
+    } else {
+        null
+    }
+    val showThinkingTitle = thinkingTitle != null
     val chatFontFamily = LocalTextStyle.current.fontFamily
 
     ControlledChainOfThoughtStep(
@@ -215,8 +231,8 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
             )
         },
         label = {
-            if (showThinkingTitle) {
-                ReasoningTitle(title = thinkingTitle!!)
+            if (thinkingTitle != null) {
+                ReasoningTitle(title = thinkingTitle)
             } else {
                 Text(
                     text = stringResource(

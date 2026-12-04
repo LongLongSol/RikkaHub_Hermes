@@ -222,6 +222,24 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_display_page_enable_latex_rendering_title)) },
                     )
                     switchItem(
+                        checked = displaySetting.autoPreviewSvg,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoPreviewSvg = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_preview_svg_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_preview_svg_title)) },
+                    )
+                    switchItem(
+                        checked = displaySetting.autoPreviewHtmlSvg,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoPreviewHtmlSvg = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_preview_html_svg_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_preview_html_svg_title)) },
+                    )
+                    switchItem(
+                        checked = displaySetting.enableCompactPreviewBorder,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableCompactPreviewBorder = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_compact_preview_border_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_compact_preview_border_title)) },
+                    )
+                    switchItem(
                         checked = displaySetting.enableQuoteHighlight,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableQuoteHighlight = it)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_quote_highlight_desc)) },
