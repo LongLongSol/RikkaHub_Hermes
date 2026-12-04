@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -121,16 +122,29 @@ private class MyWebViewClient(private val state: WebViewState) : WebViewClient()
     }
 }
 
-private class WebViewHost(context: Context, child: ComposeWebView) : FrameLayout(context) {
+private class WebViewHost(
+    context: Context,
+    child: ComposeWebView,
+    viewport: WebViewViewport?,
+) : FrameLayout(context) {
     val webView: ComposeWebView?
-        get() = getChildAt(0) as? ComposeWebView
+        get() = when (val content = getChildAt(0)) {
+            is ViewportSoftwareLayer -> content.webView as? ComposeWebView
+            else -> content as? ComposeWebView
+        }
 
     init {
-        addView(child, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // Inline previews request software rendering in onCreated on Android 12 and 12L.
+        val content = if (viewport != null && child.layerType == View.LAYER_TYPE_SOFTWARE) {
+            ViewportSoftwareLayer(context, child, viewport::clip).also { viewport.layer = it }
+        } else {
+            child
+        }
+        addView(content, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 }
 
-private class ComposeWebView(context: Context) : WebView(context) {
+private class ComposeWebView(context: Context) : ViewportSoftwareLayer.ContentView(context) {
     @Volatile
     var isReleased: Boolean = false
         private set
@@ -176,30 +190,43 @@ private class ComposeWebView(context: Context) : WebView(context) {
     fun release(rendererGone: Boolean = false) {
         if (isReleased) return
         isReleased = true
-        visibility = View.GONE
-        isFocusable = false
-        clearFocus()
-        setOnTouchListener(null)
+        try {
+            (parent as? ViewportSoftwareLayer)?.clearViewport()
+            visibility = View.GONE
+            isFocusable = false
+            clearFocus()
+            setOnTouchListener(null)
 
-        if (!rendererGone) {
-            webViewClient = releasedWebViewClient
-            stopLoading()
-            onPause()
-            registeredInterfaces.keys.forEach(::removeJavascriptInterface)
-            webChromeClient = null
+            if (!rendererGone) {
+                webViewClient = releasedWebViewClient
+                stopLoading()
+                onPause()
+                registeredInterfaces.keys.forEach(::removeJavascriptInterface)
+                webChromeClient = null
+            }
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "WebView cleanup failed before removal", error)
+        } finally {
+            // Always queue destruction once, even if WebView cleanup fails.
+            scheduleDestruction()
+            registeredInterfaces = emptyMap()
+            boundState?.takeIf { it.webView === this }?.let { state ->
+                state.isLoading = false
+                state.loadingProgress = 0f
+            }
+            detachState()
+            loadedContent = null
+            tag = null
         }
-        registeredInterfaces = emptyMap()
-        boundState?.takeIf { it.webView === this }?.let { state ->
-            state.isLoading = false
-            state.loadingProgress = 0f
-        }
-        detachState()
-        loadedContent = null
-        tag = null
+    }
 
+    private fun scheduleDestruction() {
         // Remove only our child, outside the current Compose layout or WebView callback.
         mainHandler.post {
-            (parent as? WebViewHost)?.removeView(this)
+            when (val host = parent) {
+                is ViewportSoftwareLayer -> host.removeView(this)
+                is WebViewHost -> host.removeView(this)
+            }
             Choreographer.getInstance().postFrameCallback {
                 // The frame callback runs before traversal. Post back after the frame.
                 mainHandler.post {
@@ -227,19 +254,32 @@ fun WebView(
     showLoadingIndicator: Boolean = true,
     onUpdated: (WebView) -> Unit = {},
 ) {
+    val viewport = if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
+        remember { WebViewViewport() }
+    } else {
+        null
+    }
     Box(modifier = modifier) {
         AndroidView(
             factory = { context ->
-                val webView = ComposeWebView(context).apply {
-                    webViewClient = releasedWebViewClient
-                    onCreated(this)
-                }
-                WebViewHost(context, webView).apply {
-                    layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+                val webView = ComposeWebView(context)
+                try {
+                    webView.webViewClient = releasedWebViewClient
+                    onCreated(webView)
+                    WebViewHost(context, webView, viewport).apply {
+                        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+                    }
+                } catch (error: RuntimeException) {
+                    viewport?.layer = null
+                    webView.release()
+                    throw error
                 }
             },
-            modifier = Modifier.fillMaxWidth(),
-            onRelease = { it.webView?.release() },
+            modifier = Modifier.fillMaxWidth().then(viewport?.modifier ?: Modifier),
+            onRelease = {
+                viewport?.layer = null
+                it.webView?.release()
+            },
             update = { host ->
                 val webView = host.webView ?: return@AndroidView
                 if (webView.isReleased) return@AndroidView
