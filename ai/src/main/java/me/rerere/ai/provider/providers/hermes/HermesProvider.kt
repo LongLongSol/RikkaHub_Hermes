@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
+import android.content.SharedPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -117,6 +118,25 @@ class HermesProvider(
         private fun preferences(context: Context) =
             context.applicationContext.getSharedPreferences("hermes_sessions", Context.MODE_PRIVATE)
 
+        private fun loadReplayState(storage: SharedPreferences, key: String): HermesReplayState =
+            HermesReplayState(
+                lastSeenSeq = storage.getLong("$key:seq", 0L).coerceAtLeast(0L),
+                replayEpoch = storage.getString("$key:epoch", null)?.takeIf { it.isNotBlank() },
+                runtimeSessionId = storage.getString("$key:rt", null)?.takeIf { it.isNotBlank() },
+            )
+
+        private fun persistReplayState(storage: SharedPreferences, key: String, state: HermesReplayState) {
+            val editor = storage.edit()
+            if (state.lastSeenSeq > 0L) editor.putLong("$key:seq", state.lastSeenSeq) else editor.remove("$key:seq")
+            if (state.replayEpoch != null) editor.putString("$key:epoch", state.replayEpoch) else editor.remove("$key:epoch")
+            if (state.runtimeSessionId != null) {
+                editor.putString("$key:rt", state.runtimeSessionId)
+            } else {
+                editor.remove("$key:rt")
+            }
+            editor.apply()
+        }
+
         private fun session(context: Context, provider: ProviderSetting.Hermes, conversationId: String): CachedSession {
             val key = persistenceKey(provider, conversationId)
             return sessions.computeIfAbsent(key) {
@@ -126,9 +146,18 @@ class HermesProvider(
                     token = provider.apiKey,
                     conversationId = conversationId,
                     initialStoredId = storage.getString(key, null),
+                    initialReplayState = loadReplayState(storage, key),
+                    saveReplayState = { state -> persistReplayState(storage, key, state) },
                 ) { id ->
                     val editor = storage.edit()
-                    if (id == null) editor.remove(key) else editor.putString(key, id)
+                    if (id == null) {
+                        editor.remove(key)
+                        editor.remove("$key:seq")
+                        editor.remove("$key:epoch")
+                        editor.remove("$key:rt")
+                    } else {
+                        editor.putString(key, id)
+                    }
                     if (!editor.commit()) throw IOException("无法保存 Hermes 会话 ID")
                     sessionVersion.update { it + 1L }
                 }
@@ -195,6 +224,7 @@ class HermesProvider(
             context: Context,
             provider: ProviderSetting.Hermes,
             conversationId: String,
+            onTranscriptSnapshot: ((HermesTranscriptSnapshot) -> Unit)? = null,
             onResumedTurn: (HermesGateway.ResumedTurn) -> Unit = {},
         ) {
             val key = persistenceKey(provider, conversationId)
@@ -203,7 +233,7 @@ class HermesProvider(
             val entry = session(context, provider, conversationId)
             coroutineScope {
                 val collector = launch(start = CoroutineStart.UNDISPATCHED) {
-                    entry.gateway.collectResumedTurns { resumed ->
+                    entry.gateway.collectResumedTurns(onTranscriptSnapshot = onTranscriptSnapshot) { resumed ->
                         onResumedTurn(wrapResumedTurn(entry, resumed))
                     }
                 }

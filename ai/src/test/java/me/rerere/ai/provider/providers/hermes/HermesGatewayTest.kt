@@ -119,6 +119,7 @@ class HermesGatewayTest {
                 put("stored_session_id", "stored-1")
                 put("running", false)
             })
+            ws1.replyEmptyEventsSince()
             val pendingReq = ws1.awaitClientMethod("approval.pending")
             ws1.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
 
@@ -152,6 +153,7 @@ class HermesGatewayTest {
                 put("stored_session_id", "stored-1")
                 put("running", false)
             })
+            ws2.replyEmptyEventsSince()
             val pending2 = ws2.awaitClientMethod("approval.pending")
             ws2.replyResult(pending2.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
             assertTrue("Recovery watcher must still be active after reconnect", watcher.isActive)
@@ -225,6 +227,7 @@ class HermesGatewayTest {
                 put("execution_generation", 7)
                 put("running", false)
             })
+            ws.replyEmptyEventsSince()
             val pendingReq = ws.awaitClientMethod("approval.pending")
             ws.replyResult(pendingReq.id, buildJsonObject {
                 put("approvals", JsonArray(listOf(
@@ -276,6 +279,7 @@ class HermesGatewayTest {
                 put("stored_session_id", "stored-1")
                 put("running", false)
             })
+            ws1.replyEmptyEventsSince()
             val pending1 = ws1.awaitClientMethod("approval.pending")
             ws1.replyResult(pending1.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
             delay(100L)
@@ -292,6 +296,7 @@ class HermesGatewayTest {
                 put("stored_session_id", "stored-1")
                 put("running", false)
             })
+            ws2.replyEmptyEventsSince()
             val pending2 = ws2.awaitClientMethod("approval.pending")
             ws2.replyResult(pending2.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
             delay(100L)
@@ -347,6 +352,7 @@ class HermesGatewayTest {
                     },
                 )))
             })
+            ws2.replyEmptyEventsSince()
             val pendingReq = ws2.awaitClientMethod("approval.pending")
             ws2.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
 
@@ -382,6 +388,7 @@ class HermesGatewayTest {
                 put("execution_generation", 2)
                 put("running", false)
             })
+            ws.replyEmptyEventsSince()
             val pendingReq = ws.awaitClientMethod("approval.pending")
             ws.replyResult(pendingReq.id, buildJsonObject {
                 put("approvals", JsonArray(listOf(
@@ -675,6 +682,7 @@ class HermesGatewayTest {
                     },
                 )))
             })
+            ws.replyEmptyEventsSince()
             val pendingReq = ws.awaitClientMethod("approval.pending")
             ws.replyResult(pendingReq.id, buildJsonObject {
                 put("approvals", JsonArray(listOf(
@@ -742,7 +750,540 @@ class HermesGatewayTest {
         }
     }
 
+    @Test
+    fun `M4a seq dedup drops duplicate frames and replays mid-turn deltas into same turn without splitting`() = runBlocking {
+        val harness = FakeHermesServer()
+        val replayHistory = CopyOnWriteArrayList<HermesReplayState>()
+        val gateway = harness.newGateway(
+            initialStoredId = null,
+            saveReplayState = { replayHistory.add(it) },
+        )
+        val unexpectedResumed = AtomicInteger(0)
+        try {
+            val collector = launch(Dispatchers.Default) {
+                gateway.collectResumedTurns { unexpectedResumed.incrementAndGet() }
+            }
+            val watcher = launch(Dispatchers.Default) { gateway.watchConnection() }
+            val ws1 = harness.awaitSocket(0)
+            ws1.emitGatewayReady(replayEpoch = "ep-1")
+            ws1.awaitClientMethod("client.capabilities")
+            val createReq = ws1.awaitClientMethod("session.create")
+            ws1.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-1")
+            })
+            gateway.ensureConnected()
+
+            val chunksDeferred = async(Dispatchers.Default) { gateway.submit("stream").toList() }
+            val submitReq = ws1.awaitClientMethod("prompt.submit")
+            ws1.replyResult(submitReq.id, buildJsonObject {})
+
+            ws1.emitEvent("turn.start", "rt-1", buildJsonObject {}, seq = 1L)
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "A") }, seq = 2L)
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "B") }, seq = 3L)
+            // Duplicate and out-of-order lower seq frames must be dropped; watermark must stay monotonic.
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "B") }, seq = 3L)
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "A") }, seq = 2L)
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "C") }, seq = 4L)
+            assertEquals(HermesReplayState(4L, "ep-1", "rt-1"), gateway.currentReplayState())
+
+            // Mid-turn disconnect; watchConnection reconnects and replays missing seq 5..10.
+            ws1.fail(IOException("mid-turn drop"))
+            val ws2 = harness.awaitSocket(1)
+            ws2.emitGatewayReady(replayEpoch = "ep-1")
+            ws2.awaitClientMethod("client.capabilities")
+            val resumeReq = ws2.awaitClientMethod("session.resume")
+            assertEquals(true, (resumeReq.params["omit_messages"] as? JsonPrimitive)?.booleanOrNull)
+            assertEquals(true, (resumeReq.params["defer_history"] as? JsonPrimitive)?.booleanOrNull)
+            ws2.replyResult(resumeReq.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-1")
+                put("running", true)
+            })
+
+            val sinceReq = ws2.awaitClientMethod("session.events.since")
+            assertEquals("rt-1", sinceReq.params.string("session_id"))
+            assertEquals(4L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+
+            // Live frames racing the events.since reply must park and dedup after replay.
+            ws2.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "I") }, seq = 10L)
+            ws2.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "J") }, seq = 11L)
+
+            ws2.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(listOf(
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "C") }, seq = 4L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "D") }, seq = 5L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "E") }, seq = 6L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "F") }, seq = 7L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "G") }, seq = 8L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "H") }, seq = 9L),
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "I") }, seq = 10L),
+                )))
+                put("latest_seq", 10L)
+                put("truncated", false)
+                put("count", 7)
+                put("epoch", "ep-1")
+                put("open_requests", JsonArray(emptyList()))
+            })
+            val pendingReq = ws2.awaitClientMethod("approval.pending")
+            ws2.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+
+            ws2.emitEvent("turn.end", "rt-1", buildJsonObject {}, seq = 12L)
+            // Late frame arriving after turn.end must NOT resurrect the finished turn.
+            ws2.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "LATE") }, seq = 13L)
+
+            val chunks = withTimeout(2_000L) { chunksDeferred.await() }
+            val deltas = chunks.filterIsInstance<StreamChunk.TextDelta>()
+            assertEquals("ABCDEFGHIJ", deltas.joinToString("") { it.text })
+            assertEquals("All replayed + live deltas must share one text segment", 1, deltas.map { it.id }.distinct().size)
+            delay(50L)
+            assertEquals("Late frame after turn.end must not resurrect a turn", 0, unexpectedResumed.get())
+            // Verify watermark persisted monotonically without ever decreasing.
+            val seqs = replayHistory.map { it.lastSeenSeq }
+            assertEquals(seqs.sorted(), seqs)
+            assertEquals(13L, gateway.currentReplayState().lastSeenSeq)
+
+            watcher.cancelAndJoin()
+            collector.cancelAndJoin()
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M4a replay_epoch change resets persisted watermark and accepts seq starting from 1`() = runBlocking {
+        val harness = FakeHermesServer()
+        val persisted = CopyOnWriteArrayList<HermesReplayState>()
+        val gateway = harness.newGateway(
+            initialStoredId = "stored-ep",
+            initialReplayState = HermesReplayState(
+                lastSeenSeq = 42L,
+                replayEpoch = "epoch-old",
+                runtimeSessionId = "rt-old",
+            ),
+            saveReplayState = { persisted.add(it) },
+        )
+        try {
+            val connectJob = launch(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady(replayEpoch = "epoch-new")
+            ws.awaitClientMethod("client.capabilities")
+            val resumeReq = ws.awaitClientMethod("session.resume")
+            ws.replyResult(resumeReq.id, buildJsonObject {
+                put("session_id", "rt-new")
+                put("stored_session_id", "stored-ep")
+                put("running", false)
+            })
+            val sinceReq = ws.awaitClientMethod("session.events.since")
+            assertEquals(0L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+            assertTrue(
+                "Expected cleared watermark (0, epoch-new) persisted before events.since",
+                persisted.any { it.lastSeenSeq == 0L && it.replayEpoch == "epoch-new" },
+            )
+            ws.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(emptyList()))
+                put("latest_seq", 0L)
+                put("truncated", false)
+                put("count", 0)
+                put("epoch", "epoch-new")
+                put("open_requests", JsonArray(emptyList()))
+            })
+            val pendingReq = ws.awaitClientMethod("approval.pending")
+            ws.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            withTimeout(2_000L) { connectJob.join() }
+
+            val chunksDeferred = async(Dispatchers.Default) { gateway.submit("after restart").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+            ws.emitEvent("message.delta", "rt-new", buildJsonObject { put("text", "fresh") }, seq = 1L)
+            ws.emitEvent("turn.end", "rt-new", buildJsonObject {}, seq = 2L)
+
+            val chunks = withTimeout(2_000L) { chunksDeferred.await() }
+            assertEquals("fresh", chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+            assertEquals(HermesReplayState(2L, "epoch-new", "rt-new"), gateway.currentReplayState())
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M4a events since open_requests restores pending approval and clarify cards with id deduplication`() = runBlocking {
+        val harness = FakeHermesServer()
+        val conversationId = UUID.randomUUID().toString()
+        val gateway = harness.newGateway(
+            conversationId = conversationId,
+            initialStoredId = "stored-open",
+            initialReplayState = HermesReplayState(lastSeenSeq = 5L, replayEpoch = "ep-open", runtimeSessionId = "rt-open"),
+        )
+        try {
+            val connectJob = launch(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady(replayEpoch = "ep-open")
+            ws.awaitClientMethod("client.capabilities")
+            val resumeReq = ws.awaitClientMethod("session.resume")
+            ws.replyResult(resumeReq.id, buildJsonObject {
+                put("session_id", "rt-open")
+                put("stored_session_id", "stored-open")
+                put("running", true)
+                put("open_requests", JsonArray(listOf(
+                    buildJsonObject {
+                        put("id", "srq-1")
+                        put("method", "approval")
+                        put("params", buildJsonObject {
+                            put("session_id", "rt-open")
+                            put("prompt_id", "prm-1")
+                            put("command", "ls -la")
+                        })
+                    },
+                )))
+            })
+            val sinceReq = ws.awaitClientMethod("session.events.since")
+            assertEquals(5L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+            ws.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(listOf(
+                    replayEvent("message.delta", "rt-open", buildJsonObject { put("text", "checking") }, seq = 6L),
+                )))
+                put("latest_seq", 6L)
+                put("truncated", false)
+                put("count", 1)
+                put("epoch", "ep-open")
+                put("open_requests", JsonArray(listOf(
+                    // Duplicate of srq-1 already returned by session.resume.
+                    buildJsonObject {
+                        put("id", "srq-1")
+                        put("method", "approval")
+                        put("params", buildJsonObject {
+                            put("session_id", "rt-open")
+                            put("prompt_id", "prm-1")
+                            put("command", "ls -la")
+                        })
+                    },
+                    // New clarify card only present in events.since open_requests.
+                    buildJsonObject {
+                        put("id", "srq-2")
+                        put("method", "clarify")
+                        put("params", buildJsonObject {
+                            put("session_id", "rt-open")
+                            put("questions", JsonArray(listOf(
+                                buildJsonObject {
+                                    put("qid", "q1")
+                                    put("question", "Continue?")
+                                },
+                            )))
+                        })
+                    },
+                )))
+            })
+            val pendingReq = ws.awaitClientMethod("approval.pending")
+            // Also duplicates srq-1 via prompt_id alias.
+            ws.replyResult(pendingReq.id, buildJsonObject {
+                put("approvals", JsonArray(listOf(
+                    buildJsonObject {
+                        put("prompt_id", "prm-1")
+                        put("request_id", "srq-1")
+                        put("command", "ls -la")
+                    },
+                )))
+            })
+            withTimeout(2_000L) { connectJob.join() }
+
+            val pendingForChat = HermesGateway.pending.value.values.filter { it.conversationId == conversationId }
+            assertEquals("Expected exactly 2 deduplicated cards (srq-1 approval + srq-2 clarify)", 2, pendingForChat.size)
+            assertTrue(pendingForChat.any { it.id == JsonPrimitive("srq-1") && it.isApproval })
+            assertTrue(pendingForChat.any { it.id == JsonPrimitive("srq-2") && !it.isApproval })
+            assertEquals(6L, gateway.currentReplayState().lastSeenSeq)
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M4a truncated replay triggers full session resume rebuild without duplicate output and next turn works`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway(initialStoredId = null)
+        try {
+            val watcher = launch(Dispatchers.Default) { gateway.watchConnection() }
+            val ws1 = harness.awaitSocket(0)
+            ws1.emitGatewayReady(replayEpoch = "ep-trunc")
+            ws1.awaitClientMethod("client.capabilities")
+            val createReq = ws1.awaitClientMethod("session.create")
+            ws1.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-trunc")
+            })
+            gateway.ensureConnected()
+
+            val turn1Deferred = async(Dispatchers.Default) { gateway.submit("say hello").toList() }
+            val submit1 = ws1.awaitClientMethod("prompt.submit")
+            ws1.replyResult(submit1.id, buildJsonObject {})
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "Hel") }, seq = 1L)
+            ws1.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "lo") }, seq = 2L)
+
+            // Drop mid-turn and simulate replay ring truncation.
+            ws1.fail(IOException("long outage"))
+            val ws2 = harness.awaitSocket(1)
+            ws2.emitGatewayReady(replayEpoch = "ep-trunc")
+            ws2.awaitClientMethod("client.capabilities")
+            val resume1 = ws2.awaitClientMethod("session.resume")
+            assertEquals(true, (resume1.params["omit_messages"] as? JsonPrimitive)?.booleanOrNull)
+            assertEquals(true, (resume1.params["defer_history"] as? JsonPrimitive)?.booleanOrNull)
+            ws2.replyResult(resume1.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-trunc")
+                put("running", false)
+            })
+            val sinceReq = ws2.awaitClientMethod("session.events.since")
+            assertEquals(2L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+            ws2.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(listOf(
+                    replayEvent("message.delta", "rt-1", buildJsonObject { put("text", "TRUNCATED_TAIL") }, seq = 599L),
+                )))
+                put("latest_seq", 600L)
+                put("truncated", true)
+                put("count", 1)
+                put("epoch", "ep-trunc")
+                put("open_requests", JsonArray(emptyList()))
+            })
+
+            // Gateway must request full session.resume WITHOUT omit_messages / defer_history.
+            val fullResume = ws2.awaitClientMethod("session.resume")
+            assertNull("Full resume must omit omit_messages", fullResume.params["omit_messages"])
+            assertNull("Full resume must omit defer_history", fullResume.params["defer_history"])
+            assertEquals("stored-trunc", fullResume.params.string("session_id"))
+            ws2.replyResult(fullResume.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-trunc")
+                put("running", false)
+                put("messages", JsonArray(listOf(
+                    buildJsonObject {
+                        put("role", "user")
+                        put("content", "say hello")
+                    },
+                    buildJsonObject {
+                        put("role", "assistant")
+                        put("content", "Hello world")
+                    },
+                )))
+            })
+            val pendingReq = ws2.awaitClientMethod("approval.pending")
+            ws2.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+
+            val turn1Chunks = withTimeout(2_000L) { turn1Deferred.await() }
+            val turn1Text = turn1Chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+            assertEquals("Hello world", turn1Text)
+            assertEquals(600L, gateway.currentReplayState().lastSeenSeq)
+
+            // Subsequent turn after truncated rebuild must work normally.
+            val turn2Deferred = async(Dispatchers.Default) { gateway.submit("next").toList() }
+            val submit2 = ws2.awaitClientMethod("prompt.submit")
+            ws2.replyResult(submit2.id, buildJsonObject {})
+            ws2.emitEvent("message.delta", "rt-1", buildJsonObject { put("text", "second reply") }, seq = 601L)
+            ws2.emitEvent("turn.end", "rt-1", buildJsonObject {}, seq = 602L)
+
+            val turn2Chunks = withTimeout(2_000L) { turn2Deferred.await() }
+            assertEquals("second reply", turn2Chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+            assertEquals(602L, gateway.currentReplayState().lastSeenSeq)
+
+            watcher.cancelAndJoin()
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M4a truncated idle reconnect emits transcript snapshot once without spurious resumed turn`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway(
+            initialStoredId = "stored-idle-trunc",
+            initialReplayState = HermesReplayState(lastSeenSeq = 10L, replayEpoch = "ep-idle", runtimeSessionId = "rt-idle"),
+        )
+        val snapshots = CopyOnWriteArrayList<HermesTranscriptSnapshot>()
+        val resumedTurns = AtomicInteger(0)
+        try {
+            val collector = launch(Dispatchers.Default) {
+                gateway.collectResumedTurns(onTranscriptSnapshot = { snapshots.add(it) }) {
+                    resumedTurns.incrementAndGet()
+                }
+            }
+            val watcher = launch(Dispatchers.Default) { gateway.watchConnection() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady(replayEpoch = "ep-idle")
+            ws.awaitClientMethod("client.capabilities")
+            val resume1 = ws.awaitClientMethod("session.resume")
+            ws.replyResult(resume1.id, buildJsonObject {
+                put("session_id", "rt-idle")
+                put("stored_session_id", "stored-idle-trunc")
+                put("running", false)
+            })
+            val sinceReq = ws.awaitClientMethod("session.events.since")
+            assertEquals(10L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+            ws.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(emptyList()))
+                put("latest_seq", 800L)
+                put("truncated", true)
+                put("count", 0)
+                put("epoch", "ep-idle")
+                put("open_requests", JsonArray(emptyList()))
+            })
+            val fullResume = ws.awaitClientMethod("session.resume")
+            assertNull(fullResume.params["omit_messages"])
+            assertNull(fullResume.params["defer_history"])
+            ws.replyResult(fullResume.id, buildJsonObject {
+                put("session_id", "rt-idle")
+                put("stored_session_id", "stored-idle-trunc")
+                put("running", false)
+                put("messages", JsonArray(listOf(
+                    buildJsonObject {
+                        put("role", "user")
+                        put("content", "q1")
+                    },
+                    buildJsonObject {
+                        put("role", "assistant")
+                        put("content", "a1")
+                    },
+                )))
+            })
+            val pendingReq = ws.awaitClientMethod("approval.pending")
+            ws.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            gateway.ensureConnected()
+            withTimeout(2_000L) {
+                while (snapshots.isEmpty()) delay(10L)
+            }
+            delay(50L)
+
+            assertEquals(1, snapshots.size)
+            assertFalse(snapshots.single().running)
+            assertEquals(
+                listOf(HermesTranscriptMessage("user", "q1"), HermesTranscriptMessage("assistant", "a1")),
+                snapshots.single().messages,
+            )
+            assertEquals("Idle truncated reconnect must not emit duplicate ResumedTurn", 0, resumedTurns.get())
+            assertEquals(800L, gateway.currentReplayState().lastSeenSeq)
+
+            // Next turn works cleanly after rebuild.
+            val nextDeferred = async(Dispatchers.Default) { gateway.submit("q2").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+            ws.emitEvent("message.delta", "rt-idle", buildJsonObject { put("text", "a2") }, seq = 801L)
+            ws.emitEvent("turn.end", "rt-idle", buildJsonObject {}, seq = 802L)
+            val nextChunks = withTimeout(2_000L) { nextDeferred.await() }
+            assertEquals("a2", nextChunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+
+            watcher.cancelAndJoin()
+            collector.cancelAndJoin()
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M4a cold start after force kill replays from persisted watermark into resumed turn`() = runBlocking {
+        val harness = FakeHermesServer()
+        val conversationId = UUID.randomUUID().toString()
+        var savedReplay = HermesReplayState()
+        var savedStoredId: String? = null
+
+        // Process 1: receives seq 1..4 then dies (simulated force-stop).
+        val gw1 = harness.newGateway(
+            conversationId = conversationId,
+            initialStoredId = null,
+            saveReplayState = { savedReplay = it },
+            saveSessionId = { savedStoredId = it },
+        )
+        try {
+            val connectJob = launch(Dispatchers.Default) { gw1.ensureConnected() }
+            val ws1 = harness.awaitSocket(0)
+            ws1.emitGatewayReady(replayEpoch = "ep-kill")
+            ws1.awaitClientMethod("client.capabilities")
+            val createReq = ws1.awaitClientMethod("session.create")
+            ws1.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-kill")
+                put("stored_session_id", "stored-kill")
+            })
+            withTimeout(2_000L) { connectJob.join() }
+
+            val chunks = gw1.submit("long task")
+            val collectJob = launch(Dispatchers.Default) { runCatching { chunks.toList() } }
+            val submitReq = ws1.awaitClientMethod("prompt.submit")
+            ws1.replyResult(submitReq.id, buildJsonObject {})
+            ws1.emitEvent("turn.start", "rt-kill", buildJsonObject {}, seq = 1L)
+            ws1.emitEvent("message.delta", "rt-kill", buildJsonObject { put("text", "Part1") }, seq = 2L)
+            ws1.emitEvent("tool.start", "rt-kill", buildJsonObject {
+                put("tool_id", "t1")
+                put("name", "shell")
+            }, seq = 3L)
+            ws1.emitEvent("tool.complete", "rt-kill", buildJsonObject {
+                put("tool_id", "t1")
+                put("name", "shell")
+                put("result", "ok")
+            }, seq = 4L)
+            assertEquals("stored-kill", savedStoredId)
+            assertEquals(HermesReplayState(4L, "ep-kill", "rt-kill"), savedReplay)
+            gw1.close()
+            collectJob.cancelAndJoin()
+        } finally {
+            gw1.close()
+        }
+
+        // Process 2: fresh HermesGateway initialized from persisted storedId + replay watermark.
+        val gw2 = harness.newGateway(
+            conversationId = conversationId,
+            initialStoredId = savedStoredId,
+            initialReplayState = savedReplay,
+            saveReplayState = { savedReplay = it },
+        )
+        val resumedFlow = CompletableDeferred<Flow<StreamChunk>>()
+        try {
+            val collector = launch(Dispatchers.Default) {
+                gw2.collectResumedTurns { resumed -> resumedFlow.complete(resumed.chunks) }
+            }
+            val watcher = launch(Dispatchers.Default) { gw2.watchConnection() }
+            val ws2 = harness.awaitSocket(1)
+            ws2.emitGatewayReady(replayEpoch = "ep-kill")
+            ws2.awaitClientMethod("client.capabilities")
+            val resumeReq = ws2.awaitClientMethod("session.resume")
+            ws2.replyResult(resumeReq.id, buildJsonObject {
+                put("session_id", "rt-kill")
+                put("stored_session_id", "stored-kill")
+                put("running", false)
+            })
+            val sinceReq = ws2.awaitClientMethod("session.events.since")
+            assertEquals(4L, (sinceReq.params["last_seen"] as? JsonPrimitive)?.longOrNull)
+            ws2.replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(listOf(
+                    replayEvent("message.delta", "rt-kill", buildJsonObject { put("text", "-Part2") }, seq = 5L),
+                    replayEvent("message.complete", "rt-kill", buildJsonObject { put("text", "Part1-Part2") }, seq = 6L),
+                )))
+                put("latest_seq", 6L)
+                put("truncated", false)
+                put("count", 2)
+                put("epoch", "ep-kill")
+                put("open_requests", JsonArray(emptyList()))
+            })
+            val pendingReq = ws2.awaitClientMethod("approval.pending")
+            ws2.replyResult(pendingReq.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+
+            val flow = withTimeout(2_000L) { resumedFlow.await() }
+            val replayedChunks = withTimeout(2_000L) { flow.toList() }
+            assertEquals("-Part2", replayedChunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text })
+            assertEquals(6L, savedReplay.lastSeenSeq)
+
+            watcher.cancelAndJoin()
+            collector.cancelAndJoin()
+        } finally {
+            gw2.close()
+        }
+    }
+
     // ---- Test Fakes ----
+
+    private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =
+        buildJsonObject {
+            put("type", type)
+            put("session_id", sessionId)
+            put("payload", payload)
+            put("seq", seq)
+        }
 
     private data class ClientFrame(val id: Long, val method: String, val params: JsonObject)
 
@@ -756,6 +1297,8 @@ class HermesGatewayTest {
             initialStoredId: String? = null,
             ephemeral: Boolean = false,
             answerAckTimeoutMs: Long = 2_000L,
+            initialReplayState: HermesReplayState = HermesReplayState(),
+            saveReplayState: (HermesReplayState) -> Unit = {},
             saveSessionId: (String?) -> Unit = {},
         ): HermesGateway = HermesGateway(
             baseUrl = "http://hermes.test",
@@ -778,6 +1321,8 @@ class HermesGatewayTest {
             interruptTimeoutMs = 2_000L,
             answerAckTimeoutMs = answerAckTimeoutMs,
             retryBaseDelayMs = 30L,
+            initialReplayState = initialReplayState,
+            saveReplayState = saveReplayState,
             saveSessionId = saveSessionId,
         )
 
@@ -830,11 +1375,35 @@ class HermesGatewayTest {
             error("unreachable")
         }
 
-        fun emitGatewayReady() {
-            emitEvent("gateway.ready", null, buildJsonObject {})
+        fun emitGatewayReady(replayEpoch: String? = null) {
+            emitEvent(
+                "gateway.ready",
+                null,
+                buildJsonObject {
+                    if (replayEpoch != null) put("replay_epoch", replayEpoch)
+                },
+            )
         }
 
-        fun emitEvent(type: String, sessionId: String?, payload: JsonObject) {
+        suspend fun replyEmptyEventsSince(latestSeq: Long = 0L, epoch: String? = null) {
+            val sinceReq = awaitClientMethod("session.events.since")
+            replyResult(sinceReq.id, buildJsonObject {
+                put("events", JsonArray(emptyList()))
+                put("latest_seq", latestSeq)
+                put("truncated", false)
+                put("count", 0)
+                if (epoch != null) put("epoch", epoch)
+                put("open_requests", JsonArray(emptyList()))
+            })
+        }
+
+        fun emitEvent(
+            type: String,
+            sessionId: String?,
+            payload: JsonObject,
+            seq: Long? = null,
+            replayEpoch: String? = null,
+        ) {
             val frame = buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("method", "event")
@@ -842,6 +1411,8 @@ class HermesGatewayTest {
                     put("type", type)
                     if (sessionId != null) put("session_id", sessionId)
                     put("payload", payload)
+                    if (seq != null) put("seq", seq)
+                    if (replayEpoch != null) put("replay_epoch", replayEpoch)
                 })
             }
             listener.onMessage(this, frame.toString())

@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.hermes
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,22 @@ sealed interface HermesAnswerResult {
     data class Unconfirmed(val message: String = "发送失败") : HermesAnswerResult
 }
 
+data class HermesReplayState(
+    val lastSeenSeq: Long = 0L,
+    val replayEpoch: String? = null,
+    val runtimeSessionId: String? = null,
+)
+
+data class HermesTranscriptMessage(
+    val role: String,
+    val text: String,
+)
+
+data class HermesTranscriptSnapshot(
+    val messages: List<HermesTranscriptMessage>,
+    val running: Boolean,
+)
+
 class HermesAsk internal constructor(
     val id: JsonPrimitive,
     val method: String,
@@ -109,6 +126,8 @@ class HermesGateway internal constructor(
     private val interruptTimeoutMs: Long = DEFAULT_INTERRUPT_TIMEOUT_MS,
     private val answerAckTimeoutMs: Long = DEFAULT_ANSWER_ACK_TIMEOUT_MS,
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
+    initialReplayState: HermesReplayState = HermesReplayState(),
+    private val saveReplayState: (HermesReplayState) -> Unit = {},
     private val saveSessionId: (String?) -> Unit,
 ) {
     constructor(
@@ -117,6 +136,8 @@ class HermesGateway internal constructor(
         conversationId: String,
         initialStoredId: String?,
         ephemeral: Boolean = false,
+        initialReplayState: HermesReplayState = HermesReplayState(),
+        saveReplayState: (HermesReplayState) -> Unit = {},
         saveSessionId: (String?) -> Unit,
     ) : this(
         baseUrl = baseUrl,
@@ -126,12 +147,15 @@ class HermesGateway internal constructor(
         ephemeral = ephemeral,
         ticketCallFactory = ticketHttpClient,
         webSocketFactory = httpClient,
+        initialReplayState = initialReplayState,
+        saveReplayState = saveReplayState,
         saveSessionId = saveSessionId,
     )
 
     data class RequestKey(val connectionKey: String, val conversationId: String, val id: JsonPrimitive)
 
     companion object {
+        private const val TAG = "HermesGateway"
         private const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
         private const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
         private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
@@ -168,13 +192,18 @@ class HermesGateway internal constructor(
         var failures = 0
     }
 
+    private sealed interface RecoveryEvent {
+        data class TurnResumed(val turn: ResumedTurn) : RecoveryEvent
+        data class TranscriptRebuilt(val snapshot: HermesTranscriptSnapshot) : RecoveryEvent
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val base = baseUrl.trimEnd('/')
     private val connectionKey = HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
     private val stateLock = Any()
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val resumedTurnsChannel = Channel<ResumedTurn>(Channel.UNLIMITED)
+    private val recoveryEventsChannel = Channel<RecoveryEvent>(Channel.UNLIMITED)
 
     class ResumedTurn internal constructor(
         val chunks: Flow<StreamChunk>,
@@ -188,9 +217,78 @@ class HermesGateway internal constructor(
     private var connection: Connection? = null
     private var turn: Turn? = null
     private var storedSessionId = initialStoredId
+    private var lastSeenSeq: Long = initialReplayState.lastSeenSeq.coerceAtLeast(0L)
+    private var replayEpoch: String? = initialReplayState.replayEpoch?.takeIf { it.isNotBlank() }
+    private var watermarkSessionId: String? = initialReplayState.runtimeSessionId?.takeIf { it.isNotBlank() }
+    private var lastTurnEnded = false
+    private var hasTranscriptSnapshotObserver = false
     private var closed = false
     private var watcherJob: Job? = null
     private val watchers = mutableSetOf<WatcherHandle>()
+
+    internal fun currentReplayState(): HermesReplayState = synchronized(stateLock) {
+        HermesReplayState(
+            lastSeenSeq = lastSeenSeq,
+            replayEpoch = replayEpoch,
+            runtimeSessionId = watermarkSessionId,
+        )
+    }
+
+    private fun logInfo(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun logWarn(message: String) {
+        runCatching { Log.w(TAG, message) }
+    }
+
+    private fun persistReplayStateLocked() {
+        if (ephemeral) return
+        val snapshot = HermesReplayState(
+            lastSeenSeq = lastSeenSeq,
+            replayEpoch = replayEpoch,
+            runtimeSessionId = watermarkSessionId,
+        )
+        runCatching { saveReplayState(snapshot) }
+    }
+
+    /**
+     * 同步服务端 replay_epoch。若 epoch 发生变化（网关重启），立即清空本地水位并持久化。
+     * 返回 true 表示发生了 epoch 变更并已重置水位。
+     */
+    private fun adoptReplayEpochLocked(incoming: String?): Boolean {
+        val normalized = incoming?.takeIf { it.isNotBlank() } ?: return false
+        val previous = replayEpoch
+        if (previous == normalized) return false
+        replayEpoch = normalized
+        if (previous != null) {
+            lastSeenSeq = 0L
+            watermarkSessionId = null
+            persistReplayStateLocked()
+            logInfo("replay_epoch changed ($previous -> $normalized), cleared seq watermark for $conversationId")
+            return true
+        }
+        persistReplayStateLocked()
+        return false
+    }
+
+    private fun resetWatermarkLocked(newSeq: Long = 0L, runtimeSid: String? = null) {
+        val clamped = newSeq.coerceAtLeast(0L)
+        if (lastSeenSeq == clamped && watermarkSessionId == runtimeSid) return
+        lastSeenSeq = clamped
+        watermarkSessionId = runtimeSid
+        persistReplayStateLocked()
+    }
+
+    private fun advanceWatermarkLocked(seq: Long, runtimeSid: String?): Boolean {
+        if (seq <= lastSeenSeq) return false
+        lastSeenSeq = seq
+        if (!runtimeSid.isNullOrBlank()) {
+            watermarkSessionId = runtimeSid
+        }
+        persistReplayStateLocked()
+        return true
+    }
 
     suspend fun ensureConnected() {
         connectIfNeeded() ?: throw IOException("Hermes 连接已关闭")
@@ -198,27 +296,26 @@ class HermesGateway internal constructor(
 
     private suspend fun connectIfNeeded(): Connection? {
         connectionMutex.withLock {
-            val (existing, storedId, hasActiveTurn) = synchronized(stateLock) {
+            val (existing, storedId) = synchronized(stateLock) {
                 if (closed) return null
                 val readyConn = connection?.takeIf {
                     it.ready.isCompleted && !it.ready.isCancelled && !it.disconnected.isCompleted
                 }
-                Triple(readyConn, storedSessionId, turn != null)
+                readyConn to storedSessionId
             }
             if (existing != null) return existing
             if (storedId == null) {
-                return openConnection("session.create", createSessionParams(), null)
+                return openConnection("session.create", null)
             }
             return try {
                 openConnection(
                     method = "session.resume",
-                    params = resumeSessionParams(storedId, includeMessages = hasActiveTurn),
                     storedId = storedId,
                 )
             } catch (e: SessionInvalidatedException) {
                 invalidateStoredSession(e)
                 if (synchronized(stateLock) { closed }) return null
-                openConnection("session.create", createSessionParams(), null)
+                openConnection("session.create", null)
             }
         }
     }
@@ -234,10 +331,21 @@ class HermesGateway internal constructor(
         put("defer_history", !includeMessages)
     }
 
+    /** truncated 兜底全量重建：不带 omit_messages / defer_history，让服务端返回完整会话历史。 */
+    private fun fullResumeSessionParams(storedId: String): JsonObject = buildJsonObject {
+        put("source", "gui")
+        put("session_id", storedId)
+    }
+
     private fun invalidateStoredSession(cause: Throwable) {
         val shouldClear = synchronized(stateLock) {
             val hadId = storedSessionId != null
             storedSessionId = null
+            lastSeenSeq = 0L
+            replayEpoch = null
+            watermarkSessionId = null
+            lastTurnEnded = false
+            persistReplayStateLocked()
             failTurn(IOException("Hermes 会话已失效，已重建新会话", cause))
             hadId
         }
@@ -277,9 +385,24 @@ class HermesGateway internal constructor(
         }
     }
 
-    suspend fun collectResumedTurns(collector: (ResumedTurn) -> Unit) {
-        for (resumed in resumedTurnsChannel) {
-            collector(resumed)
+    suspend fun collectResumedTurns(
+        onTranscriptSnapshot: ((HermesTranscriptSnapshot) -> Unit)? = null,
+        collector: (ResumedTurn) -> Unit,
+    ) {
+        if (onTranscriptSnapshot != null) {
+            synchronized(stateLock) { hasTranscriptSnapshotObserver = true }
+        }
+        try {
+            for (event in recoveryEventsChannel) {
+                when (event) {
+                    is RecoveryEvent.TranscriptRebuilt -> onTranscriptSnapshot?.invoke(event.snapshot)
+                    is RecoveryEvent.TurnResumed -> collector(event.turn)
+                }
+            }
+        } finally {
+            if (onTranscriptSnapshot != null) {
+                synchronized(stateLock) { hasTranscriptSnapshotObserver = false }
+            }
         }
     }
 
@@ -347,7 +470,6 @@ class HermesGateway internal constructor(
 
     private suspend fun openConnection(
         method: String,
-        params: JsonObject,
         storedId: String?,
     ): Connection? {
         val ticket = fetchTicket()
@@ -362,7 +484,7 @@ class HermesGateway internal constructor(
         }
         val current = synchronized(stateLock) {
             if (closed) return null
-            Connection(method, params, storedId).also {
+            Connection(method, storedId).also {
                 connection = it
                 it.socket = webSocketFactory.newWebSocket(req, it)
             }
@@ -423,19 +545,26 @@ class HermesGateway internal constructor(
 
     private inner class Connection(
         private val sessionMethod: String,
-        private val sessionParams: JsonObject,
         private val resumeId: String?,
     ) : WebSocketListener() {
         val ready = CompletableDeferred<Unit>()
         val disconnected = CompletableDeferred<Unit>()
         var socket: WebSocket? = null
         private var sessionId: String? = null
-        private var nextId = 4L
+        private var nextId = 10L
         private var executionGeneration: JsonPrimitive? = null
         private var canonical = false
+        private var initialResumeOmittedMessages = false
+        private var replayingEvents = false
+        private var requestedLastSeen = 0L
+        private var truncatedRebuildPerformed = false
+        private var truncatedSnapshotMessages: List<HermesTranscriptMessage> = emptyList()
+        private var pendingTruncatedOpenRequests: JsonArray? = null
+        private val parkedLiveEvents = mutableListOf<JsonObject>()
         private var resumedRunning: Boolean? = null
         private var resumedFinalText: String? = null
         private var sawLiveEventDuringResume = false
+        private var sawLiveEventAfterFullResume = false
         private var justFinishedTurn = false
         private val requests = mutableMapOf<JsonPrimitive, RequestState>()
         private val replies = mutableMapOf<Long, CompletableDeferred<JsonObject>>()
@@ -480,9 +609,45 @@ class HermesGateway internal constructor(
             }
             val validParams = checkNotNull(params)
             validParams.requestId("execution_generation")?.let { executionGeneration = it }
+            justFinishedTurn = false
+            lastTurnEnded = false
             val normalized = normalizeApprovalParams(method, validParams, id)
             registerRequest(id, method, normalized)
             if (turn == null && ready.isCompleted) ensureResumedTurn()
+        }
+
+        private fun registerOpenRequests(openRequests: JsonArray?) {
+            openRequests.orEmpty().filterIsInstance<JsonObject>().forEach { entry ->
+                val requestId = entry.requestId("id")
+                    ?: entry.requestId("prompt_id")
+                    ?: entry.requestId("request_id")
+                    ?: return@forEach
+                val method = entry.string("method") ?: return@forEach
+                if (method != "approval" && method != "clarify") return@forEach
+                val rawParams = entry["params"] as? JsonObject ?: buildJsonObject {}
+                val enriched = buildJsonObject {
+                    rawParams.forEach { (key, value) -> put(key, value) }
+                    if (rawParams.requestId("prompt_id") == null) {
+                        entry.requestId("prompt_id")?.let { put("prompt_id", it) }
+                    }
+                    if (rawParams.requestId("request_id") == null) {
+                        entry.requestId("request_id")?.let { put("request_id", it) }
+                    }
+                    if (rawParams["execution_generation"].unlessNull() == null) {
+                        entry["execution_generation"].unlessNull()?.let { put("execution_generation", it) }
+                    }
+                }
+                val extraIds = listOfNotNull(
+                    entry.requestId("prompt_id"),
+                    entry.requestId("request_id"),
+                )
+                registerRequest(
+                    requestId,
+                    method,
+                    normalizeApprovalParams(method, enriched, requestId),
+                    extraIds = extraIds,
+                )
+            }
         }
 
         private fun registerRequest(
@@ -815,53 +980,159 @@ class HermesGateway internal constructor(
                     }
                     data.requestId("execution_generation")?.let { executionGeneration = it }
                     if (data["authority_epoch"].unlessNull() != null) canonical = true
+                    adoptReplayEpochLocked(data.string("replay_epoch"))
                     if (resumeId == null) {
+                        resetWatermarkLocked(0L, sessionId)
+                        lastTurnEnded = false
                         ready.complete(Unit)
                         return
                     }
-                    resumedRunning = (data["running"] as? JsonPrimitive)?.booleanOrNull
-                        ?: when (data.string("status")?.lowercase()) {
-                            "running", "active", "streaming", "in_progress" -> true
-                            "idle", "completed", "finished", "stopped" -> false
-                            else -> null
-                        }
-                    val catchUp = extractResumedAssistantText(data, turn?.promptText)
-                    resumedFinalText = catchUp
-                    if (turn != null && !sawLiveEventDuringResume && !catchUp.isNullOrEmpty()) {
-                        turn?.catchUpText(catchUp)
-                    }
-                    (data["open_requests"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().forEach { entry ->
-                        val requestId = entry.requestId("id") ?: return@forEach
-                        val method = entry.string("method") ?: return@forEach
-                        if (method != "approval" && method != "clarify") return@forEach
-                        val rawParams = entry["params"] as? JsonObject ?: return@forEach
-                        val enriched = buildJsonObject {
-                            rawParams.forEach { (key, value) -> put(key, value) }
-                            if (rawParams.requestId("prompt_id") == null) {
-                                entry.requestId("prompt_id")?.let { put("prompt_id", it) }
-                            }
-                            if (rawParams.requestId("request_id") == null) {
-                                entry.requestId("request_id")?.let { put("request_id", it) }
-                            }
-                            if (rawParams["execution_generation"].unlessNull() == null) {
-                                entry["execution_generation"].unlessNull()?.let { put("execution_generation", it) }
-                            }
-                        }
-                        val extraIds = listOfNotNull(
-                            entry.requestId("prompt_id"),
-                            entry.requestId("request_id"),
-                        )
-                        registerRequest(
-                            requestId,
-                            method,
-                            normalizeApprovalParams(method, enriched, requestId),
-                            extraIds = extraIds,
-                        )
-                    }
-                    send(3L, "approval.pending", sessionParams())
+                    resumedRunning = parseResumedRunning(data)
+                    if (resumedRunning == true) lastTurnEnded = false
+                    resumedFinalText = extractResumedAssistantText(data, turn?.promptText)
+                    registerOpenRequests(data["open_requests"] as? JsonArray)
+                    // 暂停即时事件分发，等待 session.events.since 按 seq 顺序补齐，避免实时帧抢跑导致丢帧/乱序。
+                    replayingEvents = true
+                    requestedLastSeen = lastSeenSeq
+                    logInfo("session.events.since send: session_id=$sessionId last_seen=$requestedLastSeen")
+                    send(3L, "session.events.since", sessionParams {
+                        put("last_seen", requestedLastSeen)
+                    })
                 }
 
                 id == 3L -> {
+                    if (error != null) {
+                        if (error.isInvalidSessionError()) {
+                            throw SessionInvalidatedException(error.string("message") ?: "会话已失效")
+                        }
+                        val code = error.requestId("code")?.longOrNull
+                        logWarn("session.events.since failed: code=$code msg=${error.string("message")}")
+                        if (code == -32601L && turn != null && initialResumeOmittedMessages && resumeId != null) {
+                            send(4L, "session.resume", fullResumeSessionParams(resumeId))
+                            return
+                        }
+                        replayingEvents = false
+                        drainParkedLiveEvents()
+                        if (turn != null && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
+                            turn?.catchUpText(resumedFinalText!!)
+                        }
+                        send(5L, "approval.pending", sessionParams())
+                        return
+                    }
+                    val data = result ?: buildJsonObject {}
+                    val respEpoch = data.string("replay_epoch") ?: data.string("epoch")
+                    val epochChanged = adoptReplayEpochLocked(respEpoch)
+                    val rawEvents = (data["events"] as? JsonArray).orEmpty().mapNotNull(::normalizeReplayEvent)
+                    val latestSeq = (data["latest_seq"] as? JsonPrimitive)?.longOrNull
+                        ?: (data["last_sequence"] as? JsonPrimitive)?.longOrNull
+                    val truncated = (data["truncated"] as? JsonPrimitive)?.booleanOrNull == true ||
+                        (data["snapshot_required"] as? JsonPrimitive)?.booleanOrNull == true ||
+                        (epochChanged && requestedLastSeen > 0L)
+                    val openReqs = data["open_requests"] as? JsonArray
+                    logInfo(
+                        "session.events.since reply: session_id=$sessionId last_seen=$requestedLastSeen " +
+                            "count=${rawEvents.size} latest_seq=$latestSeq truncated=$truncated " +
+                            "epoch=$respEpoch open_requests=${openReqs?.size ?: 0}",
+                    )
+                    if (truncated && resumeId != null) {
+                        pendingTruncatedOpenRequests = openReqs
+                        val maxEventSeq = rawEvents.mapNotNull { (it["seq"] as? JsonPrimitive)?.longOrNull }.maxOrNull() ?: 0L
+                        val headSeq = maxOf(if (epochChanged) 0L else lastSeenSeq, latestSeq ?: 0L, maxEventSeq)
+                        if (epochChanged) {
+                            resetWatermarkLocked(headSeq, sessionId)
+                        } else if (headSeq > lastSeenSeq) {
+                            advanceWatermarkLocked(headSeq, sessionId)
+                        }
+                        logInfo("session.events.since truncated -> full session.resume stored=$resumeId head_seq=$headSeq")
+                        send(4L, "session.resume", fullResumeSessionParams(resumeId))
+                        return
+                    }
+                    if (rawEvents.isEmpty() && latestSeq != null && latestSeq < lastSeenSeq &&
+                        watermarkSessionId != null && watermarkSessionId != sessionId
+                    ) {
+                        logInfo(
+                            "runtime session switched ($watermarkSessionId -> $sessionId, " +
+                                "latest_seq=$latestSeq < last_seen=$lastSeenSeq), resetting seq watermark",
+                        )
+                        resetWatermarkLocked(latestSeq, sessionId)
+                    }
+                    val orderedEvents = rawEvents.sortedWith(
+                        compareBy<JsonObject> { (it["seq"] as? JsonPrimitive)?.longOrNull ?: Long.MAX_VALUE },
+                    )
+                    replayingEvents = false
+                    for (event in orderedEvents) {
+                        handleEvent(event)
+                    }
+                    registerOpenRequests(openReqs)
+                    drainParkedLiveEvents()
+                    if (turn != null && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
+                        turn?.catchUpText(resumedFinalText!!)
+                    }
+                    send(5L, "approval.pending", sessionParams())
+                }
+
+                id == 4L -> {
+                    if (error != null) {
+                        if (error.isInvalidSessionError()) {
+                            throw SessionInvalidatedException(error.string("message") ?: "会话已失效")
+                        }
+                        throw IOException(error.string("message") ?: "全量恢复会话失败")
+                    }
+                    val data = result ?: throw IOException("全量恢复响应里没有结果")
+                    data.string("session_id")?.let { sessionId = it }
+                    val stored = data.string("stored_session_id") ?: resumeId
+                    if (!ephemeral && stored != null && stored != storedSessionId) {
+                        saveSessionId(stored)
+                        storedSessionId = stored
+                    }
+                    data.requestId("execution_generation")?.let { executionGeneration = it }
+                    if (data["authority_epoch"].unlessNull() != null) canonical = true
+                    adoptReplayEpochLocked(data.string("replay_epoch"))
+                    val snapshotSeq = (data["last_sequence"] as? JsonPrimitive)?.longOrNull
+                        ?: (data["latest_seq"] as? JsonPrimitive)?.longOrNull
+                    if (snapshotSeq != null && snapshotSeq > lastSeenSeq) {
+                        advanceWatermarkLocked(snapshotSeq, sessionId)
+                    }
+                    resumedRunning = parseResumedRunning(data)
+                    if (resumedRunning == true) lastTurnEnded = false
+                    resumedFinalText = extractResumedAssistantText(data, turn?.promptText)
+                    truncatedSnapshotMessages = extractTranscriptMessages(data)
+                    truncatedRebuildPerformed = true
+                    registerOpenRequests(data["open_requests"] as? JsonArray)
+                    registerOpenRequests(pendingTruncatedOpenRequests)
+                    pendingTruncatedOpenRequests = null
+                    if (turn != null) {
+                        if (!resumedFinalText.isNullOrEmpty()) {
+                            turn?.catchUpText(resumedFinalText!!)
+                        }
+                    } else if (!ephemeral) {
+                        if (truncatedSnapshotMessages.isNotEmpty()) {
+                            recoveryEventsChannel.trySend(
+                                RecoveryEvent.TranscriptRebuilt(
+                                    HermesTranscriptSnapshot(
+                                        messages = truncatedSnapshotMessages,
+                                        running = resumedRunning == true || requests.isNotEmpty(),
+                                    ),
+                                ),
+                            )
+                        }
+                        if (!hasTranscriptSnapshotObserver && resumedRunning == true) {
+                            val resumed = ensureResumedTurn()
+                            if (!resumedFinalText.isNullOrEmpty()) {
+                                resumed?.catchUpText(resumedFinalText!!)
+                            }
+                        }
+                    }
+                    replayingEvents = false
+                    val prevSawLive = sawLiveEventDuringResume
+                    sawLiveEventDuringResume = false
+                    drainParkedLiveEvents()
+                    sawLiveEventAfterFullResume = sawLiveEventDuringResume
+                    sawLiveEventDuringResume = prevSawLive || sawLiveEventAfterFullResume
+                    send(5L, "approval.pending", sessionParams())
+                }
+
+                id == 5L -> {
                     if (error != null && error.requestId("code")?.longOrNull != -32601L) {
                         if (error.isInvalidSessionError()) {
                             throw SessionInvalidatedException(error.string("message") ?: "会话已失效")
@@ -891,13 +1162,21 @@ class HermesGateway internal constructor(
                     }
                     settledDuringResume.clear()
                     val activeIds = requests.values.flatMap { it.allIds() }.toSet()
+                    if (requests.isNotEmpty()) {
+                        justFinishedTurn = false
+                        lastTurnEnded = false
+                    }
                     if (turn != null) {
                         turn?.reconcileResolvedRequests(activeIds)
-                        if (resumedRunning == false && requests.isEmpty() && !sawLiveEventDuringResume) {
+                        val noNewLiveAfterSnapshot =
+                            if (truncatedRebuildPerformed) !sawLiveEventAfterFullResume else !sawLiveEventDuringResume
+                        if (resumedRunning == false && requests.isEmpty() && noNewLiveAfterSnapshot) {
                             finishTurn(resumedFinalText)
                         }
                     } else if (!ephemeral && !justFinishedTurn && (resumedRunning == true || requests.isNotEmpty())) {
                         ensureResumedTurn()
+                    } else if (truncatedRebuildPerformed && resumedRunning == false && requests.isEmpty()) {
+                        lastTurnEnded = true
                     }
                     ready.complete(Unit)
                 }
@@ -949,10 +1228,33 @@ class HermesGateway internal constructor(
             }
         }
 
+        private fun drainParkedLiveEvents() {
+            while (parkedLiveEvents.isNotEmpty()) {
+                val next = parkedLiveEvents.removeAt(0)
+                handleEvent(next)
+            }
+        }
+
+        private fun normalizeReplayEvent(element: JsonElement): JsonObject? {
+            val obj = element as? JsonObject ?: return null
+            if (obj.string("type") != null) return obj
+            val nested = obj["params"] as? JsonObject ?: return null
+            return nested.takeIf { it.string("type") != null }
+        }
+
+        private fun parseResumedRunning(data: JsonObject): Boolean? =
+            (data["running"] as? JsonPrimitive)?.booleanOrNull
+                ?: when (data.string("status")?.lowercase()) {
+                    "running", "active", "streaming", "in_progress" -> true
+                    "idle", "completed", "finished", "stopped" -> false
+                    else -> null
+                }
+
         private fun ensureResumedTurn(): Turn? {
             if (ephemeral) return null
             turn?.let { return it }
             justFinishedTurn = false
+            lastTurnEnded = false
             val resumed = Turn(requestId = null, submitConnection = null, promptText = null)
             turn = resumed
             for (request in requests.values) {
@@ -961,34 +1263,57 @@ class HermesGateway internal constructor(
                     resumed.startRequest(request)
                 }
             }
-            resumedTurnsChannel.trySend(
-                ResumedTurn(
-                    chunks = resumed.events.receiveAsFlow(),
-                    onCancelBeforeCollect = { interruptIfActive(resumed) },
-                    onAbandonBeforeCollect = { cause -> failTurnIfActive(resumed, cause) },
+            recoveryEventsChannel.trySend(
+                RecoveryEvent.TurnResumed(
+                    ResumedTurn(
+                        chunks = resumed.events.receiveAsFlow(),
+                        onCancelBeforeCollect = { interruptIfActive(resumed) },
+                        onAbandonBeforeCollect = { cause -> failTurnIfActive(resumed, cause) },
+                    ),
                 ),
             )
             return resumed
         }
 
         private fun handleEvent(params: JsonObject) {
+            val type = params.string("type")
+            if (type == "gateway.ready") {
+                val payload = params["payload"] as? JsonObject
+                adoptReplayEpochLocked(payload?.string("replay_epoch"))
+                send(1L, "client.capabilities", buildJsonObject {
+                    put("client", buildJsonObject {
+                        put("name", "rikkahub")
+                        put("version", "provider-1")
+                        put("kind", "mobile")
+                    })
+                    put("server_requests", !ephemeral)
+                })
+                val sessionParams = if (sessionMethod == "session.resume" && resumeId != null) {
+                    val includeMessages = turn != null && replayEpoch == null && lastSeenSeq == 0L
+                    initialResumeOmittedMessages = !includeMessages
+                    resumeSessionParams(resumeId, includeMessages = includeMessages)
+                } else {
+                    createSessionParams()
+                }
+                send(2L, sessionMethod, sessionParams)
+                return
+            }
             if (!matchesSession(params.string("session_id"))) return
+            if (replayingEvents) {
+                parkedLiveEvents.add(params)
+                return
+            }
+            adoptReplayEpochLocked(params.string("replay_epoch"))
+            val seq = (params["seq"] as? JsonPrimitive)?.longOrNull
+            if (seq != null && seq > 0L) {
+                if (!advanceWatermarkLocked(seq, sessionId ?: params.string("session_id"))) {
+                    return
+                }
+            }
             val payload = params["payload"] as? JsonObject
             payload?.requestId("execution_generation")?.let { executionGeneration = it }
             if (payload?.get("authority_epoch").unlessNull() != null) canonical = true
-            when (params.string("type")) {
-                "gateway.ready" -> {
-                    send(1L, "client.capabilities", buildJsonObject {
-                        put("client", buildJsonObject {
-                            put("name", "rikkahub")
-                            put("version", "provider-1")
-                            put("kind", "mobile")
-                        })
-                        put("server_requests", !ephemeral)
-                    })
-                    send(2L, sessionMethod, sessionParams)
-                }
-
+            when (type) {
                 "request.cancel" -> payload?.requestId("id")?.let {
                     settleRequest(it, payload.string("reason"), payload)
                 }
@@ -1001,6 +1326,7 @@ class HermesGateway internal constructor(
                         ?: return
                     sawLiveEventDuringResume = true
                     justFinishedTurn = false
+                    lastTurnEnded = false
                     val normalized = normalizeApprovalParams("approval", body, id)
                     registerRequest(id, "approval", normalized, viaRpc = true)
                     if (turn == null && ready.isCompleted) ensureResumedTurn()
@@ -1015,61 +1341,81 @@ class HermesGateway internal constructor(
                     settleRequest(id, body.settledReason(), body)
                 }
 
-                "turn.start" -> {
+                "turn.start", "message.start" -> {
                     sawLiveEventDuringResume = true
                     justFinishedTurn = false
+                    lastTurnEnded = false
+                    if (!ready.isCompleted) resumedRunning = true
                     if (turn == null && ready.isCompleted) ensureResumedTurn()
                 }
 
                 "message.delta" -> payload?.string("text")?.let { delta ->
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
                     sawLiveEventDuringResume = true
-                    justFinishedTurn = false
-                    val active = turn ?: ensureResumedTurn()
-                    active?.text(delta)
+                    active.text(delta)
                 }
 
                 "reasoning.delta" -> payload?.string("text")?.let { delta ->
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
                     sawLiveEventDuringResume = true
-                    justFinishedTurn = false
-                    val active = turn ?: ensureResumedTurn()
-                    active?.reasoning(delta)
+                    active.reasoning(delta)
                 }
 
                 "tool.start" -> payload?.let {
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
                     sawLiveEventDuringResume = true
-                    justFinishedTurn = false
-                    val active = turn ?: ensureResumedTurn()
-                    active?.toolStart(it)
+                    active.toolStart(it)
                 }
 
                 "tool.complete" -> payload?.let {
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
                     sawLiveEventDuringResume = true
-                    justFinishedTurn = false
-                    val active = turn ?: ensureResumedTurn()
-                    active?.toolComplete(it)
+                    active.toolComplete(it)
                 }
 
                 "message.complete" -> {
                     val text = payload?.string("text")
                     if (turn != null) {
+                        sawLiveEventDuringResume = true
                         justFinishedTurn = true
+                        lastTurnEnded = true
                         finishTurn(text)
-                    } else if (!text.isNullOrEmpty() && !justFinishedTurn && !ephemeral) {
+                    } else if (!text.isNullOrEmpty() && !justFinishedTurn && !lastTurnEnded && !ephemeral) {
+                        sawLiveEventDuringResume = true
                         ensureResumedTurn()
                         justFinishedTurn = true
+                        lastTurnEnded = true
                         finishTurn(text)
+                    } else {
+                        justFinishedTurn = true
+                        lastTurnEnded = true
                     }
                 }
 
                 "turn.end" -> {
+                    sawLiveEventDuringResume = true
+                    justFinishedTurn = true
+                    lastTurnEnded = true
                     if (turn != null) {
-                        justFinishedTurn = true
                         finishTurn(payload?.string("text"))
                     }
                 }
 
                 "error", "turn.error" -> {
                     justFinishedTurn = true
+                    lastTurnEnded = true
                     val failure = IOException(payload?.string("message") ?: "网关报错")
                     clearRequests("本轮出错")
                     failTurn(failure)
@@ -1098,6 +1444,9 @@ class HermesGateway internal constructor(
 
         fun disconnect(cause: Throwable, graceful: Boolean = false) {
             if (connection === this) connection = null
+            replayingEvents = false
+            parkedLiveEvents.clear()
+            pendingTruncatedOpenRequests = null
             val allRequests = (requests.values + approvalReplies.values).toSet()
             for (request in allRequests) {
                 val pending = request.attempt
@@ -1120,6 +1469,7 @@ class HermesGateway internal constructor(
             if (sessionId == null) throw IOException("会话尚未连接")
             check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
             justFinishedTurn = false
+            lastTurnEnded = false
             val current = Turn(requestId = nextId++, submitConnection = this, promptText = text)
             send(current.requestId!!, "prompt.submit", sessionParams {
                 put("text", text)
@@ -1555,6 +1905,27 @@ class HermesGateway internal constructor(
         }
     }
 
+    private fun extractTranscriptMessages(data: JsonObject): List<HermesTranscriptMessage> {
+        val messages = (data["messages"] as? JsonArray)
+            ?.filterIsInstance<JsonObject>()
+            .orEmpty()
+        if (messages.isEmpty()) return emptyList()
+        val result = mutableListOf<HermesTranscriptMessage>()
+        for (message in messages) {
+            val role = message.string("role")?.lowercase() ?: continue
+            if (role != "user" && role != "assistant") continue
+            val text = message.extractMessageText()
+            if (text.isEmpty()) continue
+            if (role == "assistant" && result.lastOrNull()?.role == "assistant") {
+                val prev = result.removeAt(result.lastIndex)
+                result.add(prev.copy(text = prev.text + text))
+            } else {
+                result.add(HermesTranscriptMessage(role = role, text = text))
+            }
+        }
+        return result
+    }
+
     private fun extractResumedAssistantText(data: JsonObject, promptText: String?): String? {
         data.string("final_text")?.let { return it }
         data.string("last_assistant_text")?.let { return it }
@@ -1684,7 +2055,7 @@ class HermesGateway internal constructor(
             watcherJob = null
             connection?.disconnect(cause, graceful = true)
             failTurn(cause)
-            resumedTurnsChannel.close()
+            recoveryEventsChannel.close()
             job
         }
         jobToCancel?.cancel()

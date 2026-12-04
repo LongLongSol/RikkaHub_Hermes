@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
@@ -38,6 +40,7 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProvider
+import me.rerere.ai.provider.providers.hermes.HermesTranscriptSnapshot
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -97,6 +100,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
@@ -1528,8 +1532,153 @@ class ChatService(
 
     /** 保持 Hermes 会话连接并接管断线或重启后恢复出的服务端活跃轮次 */
     suspend fun watchHermesSession(conversationId: Uuid, provider: ProviderSetting.Hermes) {
-        HermesProvider.recover(context, provider, conversationId.toString()) { resumed ->
+        HermesProvider.recover(
+            context = context,
+            provider = provider,
+            conversationId = conversationId.toString(),
+            onTranscriptSnapshot = { snapshot ->
+                reconcileHermesTranscript(conversationId, snapshot)
+            },
+        ) { resumed ->
             attachResumedHermesTurn(conversationId, resumed)
+        }
+    }
+
+    /**
+     * truncated 全量 resume 重建后的会话对齐：按最后一条用户消息与当前助手气泡去重合并，
+     * 绝不因重连或全量重建追加重复气泡。
+     */
+    private fun reconcileHermesTranscript(conversationId: Uuid, snapshot: HermesTranscriptSnapshot) {
+        if (snapshot.messages.isEmpty()) return
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) {
+            val previousJob = session.getJob()
+            val job = launchGenerationJob(conversationId = conversationId, keepAliveInBackground = false) {
+                try {
+                    previousJob?.join()
+                    ensureInitialized(session)
+                    val settings = settingsStore.awaitLoaded()
+                    val conversation = session.state.value
+                    val turn = requestFactory.createContext(settings, conversation)
+                    if (turn.providerSetting !is ProviderSetting.Hermes) return@launchGenerationJob
+
+                    val finishedAt = if (snapshot.running) {
+                        null
+                    } else {
+                        Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                    }
+                    val serverMessages = snapshot.messages
+                    val lastServerUserIdx = serverMessages.indexOfLast { it.role == "user" }
+                    val serverLastUserText = serverMessages.getOrNull(lastServerUserIdx)?.text?.trim()
+                    val serverTrailingAssistant = (if (lastServerUserIdx >= 0) {
+                        serverMessages.subList(lastServerUserIdx + 1, serverMessages.size)
+                    } else {
+                        serverMessages
+                    }).filter { it.role == "assistant" }.joinToString("") { it.text }
+
+                    val updated = session.tryUpdate { latest ->
+                        val nodes = latest.messageNodes
+                        val localMessages = latest.currentMessages
+                        val localLast = localMessages.lastOrNull()
+                        when {
+                            localLast == null -> {
+                                val rebuiltNodes = serverMessages.mapIndexed { idx, msg ->
+                                    val isLast = idx == serverMessages.lastIndex
+                                    val role = if (msg.role == "user") MessageRole.USER else MessageRole.ASSISTANT
+                                    UIMessage(
+                                        role = role,
+                                        parts = listOf(UIMessagePart.Text(msg.text)),
+                                        modelId = if (role == MessageRole.ASSISTANT) turn.model.id else null,
+                                        finishedAt = if (role == MessageRole.ASSISTANT && !(isLast && snapshot.running)) {
+                                            finishedAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                                        } else {
+                                            null
+                                        },
+                                    ).toMessageNode()
+                                }
+                                if (rebuiltNodes.isEmpty()) null else latest.copy(messageNodes = rebuiltNodes)
+                            }
+
+                            localLast.role == MessageRole.ASSISTANT -> {
+                                if (serverTrailingAssistant.isEmpty()) return@tryUpdate null
+                                val localLastText = localLast.toText()
+                                val localLastUserText = localMessages.lastOrNull { it.role == MessageRole.USER }
+                                    ?.toText()?.trim()
+                                val sameLatestTurn = serverLastUserText == null ||
+                                    localLastUserText == null ||
+                                    localLastUserText == serverLastUserText
+                                if (sameLatestTurn) {
+                                    if (localLastText == serverTrailingAssistant &&
+                                        (snapshot.running || localLast.finishedAt != null)
+                                    ) {
+                                        return@tryUpdate null
+                                    }
+                                    val nonTextParts = localLast.parts.filterNot { it is UIMessagePart.Text }
+                                    val merged = localLast.copy(
+                                        parts = nonTextParts + UIMessagePart.Text(serverTrailingAssistant),
+                                        finishedAt = if (snapshot.running) {
+                                            null
+                                        } else {
+                                            localLast.finishedAt ?: finishedAt
+                                        },
+                                    )
+                                    latest.upsertMessage(nodes.last().id, merged)
+                                } else {
+                                    // 服务端存在本地尚未同步的后续完整轮次：仅追加严格在本地末轮之后的新消息，不重复已有气泡。
+                                    val matchUserIdx = serverMessages.indexOfLast {
+                                        it.role == "user" && it.text.trim() == localLastUserText
+                                    }
+                                    if (matchUserIdx < 0) return@tryUpdate null
+                                    var nextStart = matchUserIdx + 1
+                                    while (nextStart < serverMessages.size && serverMessages[nextStart].role == "assistant") {
+                                        nextStart++
+                                    }
+                                    if (nextStart >= serverMessages.size) return@tryUpdate null
+                                    val appended = serverMessages.subList(nextStart, serverMessages.size).mapIndexed { i, msg ->
+                                        val isTail = nextStart + i == serverMessages.lastIndex
+                                        val role = if (msg.role == "user") MessageRole.USER else MessageRole.ASSISTANT
+                                        UIMessage(
+                                            role = role,
+                                            parts = listOf(UIMessagePart.Text(msg.text)),
+                                            modelId = if (role == MessageRole.ASSISTANT) turn.model.id else null,
+                                            finishedAt = if (role == MessageRole.ASSISTANT && !(isTail && snapshot.running)) {
+                                                finishedAt ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                                            } else {
+                                                null
+                                            },
+                                        ).toMessageNode()
+                                    }
+                                    latest.copy(messageNodes = nodes + appended)
+                                }
+                            }
+
+                            localLast.role == MessageRole.USER -> {
+                                if (serverTrailingAssistant.isEmpty()) return@tryUpdate null
+                                val matchesUser = serverLastUserText == null ||
+                                    localLast.toText().trim() == serverLastUserText
+                                if (!matchesUser) return@tryUpdate null
+                                val reply = UIMessage(
+                                    role = MessageRole.ASSISTANT,
+                                    parts = listOf(UIMessagePart.Text(serverTrailingAssistant)),
+                                    modelId = turn.model.id,
+                                    finishedAt = finishedAt,
+                                )
+                                latest.upsertMessage(Uuid.random(), reply)
+                            }
+
+                            else -> null
+                        }
+                    }
+                    if (updated != null) {
+                        session.flush()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "reconcileHermesTranscript failed for $conversationId", e)
+                }
+            }
+            session.setJob(job, cancelPrevious = false)
         }
     }
 
