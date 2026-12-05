@@ -171,9 +171,9 @@ fun decodeHermesHistoryRows(
                 val toolName = row.string("name") ?: row.string("tool_name") ?: "tool"
                 val input = row["args"].historyValue() ?: row["context"].historyValue()
                 val output = row["result"].historyValue() ?: row["content"].historyValue()
-                val metaObj = (row["tool_result_metadata"] as? JsonObject)
-                    ?: (row["display_metadata"] as? JsonObject)
-                val nestedMeta = metaObj?.get("tool_result_metadata") as? JsonObject
+                val metaObj = (row["tool_result_metadata"].historyValue() as? JsonObject)
+                    ?: (row["display_metadata"].historyValue() as? JsonObject)
+                val nestedMeta = metaObj?.get("tool_result_metadata")?.historyValue() as? JsonObject
                 val outputObj = output as? JsonObject
                 val failed = (row["is_error"] as? JsonPrimitive)?.booleanOrNull == true ||
                     (metaObj?.get("is_error") as? JsonPrimitive)?.booleanOrNull == true ||
