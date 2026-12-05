@@ -416,24 +416,21 @@ object HermesAuthClient {
         val verifier = randomBase64Url(32)
         val challenge = sha256Base64Url(verifier)
         val state = randomBase64Url(24)
-        val authorizeUrl = "$base/auth/native/authorize?" + listOf(
+        val authorizeBaseParams = listOf(
             "provider" to providerName,
             "code_challenge" to challenge,
             "code_challenge_method" to "S256",
             "redirect_uri" to LOOPBACK_NATIVE_REDIRECT,
             "state" to state,
-        ).joinToString("&") { (k, v) -> "$k=${urlEncode(v)}" }
+        )
+        val authorizeUrl = "$base/auth/native/authorize?" +
+            authorizeBaseParams.joinToString("&") { (k, v) -> "$k=${urlEncode(v)}" }
 
         val pkceCookie = try {
-            noRedirectClient.newCall(Request.Builder().url(authorizeUrl).get().build()).execute().use { res ->
-                if (res.code !in 300..399) return null
-                val location = res.header("Location").orEmpty()
-                if (!isSameOriginOrRelative(base, location)) return null
-                extractCookieHeader(res.headers("Set-Cookie"), "hermes_session_pkce") ?: return null
-            }
+            requestNativeAuthorizeCookie(base, authorizeUrl, noRedirectClient)
         } catch (_: Exception) {
             return null
-        }
+        } ?: return null
 
         val loginBody = buildJsonObject {
             put("provider", providerName)
@@ -493,6 +490,33 @@ object HermesAuthClient {
                 providerName = obj.string("provider") ?: providerName,
                 userId = obj.string("user_id") ?: username,
             )
+        }
+    }
+
+    private fun requestNativeAuthorizeCookie(
+        base: String,
+        authorizeUrl: String,
+        noRedirectClient: OkHttpClient,
+        allowPublicHostHopRetry: Boolean = true,
+    ): String? {
+        noRedirectClient.newCall(Request.Builder().url(authorizeUrl).get().build()).execute().use { res ->
+            if (res.code !in 300..399) return null
+            val location = res.header("Location").orEmpty()
+            if (isSameOriginOrRelative(base, location)) {
+                return extractCookieHeader(res.headers("Set-Cookie"), "hermes_session_pkce")
+            }
+            // 通过本地端口转发 / adb reverse 访问带 public_url 的网关时，首跳会 302 到 public_url 并附加 public_host_hop=1；
+            // 带上该标记重试同源地址即可继续 RFC 8252 native broker 流程，拿到可 30 天续期的原生令牌。
+            if (allowPublicHostHopRetry && parseQueryParams(location)["public_host_hop"] == "1") {
+                val sep = if ('?' in authorizeUrl) '&' else '?'
+                return requestNativeAuthorizeCookie(
+                    base = base,
+                    authorizeUrl = "$authorizeUrl${sep}public_host_hop=1",
+                    noRedirectClient = noRedirectClient,
+                    allowPublicHostHopRetry = false,
+                )
+            }
+            return null
         }
     }
 

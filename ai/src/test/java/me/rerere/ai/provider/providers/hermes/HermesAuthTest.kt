@@ -208,6 +208,69 @@ class HermesAuthTest {
     }
 
     @Test
+    fun `loginWithPassword retries native authorize with public_host_hop when gateway redirects to public_url`() = runBlocking {
+        var stashedState = ""
+        var stashedRedirect = ""
+        var authorizeAttempts = 0
+        val client = fakeClient { req ->
+            when (req.url.encodedPath) {
+                "/auth/native/authorize" -> {
+                    authorizeAttempts++
+                    if (req.url.queryParameter("public_host_hop") != "1") {
+                        jsonResponse(
+                            req,
+                            302,
+                            "",
+                            headers = listOf("Location" to "https://ai.ants.ink/hermes/auth/native/authorize?public_host_hop=1"),
+                        )
+                    } else {
+                        stashedState = req.url.queryParameter("state").orEmpty()
+                        stashedRedirect = req.url.queryParameter("redirect_uri").orEmpty()
+                        jsonResponse(
+                            req,
+                            302,
+                            "",
+                            headers = listOf(
+                                "Location" to "/login",
+                                "Set-Cookie" to "hermes_session_pkce=hop-broker-cookie; HttpOnly; Path=/",
+                            ),
+                        )
+                    }
+                }
+
+                "/auth/password-login" -> {
+                    assertEquals("hermes_session_pkce=hop-broker-cookie", req.header("Cookie"))
+                    jsonResponse(
+                        req,
+                        200,
+                        """{"ok":true,"next":"$stashedRedirect?code=hop-code-9&state=$stashedState"}""",
+                    )
+                }
+
+                "/auth/native/token" -> jsonResponse(
+                    req,
+                    200,
+                    """{"access_token":"hop-at","refresh_token":"hop-rt","token_type":"Bearer","expires_at":1800055555,"provider":"basic","user_id":"long"}""",
+                )
+
+                else -> error("Unexpected path: ${req.url}")
+            }
+        }
+
+        val cred = HermesAuthClient.loginWithPassword(
+            baseUrl = "http://127.0.0.1:39328",
+            username = "long",
+            password = "secret",
+            client = client,
+        )
+        assertEquals(2, authorizeAttempts)
+        assertEquals("hop-at", cred.accessToken)
+        assertEquals("hop-rt", cred.refreshToken)
+        assertEquals(1_800_055_555L, cred.expiresAtSeconds)
+        assertEquals("long", cred.userId)
+    }
+
+    @Test
     fun `Keycloak PKCE callback extracts id_token for Hermes self-hosted OIDC and stores encrypted credential`() = runBlocking {
         val (store, _) = testStore()
         val authUrl = HermesAuthClient.startKeycloakLogin(

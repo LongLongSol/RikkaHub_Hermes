@@ -155,6 +155,7 @@ private const val TAG = "RouteActivity"
 private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
+private const val EXTRA_DEBUG_PROVIDER_ID = "debug_provider_id"
 
 /** 打开指定会话的聊天页 */
 fun conversationIntent(context: Context, conversationId: String): Intent =
@@ -269,12 +270,20 @@ class RouteActivity : ComponentActivity() {
             Intent.ACTION_PROCESS_TEXT -> Screen.ShareHandler(
                 text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
             )
-            else -> mediaCreationDestination(intent)
+            else -> debugProviderDestination(intent)
+                ?: mediaCreationDestination(intent)
                 ?: intent.getStringExtra(EXTRA_CONVERSATION_ID)?.let { Screen.Chat(it) }
         }
         if (destination != null && backStack.lastOrNull() != destination) {
             backStack.add(destination)
         }
+    }
+
+    private fun debugProviderDestination(intent: Intent): Screen? {
+        if (!BuildConfig.DEBUG) return null
+        val rawId = intent.getStringExtra(EXTRA_DEBUG_PROVIDER_ID)?.trim().orEmpty()
+        if (rawId.isEmpty()) return null
+        return runCatching { Uuid.parse(rawId) }.getOrNull()?.let { Screen.SettingProviderDetail(it.toString()) }
     }
 
     // 快捷方式没有指定会话，打开一个空会话

@@ -16,10 +16,15 @@ class RequestLoggingInterceptor : Interceptor {
         val startTime = System.currentTimeMillis()
 
         val requestHeaders = request.headers.toMap()
-        val requestBody = request.body?.let { body ->
-            val buffer = Buffer()
-            body.writeTo(buffer)
-            buffer.readUtf8()
+        val sensitiveAuthPath = request.url.encodedPath.contains("/auth/")
+        val requestBody = if (sensitiveAuthPath) {
+            "[REDACTED]"
+        } else {
+            request.body?.let { body ->
+                val buffer = Buffer()
+                body.writeTo(buffer)
+                buffer.readUtf8()
+            }
         }
 
         val response: Response
@@ -64,7 +69,12 @@ class RequestLoggingInterceptor : Interceptor {
 
     private fun okhttp3.Headers.toMap(): Map<String, String> {
         return names().associateWith { name ->
-            if (name.equals("Proxy-Authorization", ignoreCase = true)) {
+            if (
+                name.equals("Authorization", ignoreCase = true) ||
+                name.equals("Cookie", ignoreCase = true) ||
+                name.equals("Set-Cookie", ignoreCase = true) ||
+                name.equals("Proxy-Authorization", ignoreCase = true)
+            ) {
                 "██"
             } else {
                 get(name) ?: ""
