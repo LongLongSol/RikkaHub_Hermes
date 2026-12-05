@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.message.tools
 
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -8,11 +10,17 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.provider.providers.hermes.HermesToolMeta
+import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.ui.richtext.DiffStats
 import me.rerere.ui.richtext.parseDiffStats
+
+/** 侧栏「变更」分区最多保留的最近文件变更条数 */
+const val RECENT_CONVERSATION_DIFF_LIMIT = 10
 
 /** 服务端工具解析后的行级 Diff 视图模型 */
 data class ServerToolDiff(
@@ -20,6 +28,142 @@ data class ServerToolDiff(
     val stats: DiffStats,
     val path: String?,
 )
+
+/** 侧栏「变更」列表中的单条文件修改记录 */
+data class ConversationDiffEntry(
+    val id: String,
+    val path: String,
+    val displayName: String,
+    val directory: String?,
+    val toolName: String,
+    val unifiedDiff: String,
+    val stats: DiffStats,
+    val timestamp: LocalDateTime,
+)
+
+/**
+ * 从当前会话中收集所有文件编辑类工具调用的变更记录，供右滑侧栏「变更」分区展示：
+ * - 覆盖 Hermes 服务端编辑工具（`patch` / 覆盖式 `write_file`）以及本地 `workspace_edit_file`；
+ * - 首次创建文件的 `write_file`、失败调用、无变更调用及非编辑工具会自动过滤；
+ * - 按时间倒序（最新修改在前），最多保留 [limit] 条（默认 10 条）。
+ */
+fun extractRecentConversationDiffs(
+    conversation: Conversation,
+    limit: Int = RECENT_CONVERSATION_DIFF_LIMIT,
+): List<ConversationDiffEntry> {
+    if (limit <= 0) return emptyList()
+    val collected = mutableListOf<ConversationDiffEntry>()
+    for (node in conversation.messageNodes) {
+        val message = node.messages.getOrNull(node.selectIndex) ?: continue
+        val timestamp = message.finishedAt ?: message.createdAt
+        message.parts.forEachIndexed { partIndex, part ->
+            when (part) {
+                is UIMessagePart.ServerTool -> {
+                    val toolName = part.toolName.trim().lowercase()
+                    if (toolName !in PATCH_TOOL_NAMES && toolName !in WRITE_TOOL_NAMES) return@forEachIndexed
+                    val resolved = resolveServerToolDiff(part) ?: return@forEachIndexed
+                    val path = resolved.path?.takeIf { it.isNotBlank() }
+                        ?: extractPathFromUnifiedDiff(resolved.unifiedDiff)
+                        ?: part.toolName
+                    collected.add(
+                        buildConversationDiffEntry(
+                            id = "${message.id}:${part.toolCallId.ifBlank { partIndex.toString() }}",
+                            path = path,
+                            toolName = part.toolName,
+                            unifiedDiff = resolved.unifiedDiff,
+                            stats = resolved.stats,
+                            timestamp = timestamp,
+                        ),
+                    )
+                }
+
+                is UIMessagePart.Tool -> {
+                    if (part.toolName != "workspace_edit_file") return@forEachIndexed
+                    val diff = resolveWorkspaceToolDiff(part) ?: return@forEachIndexed
+                    val inputObj = parseJsonObjectOrNull(part.inputAsJson())
+                    val path = inputObj?.stringField("path")?.takeIf { it.isNotBlank() }
+                        ?: extractPathFromUnifiedDiff(diff)
+                        ?: part.toolName
+                    val stats = parseDiffStats(diff)
+                    if (stats.additions == 0 && stats.deletions == 0) return@forEachIndexed
+                    collected.add(
+                        buildConversationDiffEntry(
+                            id = "${message.id}:${part.toolCallId.ifBlank { partIndex.toString() }}",
+                            path = path,
+                            toolName = part.toolName,
+                            unifiedDiff = diff,
+                            stats = stats,
+                            timestamp = timestamp,
+                        ),
+                    )
+                }
+
+                else -> Unit
+            }
+        }
+    }
+    return collected.asReversed().take(limit)
+}
+
+/** 格式化侧栏「变更」条目的时间文本：当天显示 `HH:mm`，跨天显示 `MM-dd HH:mm`。 */
+fun formatDiffEntryTime(timestamp: LocalDateTime, today: LocalDate): String {
+    val hour = timestamp.hour.toString().padStart(2, '0')
+    val minute = timestamp.minute.toString().padStart(2, '0')
+    return if (timestamp.date == today) {
+        "$hour:$minute"
+    } else {
+        val month = timestamp.monthNumber.toString().padStart(2, '0')
+        val day = timestamp.dayOfMonth.toString().padStart(2, '0')
+        "$month-$day $hour:$minute"
+    }
+}
+
+private fun buildConversationDiffEntry(
+    id: String,
+    path: String,
+    toolName: String,
+    unifiedDiff: String,
+    stats: DiffStats,
+    timestamp: LocalDateTime,
+): ConversationDiffEntry {
+    val normalizedPath = path.trim()
+    val displayName = normalizedPath.substringAfterLast('/').ifBlank { normalizedPath }
+    val directory = normalizedPath.substringBeforeLast('/', "").takeIf { it.isNotBlank() && it != normalizedPath }
+    return ConversationDiffEntry(
+        id = id,
+        path = normalizedPath,
+        displayName = displayName,
+        directory = directory,
+        toolName = toolName,
+        unifiedDiff = unifiedDiff,
+        stats = stats,
+        timestamp = timestamp,
+    )
+}
+
+private fun resolveWorkspaceToolDiff(tool: UIMessagePart.Tool): String? {
+    val raw = if (tool.isExecuted) {
+        tool.output.firstOrNull()?.metadataAs<DiffMetadata>()?.diff
+    } else {
+        val inputObj = parseJsonObjectOrNull(tool.inputAsJson())
+        val path = inputObj?.stringField("path") ?: return null
+        val oldText = inputObj.stringField("old_text") ?: return null
+        val newText = inputObj.stringField("new_text") ?: return null
+        generateUnifiedDiff(oldText, newText, path)
+    } ?: return null
+    return normalizeUnifiedDiff(raw)
+}
+
+private fun extractPathFromUnifiedDiff(diff: String): String? {
+    for (line in diff.lineSequence()) {
+        if (line.startsWith("+++ ")) {
+            val raw = line.removePrefix("+++ ").trim()
+            if (raw == "/dev/null") continue
+            return raw.removePrefix("b/").ifBlank { raw }
+        }
+    }
+    return null
+}
 
 private val PATCH_TOOL_NAMES = setOf("patch", "edit_file", "workspace_edit_file", "apply_patch")
 private val WRITE_TOOL_NAMES = setOf("write_file", "workspace_write_file")
