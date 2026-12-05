@@ -1221,22 +1221,33 @@ class HermesGateway internal constructor(
         }
 
         private suspend fun rpc(method: String, params: JsonObject): JsonObject {
-            val (id, response) = synchronized(stateLock) {
+            val target = synchronized(stateLock) {
+                if (disconnected.isCompleted || connection !== this) {
+                    throw IOException("发送失败：$method")
+                }
                 val id = nextId++
                 val reply = deferredReply(id)
-                try {
-                    send(id, method, params)
-                } catch (e: IOException) {
-                    replies.remove(id)
-                    throw e
-                }
-                id to reply
+                RpcTarget(id, reply)
+            }
+            if (!sendRpcFrame(target, method, params)) {
+                synchronized(stateLock) { replies.remove(target.id) }
+                throw IOException("发送失败：$method")
             }
             try {
-                return response.await()
+                return target.response.await()
             } finally {
-                synchronized(stateLock) { replies.remove(id) }
+                synchronized(stateLock) { replies.remove(target.id) }
             }
+        }
+
+        private fun sendRpcFrame(target: RpcTarget, method: String, params: JsonObject): Boolean {
+            val request = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", target.id)
+                put("method", method)
+                put("params", params)
+            }
+            return sendFrame(request)
         }
 
         private fun drainParkedLiveEvents() {
@@ -1593,6 +1604,11 @@ class HermesGateway internal constructor(
         (get(key) as? JsonPrimitive)?.takeIf { value ->
             value != JsonNull && (value.isString || value.booleanOrNull == null)
         }
+
+    private class RpcTarget(
+        val id: Long,
+        val response: CompletableDeferred<JsonObject>,
+    )
 
     private data class ServerSettlement(val reason: String?, val handledByOther: Boolean)
 
@@ -2065,13 +2081,13 @@ class HermesGateway internal constructor(
         text: String,
         attachments: List<HermesAttachment>,
         remembered: (String, UIMessagePart) -> Unit,
-    ): Flow<StreamChunk> {
+    ): Flow<StreamChunk> = withContext(Dispatchers.IO) {
+        if (attachments.count(HermesAttachment::isImage) > 10) {
+            throw IOException("Hermes 每条消息最多支持 10 张图片。")
+        }
         val current = connectIfNeeded() ?: throw IOException("网关未连接")
         current.checkAttachmentQueue()
         val explicit = current.explicitAttachments
-        if (explicit && attachments.count(HermesAttachment::isImage) > 10) {
-            throw IOException("Hermes 每条消息最多支持 10 张图片。")
-        }
         val images = mutableListOf<JsonObject>()
         val queuedPaths = mutableListOf<String>()
         val refs = mutableListOf<String>()
@@ -2081,9 +2097,9 @@ class HermesGateway internal constructor(
         try {
             if (!explicit) current.attachmentRpc("session.activate") { put("omit_messages", true) }
             for (attachment in attachments.filterNot { it.isImage }) {
-                val data = attachment.readBase64()
+                val dataUrl = "data:${attachment.mime};base64,${attachment.readBase64()}"
                 val result = current.attachmentRpc("file.attach") {
-                    put("data_url", "data:${attachment.mime};base64,$data")
+                    put("data_url", dataUrl)
                     put("name", attachment.name)
                 }
                 val ref = result.string("ref_text")?.takeIf { it.startsWith("@file:") }
@@ -2129,9 +2145,13 @@ class HermesGateway internal constructor(
                 if (connection !== current) throw IOException("上传期间 Hermes 连接已断开")
                 current.submit(prompt, images, ack)
             }
-            withTimeoutOrNull(60_000L) { ack.await() } ?: throw IOException("未收到发送确认，请重新打开会话查看")
+            withTimeoutOrNull(60_000L) { ack.await() } ?: run {
+                val timeout = IOException("未收到发送确认，请重新打开会话查看")
+                failTurn(timeout)
+                throw timeout
+            }
             localParts.forEach(remembered)
-            return chunks
+            chunks
         } catch (e: Exception) {
             val rollbackFailed = withContext(NonCancellable) {
                 queuedPaths.asReversed().map { path ->

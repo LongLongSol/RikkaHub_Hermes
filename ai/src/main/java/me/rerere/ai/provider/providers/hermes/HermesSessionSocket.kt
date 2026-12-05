@@ -149,6 +149,8 @@ internal class HermesSessionSocket(
         private var nextId = 1L
         private val links = mutableSetOf<Link>()
         private val replies = mutableMapOf<Long, Reply>()
+        // 帧构造与发送串行化，保证线上顺序与 id 分配一致，同时不占用 lock。
+        private val sendLock = Any()
 
         fun attachedRuntime(storedId: String): String? = synchronized(lock) {
             links.firstOrNull { it.storedId == storedId }?.runtimeId
@@ -165,14 +167,29 @@ internal class HermesSessionSocket(
             replies.values.removeAll { it.link === link }
         }
 
-        fun send(link: Link, frame: JsonObject): Boolean = synchronized(lock) {
-            if (closed || link !in links) return false
-            val method = frame.string("method") ?: return socket.send(frame.toString())
+        fun send(link: Link, frame: JsonObject): Boolean {
+            val method = frame.string("method")
+            if (method == null) {
+                synchronized(sendLock) {
+                    if (synchronized(lock) { closed || link !in links }) return false
+                    return socket.send(frame.toString())
+                }
+            }
             val id = frame["id"] as? JsonPrimitive ?: return false
-            val wireId = nextId++
-            replies[wireId] = Reply(link, id, method == "session.resume" || method == "session.create")
-            socket.send(JsonObject(frame + ("id" to JsonPrimitive(wireId))).toString()).also {
-                if (!it) replies.remove(wireId)
+            val wireId = synchronized(lock) {
+                if (closed || link !in links) return false
+                val assigned = nextId++
+                replies[assigned] = Reply(link, id, method == "session.resume" || method == "session.create")
+                assigned
+            }
+            synchronized(sendLock) {
+                if (synchronized(lock) { closed || link !in links }) {
+                    synchronized(lock) { replies.remove(wireId) }
+                    return false
+                }
+                return socket.send(JsonObject(frame + ("id" to JsonPrimitive(wireId))).toString()).also { sent ->
+                    if (!sent) synchronized(lock) { replies.remove(wireId) }
+                }
             }
         }
 
@@ -180,13 +197,13 @@ internal class HermesSessionSocket(
             val deferred = CompletableDeferred<JsonObject>()
             val id = synchronized(lock) {
                 if (closed) throw IOException("Hermes 连接已关闭")
-                val id = nextId++
-                replies[id] = Reply(null, JsonPrimitive(id), false, deferred)
-                if (!socket.send(requestFrame(id, method, params).toString())) {
-                    replies.remove(id)
-                    throw IOException("发送失败：$method")
-                }
-                id
+                val assigned = nextId++
+                replies[assigned] = Reply(null, JsonPrimitive(assigned), false, deferred)
+                assigned
+            }
+            if (!sendWireRpc(id, method, params)) {
+                synchronized(lock) { replies.remove(id) }
+                throw IOException("发送失败：$method")
             }
             val frame = try {
                 withTimeoutOrNull(30_000L) { deferred.await() } ?: throw IOException("Hermes 请求超时：$method")
@@ -200,6 +217,12 @@ internal class HermesSessionSocket(
             }
             return frame["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少 result")
         }
+
+        private fun sendWireRpc(id: Long, method: String, params: JsonObject): Boolean =
+            synchronized(sendLock) {
+                if (synchronized(lock) { closed }) return false
+                socket.send(requestFrame(id, method, params).toString())
+            }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
