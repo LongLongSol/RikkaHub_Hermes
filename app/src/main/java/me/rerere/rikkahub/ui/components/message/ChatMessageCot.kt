@@ -87,8 +87,8 @@ fun List<UIMessagePart>.groupMessageParts(separateServerTools: Boolean = false):
                 currentThinkingSteps.add(ThinkingStep.NoticeStep(part))
             }
 
-            // 只承载 thoughtSignature 等元数据的空文本不显示，也不打断思考块
-            is UIMessagePart.Text if part.text.isEmpty() -> Unit
+            // 只承载 thoughtSignature 等元数据的空文本或纯空白不显示，也不打断思考块
+            is UIMessagePart.Text if part.text.isBlank() -> Unit
 
             else -> {
                 flushThinkingSteps()

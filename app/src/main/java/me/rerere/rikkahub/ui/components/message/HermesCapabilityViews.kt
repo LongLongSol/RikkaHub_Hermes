@@ -235,7 +235,7 @@ internal fun ChainOfThoughtScope.HermesSubagentStep(tool: UIMessagePart.ServerTo
     val loading = !tool.isFinished
     val failed = tool.status == ServerToolStatus.FAILED
     val info = remember(tool) { HermesToolMeta.extractSubagentInfo(tool) }
-    var expanded by remember(tool.toolCallId, failed) { mutableStateOf(failed) }
+    var expanded by remember(tool.toolCallId) { mutableStateOf(false) }
     val color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
     val duration = remember(info.durationSeconds) { HermesToolMeta.formatDuration(info.durationSeconds) }
     val badgeText = remember(loading, failed, info.toolCount, duration, info.status) {

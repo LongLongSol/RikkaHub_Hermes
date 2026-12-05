@@ -55,6 +55,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withLink
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.util.fastAll
@@ -308,6 +309,10 @@ fun ChatMessage(
 // 思考链折叠时默认保留的尾部步骤数
 private const val COLLAPSED_VISIBLE_STEPS = 2
 
+// Hermes 多步思考/工具链紧凑折叠窗口配置：保留最近 3–5 条并允许窗口内上滑回看
+private const val HERMES_COLLAPSED_VISIBLE_STEPS = 3
+private val HERMES_COLLAPSED_VIEWPORT_MAX_HEIGHT = 176.dp
+
 @OptIn(FlowPreview::class)
 @Composable
 private fun MessagePartsBlock(
@@ -365,24 +370,26 @@ private fun MessagePartsBlock(
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts, isHermes) { parts.groupMessageParts(separateServerTools = isHermes) }
+    val groupedParts = remember(parts) { parts.groupMessageParts() }
     groupedParts.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
                 if (block.steps.isNotEmpty()) {
                     val isReasoningOnlyBlock = block.steps.fastAll { it is ThinkingStep.ReasoningStep }
+                    val baseCollapsedVisible = if (isHermes) HERMES_COLLAPSED_VISIBLE_STEPS else COLLAPSED_VISIBLE_STEPS
                     // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
                     val firstPendingIndex = block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
                     val collapsedVisibleCount = if (firstPendingIndex == -1) {
-                        COLLAPSED_VISIBLE_STEPS
+                        baseCollapsedVisible
                     } else {
-                        maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
+                        maxOf(baseCollapsedVisible, block.steps.size - firstPendingIndex)
                     }
                     ChainOfThought(
                         modifier = Modifier.animateContentSize(),
                         steps = block.steps,
                         collapsedVisibleCount = collapsedVisibleCount,
                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                        collapsedViewportMaxHeight = if (isHermes) HERMES_COLLAPSED_VIEWPORT_MAX_HEIGHT else Dp.Unspecified,
                         cardColors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                         ),
@@ -395,7 +402,7 @@ private fun MessagePartsBlock(
                                         model = model,
                                         assistant = displayAssistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
-                                        autoPreview = !isHermes,
+                                        autoPreview = true,
                                     )
                                 }
                             }

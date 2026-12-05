@@ -9,11 +9,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardColors
 import androidx.compose.material3.CardDefaults
@@ -23,19 +26,27 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
 import me.rerere.hugeicons.HugeIcons
@@ -50,7 +61,8 @@ import me.rerere.rikkahub.R
  * 以时间线/步骤卡片的形式展示一组思考过程。
  *
  * 适用于承载推理步骤、工具调用步骤，或两者混合的链式内容。组件支持：
- * - 在步骤较多时自动折叠，仅展示最后若干步
+ * - 在步骤较多时自动折叠，仅展示最后若干步；设置 [collapsedViewportMaxHeight] 时保留全部步骤于限高可滚动窗口，
+ *   默认自动滚到最新几条、允许手动上滑查看更早记录，点击顶部控制条展开全部
  * - 点击顶部控制条展开/收起全部步骤
  * - 通过 [collapsedAdaptiveWidth] 控制折叠态是否保持自适应宽度
  *
@@ -59,6 +71,7 @@ import me.rerere.rikkahub.R
  * @param steps 需要渲染的步骤数据列表
  * @param collapsedVisibleCount 折叠时保留可见的尾部步骤数
  * @param collapsedAdaptiveWidth 是否在折叠态下使用内容自适应宽度
+ * @param collapsedViewportMaxHeight 非 [Dp.Unspecified] 时，折叠态以该最大高度渲染可滚动的紧凑窗口
  * @param content 每个步骤的具体 UI，由 [ChainOfThoughtScope] 提供步骤构建能力
  */
 @Composable
@@ -70,11 +83,30 @@ fun <T> ChainOfThought(
     steps: List<T>,
     collapsedVisibleCount: Int = 2,
     collapsedAdaptiveWidth: Boolean = false,
+    collapsedViewportMaxHeight: Dp = Dp.Unspecified,
     content: @Composable ChainOfThoughtScope.(T) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
     val canCollapse = steps.size > collapsedVisibleCount
+    val useCompactScroll = !expanded && canCollapse && collapsedViewportMaxHeight != Dp.Unspecified
     val shouldFillCollapseControlWidth = expanded || !collapsedAdaptiveWidth
+    val scrollState = rememberScrollState()
+
+    if (useCompactScroll) {
+        var didInitialScroll by remember { mutableStateOf(false) }
+        LaunchedEffect(steps.size) {
+            withFrameNanos { }
+            val target = scrollState.maxValue
+            if (target in 1 until Int.MAX_VALUE) {
+                if (!didInitialScroll) {
+                    scrollState.scrollTo(target)
+                    didInitialScroll = true
+                } else {
+                    scrollState.animateScrollTo(target)
+                }
+            }
+        }
+    }
 
     Card(
         modifier = modifier,
@@ -88,7 +120,7 @@ fun <T> ChainOfThought(
                     animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec()
                 ),
         ) {
-            val visibleSteps = if (expanded || !canCollapse) {
+            val visibleSteps = if (expanded || !canCollapse || useCompactScroll) {
                 steps
             } else {
                 steps.takeLast(collapsedVisibleCount)
@@ -143,7 +175,39 @@ fun <T> ChainOfThought(
             val lineColor = MaterialTheme.colorScheme.outlineVariant
             // 每个步骤只绘制自己的连线分段并在节点处留空，
             // 避免使用离屏合成 + BlendMode.Clear（离屏层过大时部分设备会退化，节点区域被清成黑块）。
-            Column {
+            val stepsModifier = if (useCompactScroll) {
+                Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { alpha = 0.99f }
+                    .drawWithCache {
+                        val fadeHeightPx = 18.dp.toPx()
+                        onDrawWithContent {
+                            drawContent()
+                            if (scrollState.value > 0 && size.height > 1f) {
+                                val fadeFraction = (fadeHeightPx / size.height).coerceIn(0f, 0.35f)
+                                val brush = Brush.verticalGradient(
+                                    startY = 0f,
+                                    endY = size.height,
+                                    colorStops = arrayOf(
+                                        0.0f to Color.Transparent,
+                                        fadeFraction to Color.Black,
+                                        1.0f to Color.Black,
+                                    ),
+                                )
+                                drawRect(
+                                    brush = brush,
+                                    size = Size(size.width, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
+                    }
+                    .heightIn(max = collapsedViewportMaxHeight)
+                    .verticalScroll(scrollState)
+            } else {
+                Modifier
+            }
+            Column(modifier = stepsModifier) {
                 visibleSteps.fastForEachIndexed { index, step ->
                     val isFirst = index == 0
                     val isLast = index == visibleSteps.lastIndex

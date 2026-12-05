@@ -100,7 +100,7 @@ private object DefaultServerToolRenderer : ServerToolUIRenderer {
             HermesToolMeta.classifyToolKind(tool.toolName, tool.metadata)
         }
         val color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
-        var expanded by remember(tool.toolCallId, failed) { mutableStateOf(failed) }
+        var expanded by remember(tool.toolCallId) { mutableStateOf(false) }
         val (headline, detail) = remember(tool) { HermesToolMeta.extractHeadline(tool) }
         val progressText = remember(tool.metadata) {
             (tool.metadata?.get(HermesToolMeta.KEY_PROGRESS_TEXT) as? JsonPrimitive)
@@ -111,6 +111,7 @@ private object DefaultServerToolRenderer : ServerToolUIRenderer {
         val badgeText = when {
             loading && progressText != null -> progressText
             !loading && durationText != null -> durationText
+            failed -> "失败"
             else -> null
         }
         val stepIcon = when {
@@ -147,7 +148,7 @@ private object DefaultServerToolRenderer : ServerToolUIRenderer {
                     style = MaterialTheme.typography.titleSmall,
                     color = color,
                     modifier = Modifier.shimmer(isLoading = loading),
-                    maxLines = 2,
+                    maxLines = if (expanded) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             },
