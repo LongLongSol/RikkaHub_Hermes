@@ -1,14 +1,12 @@
 package me.rerere.rikkahub.ui.pages.hermes
 
-import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
-import me.rerere.ai.provider.providers.hermes.HermesAuthMethod
+import me.rerere.ai.provider.providers.hermes.HermesAuthException
 import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.rikkahub.ui.components.message.foldLongToolText
-import me.rerere.rikkahub.utils.CrashHandler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,6 +21,10 @@ class HermesUxHelpersTest {
         assertEquals("认证已失效", auth.title)
         assertEquals(HermesErrorAction.OPEN_SETTINGS, auth.action)
         assertEquals("取票失败：HTTP 401", auth.raw)
+
+        val badPassword = classifyHermesError("用户名或密码错误（HTTP 401）")
+        assertEquals("认证已失效", badPassword.title)
+        assertEquals(HermesErrorAction.OPEN_SETTINGS, badPassword.action)
 
         val proxy = classifyHermesError("Hermes 代理认证失败，请检查用户名和密码")
         assertEquals("代理认证失败", proxy.title)
@@ -85,7 +87,7 @@ class HermesUxHelpersTest {
     }
 
     @Test
-    fun `usage summary, model short name, profile resolution, and auth credential description work as expected`() {
+    fun `usage summary, model short name, profile resolution, and password auth display work as expected`() {
         assertEquals("claude-sonnet-4", shortHermesModelName("anthropic/claude-sonnet-4"))
         assertNull(shortHermesModelName("   "))
 
@@ -111,14 +113,12 @@ class HermesUxHelpersTest {
 
         val (signedOutTitle, signedOutSub) = HermesAuthManager.describeCredential(null, "")
         assertEquals("未连接", signedOutTitle)
-        assertTrue("连接 / 登录" in signedOutSub)
+        assertTrue("连接" in signedOutSub)
 
         val connected = HermesAuthManager.describeConnection(
             HermesAuthCredential(
-                accessToken = "at",
-                refreshToken = "rt",
-                authMethod = HermesAuthMethod.NATIVE_BROKER,
-                userId = "long",
+                username = "long",
+                password = "secret",
             ),
             "",
         )
@@ -126,40 +126,15 @@ class HermesUxHelpersTest {
         assertEquals("已连接", connected.statusLabel)
         assertEquals("long", connected.accountLabel)
         assertTrue("long" in connected.detail)
+        assertTrue("自动登录" in connected.detail)
 
+        val authMsg = HermesAuthManager.formatFriendlyError(HermesAuthException("用户名或密码错误（HTTP 401）"))
+        assertTrue("用户名或密码错误" in authMsg)
         val timeoutMsg = HermesAuthManager.formatFriendlyError(java.net.SocketTimeoutException("timeout"))
         assertTrue("超时" in timeoutMsg)
         val dnsMsg = HermesAuthManager.formatFriendlyError(java.net.UnknownHostException("no host"))
         assertTrue("域名" in dnsMsg)
         val connMsg = HermesAuthManager.formatFriendlyError(java.net.ConnectException("refused"))
         assertTrue("无法连接" in connMsg)
-
-        val reauth = HermesAuthManager.describeConnection(
-            HermesAuthCredential(
-                accessToken = "old-at",
-                refreshToken = "",
-                authMethod = HermesAuthMethod.NATIVE_BROKER,
-                userId = "long",
-                requiresReauth = true,
-                reauthReason = HermesAuthClient.DEFAULT_REAUTH_MESSAGE,
-            ),
-            "",
-        )
-        assertFalse(reauth.connected)
-        assertTrue(reauth.needsReauth)
-        assertTrue("重新登录" in reauth.statusLabel)
-        assertTrue("long" in reauth.detail)
-
-        val reauthBanner = classifyHermesError(HermesAuthClient.DEFAULT_REAUTH_MESSAGE)
-        assertEquals("需要重新登录", reauthBanner.title)
-        assertEquals(HermesErrorAction.OPEN_SETTINGS, reauthBanner.action)
-
-        val scrubbed = CrashHandler.scrubSensitiveTokens(
-            "Failed Authorization: Bearer eyJhbGciOi.secret.sig refresh_token=rt_secret_999 hermes-gateway-ticket.tkt12345",
-        )
-        assertFalse(scrubbed.contains("eyJhbGciOi.secret.sig"))
-        assertFalse(scrubbed.contains("rt_secret_999"))
-        assertFalse(scrubbed.contains("tkt12345"))
-        assertTrue(scrubbed.contains("[REDACTED]"))
     }
 }

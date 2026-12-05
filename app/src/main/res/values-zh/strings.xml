@@ -1948,6 +1948,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_display_page_auto_preview_html_svg_desc">在回复生成过程中自动预览 HTML 代码块。</string>
 
   <string name="hermes_server_url">服务器地址</string>
+  <string name="hermes_username">用户名</string>
+  <string name="hermes_password">密码</string>
   <string name="setting_provider_hermes">Hermes</string>
-  <string name="setting_provider_hermes_desc">连接你自己的 Hermes 服务器（填服务器地址后点击登录）</string>
+  <string name="setting_provider_hermes_desc">连接你自己的 Hermes 服务器（填写地址与账号密码连接）</string>
 </resources>

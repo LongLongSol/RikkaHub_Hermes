@@ -36,26 +36,11 @@ object CrashHandler {
             .edit { remove(KEY_CRASHED).remove(KEY_STACKTRACE) }
     }
 
-    private val SENSITIVE_PATTERNS = listOf(
-        Regex("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+") to "$1[REDACTED]",
-        Regex("(?i)((?:access|refresh|id)_token[\"'=:\\s]+)[A-Za-z0-9._~+/=-]+") to "$1[REDACTED]",
-        Regex("(?i)(hermes-gateway-ticket\\.)[A-Za-z0-9._~+/=-]+") to "$1[REDACTED]",
-    )
-
-    internal fun scrubSensitiveTokens(raw: String): String {
-        var result = raw
-        for ((pattern, replacement) in SENSITIVE_PATTERNS) {
-            result = pattern.replace(result, replacement)
-        }
-        return result
-    }
-
     private fun markCrashed(context: Context, thread: Thread, throwable: Throwable) {
-        val rawTrace = buildString {
+        val stackTrace = buildString {
             appendLine("Thread: ${thread.name}")
             appendLine(throwable.stackTraceToString())
-        }
-        val stackTrace = scrubSensitiveTokens(rawTrace).take(MAX_STACKTRACE_LENGTH)
+        }.take(MAX_STACKTRACE_LENGTH)
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit(commit = true) {
                 putBoolean(KEY_CRASHED, true)

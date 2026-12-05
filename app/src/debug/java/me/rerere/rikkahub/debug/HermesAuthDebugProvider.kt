@@ -16,7 +16,6 @@ import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
-import me.rerere.ai.provider.providers.hermes.HermesAuthMethod
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
@@ -34,8 +33,8 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Debug-only ContentProvider that allows `adb shell` (UID 2000 / root / self) to:
  * - list configured Hermes providers (redacted, no secrets),
- * - probe gateway reachability from inside the emulator over `adb reverse`,
- * - stream a Hermes credential payload over `adb shell content write` stdin (zero argv, zero disk)
+ * - probe gateway health from inside the emulator,
+ * - stream a Hermes username/password payload over `adb shell content write` stdin (zero argv, zero disk)
  *   into [HermesCredentialStore] (Android Keystore AES-256-GCM) and sync [SettingsStore],
  * - read back sanitized import status via `adb shell content read`.
  *
@@ -46,13 +45,8 @@ class HermesAuthDebugProvider : ContentProvider() {
     @Serializable
     private data class ImportPayload(
         val providerId: String = "",
-        val accessToken: String = "",
-        val refreshToken: String = "",
-        val expiresAtSeconds: Long = 0L,
-        val authMethod: String = HermesAuthMethod.PASSWORD.name,
-        val providerName: String = "basic",
-        val userId: String = "",
         val username: String = "",
+        val password: String = "",
         val verify: Boolean = true,
         val verifyBaseUrl: String = "",
         val updateBaseUrl: Boolean = false,
@@ -63,10 +57,7 @@ class HermesAuthDebugProvider : ContentProvider() {
         val ok: Boolean,
         val providerId: String = "",
         val providerDisplayName: String = "",
-        val authMethod: String = "",
-        val userId: String = "",
-        val canAutoRefresh: Boolean = false,
-        val expiresAtSeconds: Long = 0L,
+        val username: String = "",
         val verified: Boolean = false,
         val statusTitle: String = "",
         val statusSubtitle: String = "",
@@ -81,13 +72,6 @@ class HermesAuthDebugProvider : ContentProvider() {
         val baseUrl: String,
         val username: String,
         val loggedIn: Boolean,
-        val authMethod: String,
-        val canAutoRefresh: Boolean,
-        val requiresReauth: Boolean = false,
-        val issuedAtSeconds: Long = 0L,
-        val expiresAtSeconds: Long = 0L,
-        val expiresInSeconds: Long = 0L,
-        val tokenFingerprint: String = "",
         val statusTitle: String,
         val statusSubtitle: String,
     )
@@ -105,11 +89,6 @@ class HermesAuthDebugProvider : ContentProvider() {
         val providerId: String = "",
         val baseUrl: String = "",
         val healthCode: Int = 0,
-        val authRequired: Boolean = true,
-        val supportsPassword: Boolean = false,
-        val supportsNativePkce: Boolean = false,
-        val passwordProviderName: String = "",
-        val version: String = "",
         val error: String = "",
     )
 
@@ -127,7 +106,7 @@ class HermesAuthDebugProvider : ContentProvider() {
     private val executor = Executors.newCachedThreadPool()
     private val lastImport = AtomicReference<InFlightImport?>(null)
 
-    /** Dedicated HTTP client with zero logging interceptors so tokens never touch logcat. */
+    /** Dedicated HTTP client with zero logging interceptors so passwords/tokens never touch logcat. */
     private val noLogClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -156,7 +135,7 @@ class HermesAuthDebugProvider : ContentProvider() {
             path == "probe" && !mode.contains('w') -> {
                 val providerId = uri.getQueryParameter("providerId").orEmpty()
                 val overrideUrl = uri.getQueryParameter("baseUrl").orEmpty()
-                val response = runProbe(appContext, providerId, overrideUrl)
+                val response = runProbe(providerId, overrideUrl)
                 pipeJson(json.encodeToString(response))
             }
             else -> throw FileNotFoundException("Unsupported debug auth path or mode: /$path ($mode)")
@@ -169,13 +148,6 @@ class HermesAuthDebugProvider : ContentProvider() {
         return when (method) {
             "clear" -> {
                 val result = clearCredential(appContext, arg.orEmpty())
-                Bundle().apply {
-                    putBoolean("ok", result.first)
-                    putString("message", result.second)
-                }
-            }
-            "expire_access_token" -> {
-                val result = expireAccessTokenForTest(appContext, arg.orEmpty())
                 Bundle().apply {
                     putBoolean("ok", result.first)
                     putString("message", result.second)
@@ -229,8 +201,7 @@ class HermesAuthDebugProvider : ContentProvider() {
             try {
                 rawBytes = readBoundedBytes(readFd, MAX_PAYLOAD_BYTES)
                 val payload = json.decodeFromString<ImportPayload>(rawBytes.toString(Charsets.UTF_8))
-                if (payload.accessToken.isNotBlank()) secretsToScrub.add(payload.accessToken)
-                if (payload.refreshToken.isNotBlank()) secretsToScrub.add(payload.refreshToken)
+                if (payload.password.isNotBlank()) secretsToScrub.add(payload.password)
                 flight.status = importCredential(appContext, payload)
             } catch (e: Throwable) {
                 flight.status = ImportStatus(
@@ -258,15 +229,13 @@ class HermesAuthDebugProvider : ContentProvider() {
     }
 
     private fun importCredential(appContext: Context, payload: ImportPayload): ImportStatus {
-        val accessToken = payload.accessToken.trim()
-        val refreshToken = payload.refreshToken.trim()
-        if (accessToken.isBlank()) {
-            return ImportStatus(ok = false, error = "导入载荷缺少 accessToken")
+        val username = payload.username.trim()
+        val password = payload.password
+        if (username.isBlank()) {
+            return ImportStatus(ok = false, error = "导入载荷缺少 username")
         }
-        val method = runCatching { HermesAuthMethod.valueOf(payload.authMethod.trim()) }.getOrNull()
-            ?: return ImportStatus(ok = false, error = "不支持的认证方式：${payload.authMethod}")
-        if (method == HermesAuthMethod.PASSWORD && refreshToken.isBlank()) {
-            return ImportStatus(ok = false, error = "密码登录凭据缺少 refreshToken")
+        if (password.isEmpty()) {
+            return ImportStatus(ok = false, error = "导入载荷缺少 password")
         }
 
         val settingsStore = settingsStore()
@@ -283,66 +252,42 @@ class HermesAuthDebugProvider : ContentProvider() {
         val resolvedId = target.id.toString()
 
         var verified = false
-        var verifiedUserId: String? = null
-        var verifiedProvider: String? = null
+        var sessionToken = ""
         val verifyUrl = payload.verifyBaseUrl.trim().ifBlank { target.baseUrl.trim() }
         if (payload.verify) {
             if (verifyUrl.isBlank()) {
                 return ImportStatus(ok = false, error = "未配置 Hermes 服务器地址，无法验证凭据")
             }
-            val verification = runBlocking {
-                HermesAuthClient.verifyToken(verifyUrl, accessToken, noLogClient)
+            val login = runBlocking {
+                HermesAuthClient.loginWithPassword(verifyUrl, username, password, noLogClient)
             }
-            if (!verification.ticketMinted) {
-                return ImportStatus(ok = false, error = "网关未签发有效的 WebSocket 票据")
+            runBlocking {
+                HermesAuthClient.verifyWsConnection(verifyUrl, login.sessionToken, noLogClient)
             }
+            sessionToken = login.sessionToken
             verified = true
-            verifiedUserId = verification.userId
-            verifiedProvider = verification.provider
         }
 
-        val basicClaims = HermesAuthClient.parseBasicTokenClaims(accessToken)
-        val jwtClaims = HermesAuthClient.parseJwtClaims(accessToken)
-        val resolvedUserId = payload.userId.trim()
-            .ifBlank { verifiedUserId.orEmpty().trim() }
-            .ifBlank { payload.username.trim() }
-            .ifBlank { basicClaims?.sub.orEmpty() }
-            .ifBlank { jwtClaims?.displayUser.orEmpty() }
-        val resolvedProviderName = payload.providerName.trim()
-            .ifBlank { verifiedProvider.orEmpty().trim() }
-            .ifBlank { "basic" }
-        val resolvedExpiresAt = payload.expiresAtSeconds
-            .takeIf { it > 0L }
-            ?: basicClaims?.exp
-            ?: jwtClaims?.exp
-            ?: 0L
-
-        val now = System.currentTimeMillis() / 1000L
-        val resolvedIssuedAt = basicClaims?.iat ?: jwtClaims?.iat ?: now
-        val resolvedExpiresIn = if (resolvedExpiresAt > resolvedIssuedAt) resolvedExpiresAt - resolvedIssuedAt else 0L
-
         val credential = HermesAuthCredential(
-            accessToken = accessToken,
-            refreshToken = refreshToken,
-            issuedAtSeconds = resolvedIssuedAt,
-            expiresAtSeconds = resolvedExpiresAt,
-            expiresInSeconds = resolvedExpiresIn,
-            authMethod = method,
-            providerName = resolvedProviderName,
-            userId = resolvedUserId,
+            username = username,
+            password = password,
         )
+        val newBaseUrl = if (payload.updateBaseUrl && verifyUrl.isNotBlank()) verifyUrl else target.baseUrl
 
         val store = HermesCredentialStore.forContext(appContext)
-        store.save(resolvedId, credential)
+        store.save(
+            providerId = resolvedId,
+            credential = credential,
+            baseUrl = newBaseUrl,
+            sessionToken = sessionToken,
+        )
 
-        // Confirm Android Keystore AES-GCM round-trip decryption succeeds immediately.
         val loaded = store.load(resolvedId)
             ?: return ImportStatus(ok = false, error = "凭据写入后 Keystore 解密回读失败")
-        if (loaded.accessToken != credential.accessToken || loaded.refreshToken != credential.refreshToken) {
+        if (loaded.username != credential.username || loaded.password != credential.password) {
             return ImportStatus(ok = false, error = "凭据写入后回读校验不一致")
         }
 
-        val newBaseUrl = if (payload.updateBaseUrl && verifyUrl.isNotBlank()) verifyUrl else target.baseUrl
         runBlocking {
             settingsStore.update { old ->
                 old.copy(
@@ -366,10 +311,7 @@ class HermesAuthDebugProvider : ContentProvider() {
             ok = true,
             providerId = resolvedId,
             providerDisplayName = target.name,
-            authMethod = loaded.authMethod.name,
-            userId = loaded.userId,
-            canAutoRefresh = loaded.canAutoRefresh,
-            expiresAtSeconds = loaded.expiresAtSeconds,
+            username = loaded.username,
             verified = verified,
             statusTitle = title,
             statusSubtitle = subtitle,
@@ -388,15 +330,8 @@ class HermesAuthDebugProvider : ContentProvider() {
                 name = p.name,
                 enabled = p.enabled,
                 baseUrl = p.baseUrl,
-                username = cred?.userId.orEmpty(),
-                loggedIn = cred != null && !cred.requiresReauth,
-                authMethod = cred?.authMethod?.name.orEmpty(),
-                canAutoRefresh = cred?.canAutoRefresh == true,
-                requiresReauth = cred?.requiresReauth == true,
-                issuedAtSeconds = cred?.issuedAtSeconds ?: 0L,
-                expiresAtSeconds = cred?.expiresAtSeconds ?: 0L,
-                expiresInSeconds = cred?.expiresInSeconds ?: 0L,
-                tokenFingerprint = cred?.accessToken?.takeIf { it.isNotBlank() }?.let(::sha256Short).orEmpty(),
+                username = cred?.username.orEmpty(),
+                loggedIn = cred != null,
                 statusTitle = title,
                 statusSubtitle = subtitle,
             )
@@ -406,7 +341,7 @@ class HermesAuthDebugProvider : ContentProvider() {
         ProvidersResponse(ok = false, error = sanitizeError(e.message ?: "读取提供商配置失败", emptyList()))
     }
 
-    private fun runProbe(appContext: Context, providerId: String, overrideUrl: String): ProbeResponse = runCatching {
+    private fun runProbe(providerId: String, overrideUrl: String): ProbeResponse = runCatching {
         val settings = runBlocking { settingsStore().awaitLoaded() }
         val target = resolveHermesProvider(settings.providers, providerId)
         val rawUrl = overrideUrl.trim().ifBlank { target?.baseUrl?.trim().orEmpty() }.trimEnd('/')
@@ -425,22 +360,16 @@ class HermesAuthDebugProvider : ContentProvider() {
                 error = "模拟器访问 $rawUrl/api/health 返回 HTTP $healthCode",
             )
         }
-        val discovery = runBlocking { HermesAuthClient.discover(rawUrl, noLogClient) }
         ProbeResponse(
             ok = true,
             providerId = target?.id?.toString().orEmpty(),
             baseUrl = rawUrl,
             healthCode = healthCode,
-            authRequired = discovery.authRequired,
-            supportsPassword = discovery.supportsPassword,
-            supportsNativePkce = discovery.supportsNativePkce,
-            passwordProviderName = discovery.passwordProviderName,
-            version = discovery.version.orEmpty(),
         )
     }.getOrElse { e ->
         ProbeResponse(
             ok = false,
-            error = sanitizeError(e.message ?: "模拟器经 adb reverse 探测网关失败", emptyList()),
+            error = sanitizeError(e.message ?: "模拟器探测网关失败", emptyList()),
         )
     }
 
@@ -464,39 +393,6 @@ class HermesAuthDebugProvider : ContentProvider() {
         true to "已清除本地加密凭据（$resolvedId）"
     }.getOrElse { e ->
         false to sanitizeError(e.message ?: "清除凭据失败", emptyList())
-    }
-
-    /** Debug-only helper: expire ONLY the stored access token while keeping the real refresh token intact. */
-    private fun expireAccessTokenForTest(appContext: Context, providerId: String): Pair<Boolean, String> = runCatching {
-        val settings = runBlocking { settingsStore().awaitLoaded() }
-        val target = resolveHermesProvider(settings.providers, providerId)
-            ?: return false to "未找到 Hermes 提供商"
-        val resolvedId = target.id.toString()
-        val store = HermesCredentialStore.forContext(appContext)
-        val current = store.load(resolvedId)
-            ?: return false to "当前提供商未保存加密凭据"
-        if (!current.canAutoRefresh) {
-            return false to "当前凭据没有可用的 refreshToken，无法测试自动续期"
-        }
-        val now = System.currentTimeMillis() / 1000L
-        val expired = current.copy(
-            accessToken = "expired-debug-access-token-$now",
-            issuedAtSeconds = now - 3600L,
-            expiresAtSeconds = now - 60L,
-            expiresInSeconds = 3540L,
-            requiresReauth = false,
-            reauthReason = "",
-        )
-        store.save(resolvedId, expired, silent = true)
-        val fp = sha256Short(expired.accessToken)
-        true to "已将 accessToken 设为过期（expiresAt=${expired.expiresAtSeconds}, fp=$fp），refreshToken 保持不变"
-    }.getOrElse { e ->
-        false to sanitizeError(e.message ?: "设置过期令牌失败", emptyList())
-    }
-
-    private fun sha256Short(value: String): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-        return digest.take(4).joinToString("") { "%02x".format(it) }
     }
 
     private fun resolveHermesProvider(providers: List<ProviderSetting>, requestedId: String): ProviderSetting.Hermes? {
@@ -551,7 +447,6 @@ class HermesAuthDebugProvider : ContentProvider() {
                 clean = clean.replace(secret, "[REDACTED]")
             }
         }
-        // Also scrub Bearer / token patterns defensively.
         clean = BEARER_REGEX.replace(clean, "Bearer [REDACTED]")
         return clean.take(240).ifBlank { "未知错误" }
     }

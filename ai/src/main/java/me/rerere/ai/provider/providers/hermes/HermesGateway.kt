@@ -341,23 +341,6 @@ class HermesGateway internal constructor(
         connectIfNeeded() ?: throw IOException("Hermes 连接已关闭")
     }
 
-    /**
-     * 即使当前 WebSocket 处于已连接状态，在发新轮次前也静默检查 access token 是否临期（剩余 <= 20%）或已过期，
-     * 提前刷新并落盘；只有当 refresh token 真正失效（[HermesAuthExpiredException]）时才中断并通知上层重新登录。
-     */
-    private suspend fun proactiveRefreshIfNeeded() {
-        val resolver = tokenResolver ?: return
-        try {
-            resolver(null)
-        } catch (e: HermesAuthExpiredException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: IOException) {
-            // 活跃 WebSocket 上的临时网络抖动不影响当前会话
-        }
-    }
-
     private suspend fun connectIfNeeded(): Connection? {
         connectionMutex.withLock {
             val (existing, storedId) = synchronized(stateLock) {
@@ -367,10 +350,7 @@ class HermesGateway internal constructor(
                 }
                 readyConn to storedSessionId
             }
-            if (existing != null) {
-                proactiveRefreshIfNeeded()
-                return existing
-            }
+            if (existing != null) return existing
             if (storedId == null) {
                 return openConnection("session.create", null)
             }
@@ -508,7 +488,7 @@ class HermesGateway internal constructor(
                     connectIfNeeded() ?: return
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: HermesAuthExpiredException) {
+                } catch (e: HermesAuthException) {
                     fatalError = e
                     synchronized(stateLock) {
                         if (!closed) _connectionState.value = HermesConnectionState.DISCONNECTED

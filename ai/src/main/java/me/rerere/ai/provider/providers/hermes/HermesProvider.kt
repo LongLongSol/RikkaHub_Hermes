@@ -132,7 +132,7 @@ class HermesProvider(
             client: OkHttpClient,
         ): suspend (String?) -> String? {
             val store = HermesCredentialStore.forContext(context)
-            return { rejected -> HermesAuthClient.resolveAccessToken(store, provider, client, rejected) }
+            return { rejected -> HermesAuthClient.resolveSessionToken(store, provider, client, rejected) }
         }
 
         internal fun preferences(context: Context) =

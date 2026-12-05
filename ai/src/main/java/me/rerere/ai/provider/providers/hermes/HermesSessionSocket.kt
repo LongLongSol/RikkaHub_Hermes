@@ -39,7 +39,7 @@ internal fun hermesCapabilities(serverRequests: Boolean) = buildJsonObject {
 }
 
 private fun IOException.hermesTransportFailure(status: Int? = null): IOException = when {
-    this is HermesAuthExpiredException -> this
+    this is HermesAuthException -> this
     status == 407 || message == "Failed to authenticate with proxy" ->
         IOException("Hermes 代理认证失败，请检查用户名和密码", this)
     this is ConnectException ->
@@ -64,10 +64,10 @@ internal suspend fun socketRequest(
     val ticket = try {
         fetchWsTicket(base, firstToken, calls, timeoutMs)
     } catch (e: TicketUnauthorizedException) {
-        val refreshed = tokenResolver?.invoke(firstToken)?.takeIf { it.isNotBlank() && it != firstToken }
+        val reloggedToken = tokenResolver?.invoke(firstToken)?.takeIf { it.isNotBlank() && it != firstToken }
             ?: throw e.causeException
         try {
-            fetchWsTicket(base, refreshed, calls, timeoutMs)
+            fetchWsTicket(base, reloggedToken, calls, timeoutMs)
         } catch (retryError: TicketUnauthorizedException) {
             throw retryError.causeException
         }
@@ -173,24 +173,9 @@ internal class HermesSessionSocket(
     private var closed = false
 
     suspend fun connect(): Wire = connectMutex.withLock {
-        val active = synchronized(lock) {
+        synchronized(lock) {
             if (closed) throw IOException("Hermes 连接已关闭")
-            current?.takeIf { !it.closed }
-        }
-        if (active != null) {
-            // 复用长连接前顺带静默检查临期 token，避免等到断线或 401 才续期
-            tokenResolver?.let { resolve ->
-                try {
-                    resolve(null)
-                } catch (e: HermesAuthExpiredException) {
-                    throw e
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (_: IOException) {
-                    // 临时网络波动不打断已有长连接
-                }
-            }
-            return@withLock active
+            current?.let { if (!it.closed) return@withLock it }
         }
         val request = socketRequest(base, token, calls, ticketTimeoutMs, tokenResolver)
         val wire = synchronized(lock) {

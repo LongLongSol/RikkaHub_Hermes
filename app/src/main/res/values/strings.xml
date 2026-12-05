@@ -1946,6 +1946,8 @@
   <string name="setting_display_page_auto_preview_html_svg_desc">Preview HTML code blocks automatically as the reply streams.</string>
 
   <string name="hermes_server_url">Server URL</string>
+  <string name="hermes_username">Username</string>
+  <string name="hermes_password">Password</string>
   <string name="setting_provider_hermes">Hermes</string>
-  <string name="setting_provider_hermes_desc">Connect to your own Hermes server (enter server URL and sign in)</string>
+  <string name="setting_provider_hermes_desc">Connect to your own Hermes server with username and password</string>
 </resources>

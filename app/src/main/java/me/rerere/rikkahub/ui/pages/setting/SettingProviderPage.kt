@@ -762,12 +762,8 @@ private fun ProviderItem(
                     }
                     if (hermesConnection != null) {
                         Tag(type = if (hermesConnection.connected) TagType.SUCCESS else TagType.WARNING) {
-                            val label = when {
-                                hermesConnection.needsReauth -> "需重新登录"
-                                hermesConnection.connected && hermesConnection.accountLabel != null ->
-                                    "${hermesConnection.statusLabel} · ${hermesConnection.accountLabel}"
-                                else -> hermesConnection.statusLabel
-                            }
+                            val label = hermesConnection.accountLabel?.let { "${hermesConnection.statusLabel} · $it" }
+                                ?: hermesConnection.statusLabel
                             Text(label)
                         }
                     } else {
