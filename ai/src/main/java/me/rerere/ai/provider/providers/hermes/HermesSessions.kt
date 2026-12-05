@@ -24,6 +24,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
 /**
@@ -278,13 +279,59 @@ class HermesSessions(
                 val text = response.body.string()
                 when (response.code) {
                     in 200..299 -> {
-                        return runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                        val parsed = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
                             ?: throw IOException("Hermes 返回了无效的 JSON 响应")
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", response.code)
+                            (parsed["sessions"] as? JsonArray)?.let { put("sessions_count", it.size) }
+                            (parsed["messages"] as? JsonArray)?.let { put("messages_count", it.size) }
+                            (parsed["pagination"] as? JsonObject)?.let { put("pagination", it) }
+                            parsed.string("session_id")?.let { put("session_id", it) }
+                        }
+                        return parsed
                     }
-                    401 -> throw RestUnauthorizedException(401)
-                    403 -> throw HermesAuthException("没有权限访问 Hermes 服务器（HTTP 403）")
-                    405, 501 -> throw HermesRestUnsupportedException("服务端不支持 REST 接口（HTTP ${response.code}）")
+                    401 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", 401)
+                        }
+                        throw RestUnauthorizedException(401)
+                    }
+                    403 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", 403)
+                        }
+                        throw HermesAuthException("没有权限访问 Hermes 服务器（HTTP 403）")
+                    }
+                    405, 501 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", response.code)
+                        }
+                        throw HermesRestUnsupportedException("服务端不支持 REST 接口（HTTP ${response.code}）")
+                    }
                     404 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", 404)
+                        }
                         val detail = runCatching {
                             (Json.parseToJsonElement(text) as? JsonObject)?.string("detail")
                         }.getOrNull()?.lowercase().orEmpty()
@@ -294,6 +341,13 @@ class HermesSessions(
                         throw HermesRestUnsupportedException("服务端未提供该 REST 接口（HTTP 404）")
                     }
                     else -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "GET")
+                            put("url", url)
+                            put("status", response.code)
+                        }
                         val detail = runCatching {
                             val err = Json.parseToJsonElement(text) as? JsonObject
                             err?.string("detail") ?: err?.string("message")
@@ -435,17 +489,22 @@ class HermesSessions(
         onStoredSessionId: ((String?) -> Unit)? = null,
     ): HermesGateway {
         val key = sessionStorageKey("local:$localKey", profile)
+        val initialStored = storage.getString(key, null)
+        val boundServerKey = AtomicReference(initialStored?.let { sessionStorageKey(it, profile) })
         return HermesGateway(
             baseUrl = provider.baseUrl,
             token = provider.apiKey,
             conversationId = requestScope,
-            initialStoredId = storage.getString(key, null),
+            initialStoredId = initialStored,
             ticketCallFactory = HermesGateway.ticketClient(client),
             webSocketFactory = socket.webSocketFactory,
             ticketTimeoutMs = HermesGateway.effectiveTicketTimeoutMs(client),
             connectTimeoutMs = HermesGateway.effectiveConnectTimeoutMs(client),
             initialReplayState = HermesProvider.loadReplayState(storage, key),
-            saveReplayState = { HermesProvider.persistReplayState(storage, key, it) },
+            saveReplayState = { state ->
+                HermesProvider.persistReplayState(storage, key, state)
+                boundServerKey.get()?.let { sKey -> HermesProvider.persistReplayState(storage, sKey, state) }
+            },
             sharedSocket = socket,
             isAttachmentQueueUncertain = { runtime -> storage.getBoolean("$key:uncertain:$runtime", false) },
             markAttachmentQueueUncertain = { runtime -> storage.edit().putBoolean("$key:uncertain:$runtime", true).commit() },
@@ -458,12 +517,21 @@ class HermesSessions(
             val edit = storage.edit()
             if (stored == null) {
                 edit.remove(key)
+                boundServerKey.set(null)
             } else {
                 edit.putString(key, stored)
                 val serverKey = sessionStorageKey(stored, profile)
                 edit.putString(serverKey, stored)
+                boundServerKey.set(serverKey)
             }
             if (!edit.commit()) throw IOException("无法保存 Hermes 会话 ID")
+            if (stored != null) {
+                val serverKey = sessionStorageKey(stored, profile)
+                val currentReplay = HermesProvider.loadReplayState(storage, key)
+                if (currentReplay.lastSeenSeq > 0L || currentReplay.replayEpoch != null) {
+                    HermesProvider.persistReplayState(storage, serverKey, currentReplay)
+                }
+            }
             onStoredSessionId?.invoke(stored)
         }
     }

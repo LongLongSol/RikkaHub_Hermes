@@ -107,12 +107,28 @@ private suspend fun fetchWsTicket(
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    HermesWireTrace.record {
+                        put("kind", "http")
+                        put("dir", "s->c")
+                        put("method", "POST")
+                        put("url", "$base/api/auth/ws-ticket")
+                        put("ok", false)
+                        put("error", e.message ?: e::class.java.simpleName)
+                    }
                     if (cont.isActive) cont.resumeWithException(e.hermesTransportFailure())
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use {
+                            HermesWireTrace.record {
+                                put("kind", "http")
+                                put("dir", "s->c")
+                                put("method", "POST")
+                                put("url", "$base/api/auth/ws-ticket")
+                                put("status", it.code)
+                                put("ok", it.isSuccessful)
+                            }
                             if (!it.isSuccessful) {
                                 val failure = IOException("取票失败：HTTP ${it.code}").hermesTransportFailure(it.code)
                                 if (it.code == 401) {
@@ -263,7 +279,9 @@ internal class HermesSessionSocket(
             if (method == null) {
                 synchronized(sendLock) {
                     if (synchronized(lock) { closed || link !in links }) return false
-                    return socket.send(frame.toString())
+                    return socket.send(frame.toString()).also { sent ->
+                        if (sent) traceWs("c->s", frame)
+                    }
                 }
             }
             val id = frame["id"] as? JsonPrimitive ?: return false
@@ -278,8 +296,10 @@ internal class HermesSessionSocket(
                     synchronized(lock) { replies.remove(wireId) }
                     return false
                 }
-                return socket.send(JsonObject(frame + ("id" to JsonPrimitive(wireId))).toString()).also { sent ->
-                    if (!sent) synchronized(lock) { replies.remove(wireId) }
+                val wireFrame = JsonObject(frame + ("id" to JsonPrimitive(wireId)))
+                return socket.send(wireFrame.toString()).also { sent ->
+                    if (sent) traceWs("c->s", wireFrame)
+                    else synchronized(lock) { replies.remove(wireId) }
                 }
             }
         }
@@ -312,18 +332,42 @@ internal class HermesSessionSocket(
         private fun sendWireRpc(id: Long, method: String, params: JsonObject): Boolean =
             synchronized(sendLock) {
                 if (synchronized(lock) { closed }) return false
-                socket.send(requestFrame(id, method, params).toString())
+                val frame = requestFrame(id, method, params)
+                socket.send(frame.toString()).also { sent ->
+                    if (sent) traceWs("c->s", frame)
+                }
             }
+
+        private fun traceWs(dir: String, frame: JsonObject) {
+            HermesWireTrace.record {
+                put("kind", "ws")
+                put("dir", dir)
+                put("base", base)
+                put("frame", frame)
+            }
+        }
+
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            HermesWireTrace.record {
+                put("kind", "ws_lifecycle")
+                put("event", "open")
+                put("base", base)
+                put("status", response.code)
+            }
+        }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+            traceWs("s->c", frame)
             val params = frame["params"] as? JsonObject
             val method = frame.string("method")
             if (method == "event" && params?.string("type") == "gateway.ready") {
                 synchronized(lock) {
                     if (closed || ready.isCompleted) return
                     readyFrame = params["payload"] as? JsonObject
-                    if (socket.send(requestFrame(nextId++, "client.capabilities", hermesCapabilities(true)).toString())) {
+                    val capsFrame = requestFrame(nextId++, "client.capabilities", hermesCapabilities(true))
+                    if (socket.send(capsFrame.toString())) {
+                        traceWs("c->s", capsFrame)
                         ready.complete(Unit)
                     }
                 }
@@ -358,14 +402,35 @@ internal class HermesSessionSocket(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            HermesWireTrace.record {
+                put("kind", "ws_lifecycle")
+                put("event", "failure")
+                put("base", base)
+                response?.code?.let { put("status", it) }
+                put("error", t.message ?: t::class.java.simpleName)
+            }
             disconnect((t as? IOException)?.hermesTransportFailure(response?.code) ?: t)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            HermesWireTrace.record {
+                put("kind", "ws_lifecycle")
+                put("event", "closing")
+                put("base", base)
+                put("code", code)
+                put("reason", reason)
+            }
             disconnect(IOException("连接被关闭（$code）"))
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            HermesWireTrace.record {
+                put("kind", "ws_lifecycle")
+                put("event", "closed")
+                put("base", base)
+                put("code", code)
+                put("reason", reason)
+            }
             disconnect(IOException("连接被关闭（$code）"))
         }
 

@@ -337,6 +337,15 @@ object HermesAuthClient {
                     .build(),
             ).execute().use { res ->
                 val text = res.body.string()
+                HermesWireTrace.record {
+                    put("kind", "http")
+                    put("dir", "s->c")
+                    put("method", "POST")
+                    put("url", "$base/auth/password-login")
+                    put("status", res.code)
+                    put("ok", res.isSuccessful)
+                    put("username", user)
+                }
                 if (!res.isSuccessful) {
                     throw mapPasswordLoginFailure(res.code, text)
                 }

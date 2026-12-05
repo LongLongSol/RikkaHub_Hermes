@@ -1168,17 +1168,67 @@ class HermesGateway internal constructor(
                     // a gap so the replayed historical turns are covered by a server transcript.
                     val maxEventSeq = rawEvents.maxOfOrNull { (it["seq"] as? JsonPrimitive)?.longOrNull ?: 0L } ?: 0L
                     val replayHead = maxOf(latestSeq ?: 0L, maxEventSeq)
-                    val snapshotNeedsFence = serverSnapshot != null && serverSnapshot?.snapshotSequence() == null &&
-                        replayHead > requestedLastSeen
-                    if ((truncated || snapshotNeedsFence) && resumeId != null) {
+                    // 初次以 deferInitialHistory=true 挂载已存在且处于空闲的会话时，历史消息由 REST 分页按需拉取；
+                    // 此时 last_seen=0 仅用于同步服务端当前 replayHead 水位（真实网关 session.resume 不返回 latest_seq）
+                    // 与最新元数据（用量/Todo），避免把已结束历史轮次重放为重复回复或触发冗余的二次 offset=0 请求。
+                    val isInitialDeferredCursorSync =
+                        deferInitialHistory && turn == null && requestedLastSeen == 0L && resumedRunning != true
+                    if (isInitialDeferredCursorSync) {
                         val headSeq = maxOf(if (epochChanged) 0L else lastSeenSeq, replayHead)
                         if (epochChanged) {
                             resetWatermarkLocked(headSeq, sessionId)
                         } else if (headSeq > lastSeenSeq) {
                             advanceWatermarkLocked(headSeq, sessionId)
                         }
+                        for (event in rawEvents) {
+                            val evPayload = event["payload"] as? JsonObject ?: continue
+                            when (event.string("type")) {
+                                "session.info", "session.usage" -> {
+                                    _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, evPayload)
+                                }
+                                "todo.updated" -> {
+                                    _todoState.value = mergeHermesTodoState(_todoState.value, evPayload)
+                                }
+                            }
+                        }
+                        if (!deferredSnapshotEmitted) {
+                            deferredSnapshotEmitted = true
+                            recoveryEventsChannel.trySend(
+                                RecoveryEvent.TranscriptRebuilt(
+                                    HermesTranscriptSnapshot(
+                                        messages = emptyList(),
+                                        running = requests.isNotEmpty(),
+                                        deferredHistory = true,
+                                        totalMessageCount = deferredMessageCount,
+                                        requiresTailRefresh = false,
+                                    ),
+                                ),
+                            )
+                        }
+                        registerOpenRequests(openReqs)
+                        replayingEvents = false
+                        drainParkedLiveEvents()
+                        send(5L, "approval.pending", sessionParams())
+                        return
+                    }
+                    val snapshotNeedsFence = serverSnapshot != null && serverSnapshot?.snapshotSequence() == null &&
+                        replayHead > requestedLastSeen
+                    val runtimeSessionSwitchedDuringTurn =
+                        turn != null &&
+                            initialResumeOmittedMessages &&
+                            watermarkSessionId != null &&
+                            watermarkSessionId != sessionId &&
+                            (rawEvents.isEmpty() || (latestSeq != null && latestSeq < requestedLastSeen))
+                    if ((truncated || snapshotNeedsFence || runtimeSessionSwitchedDuringTurn) && resumeId != null) {
+                        val headSeq = maxOf(if (epochChanged || runtimeSessionSwitchedDuringTurn) 0L else lastSeenSeq, replayHead)
+                        if (epochChanged || runtimeSessionSwitchedDuringTurn) {
+                            resetWatermarkLocked(headSeq, sessionId)
+                        } else if (headSeq > lastSeenSeq) {
+                            advanceWatermarkLocked(headSeq, sessionId)
+                        }
                         if (deferInitialHistory) {
-                            logInfo("session.events.since truncated under deferredHistory -> requesting REST tail refresh stored=$resumeId head_seq=$headSeq")
+                            val reason = if (runtimeSessionSwitchedDuringTurn) "runtime session switched ($watermarkSessionId -> $sessionId)" else "truncated"
+                            logInfo("session.events.since $reason under deferredHistory -> requesting REST tail refresh stored=$resumeId head_seq=$headSeq")
                             registerOpenRequests(openReqs)
                             deferredSnapshotEmitted = true
                             recoveryEventsChannel.trySend(
@@ -1201,7 +1251,11 @@ class HermesGateway internal constructor(
                             return
                         }
                         pendingTruncatedOpenRequests = openReqs
-                        val reason = if (truncated) "truncated" else "snapshot has no sequence"
+                        val reason = when {
+                            runtimeSessionSwitchedDuringTurn -> "runtime session switched ($watermarkSessionId -> $sessionId)"
+                            truncated -> "truncated"
+                            else -> "snapshot has no sequence"
+                        }
                         logInfo("session.events.since $reason -> full session.resume stored=$resumeId head_seq=$headSeq")
                         send(4L, "session.resume", fullResumeSessionParams(resumeId, sessionAuthority))
                         return
@@ -1285,6 +1339,20 @@ class HermesGateway internal constructor(
                     if (turn != null) {
                         if (!resumedFinalText.isNullOrEmpty()) {
                             turn?.catchUpText(resumedFinalText!!)
+                        }
+                        if (!ephemeral && resumedRunning == false) {
+                            // 断线期间若轮次在服务端已结束（可能漏掉了 tool.complete），在轮次收尾后用 REST 尾页同步完整工具结果与正文。
+                            recoveryEventsChannel.trySend(
+                                RecoveryEvent.TranscriptRebuilt(
+                                    HermesTranscriptSnapshot(
+                                        messages = emptyList(),
+                                        running = false,
+                                        deferredHistory = true,
+                                        totalMessageCount = deferredMessageCount,
+                                        requiresTailRefresh = true,
+                                    ),
+                                ),
+                            )
                         }
                     } else if (!ephemeral) {
                         if (!authoritativeResume && truncatedSnapshotMessages.isNotEmpty()) {

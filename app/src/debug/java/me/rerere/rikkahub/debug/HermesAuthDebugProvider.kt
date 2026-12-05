@@ -13,10 +13,14 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.ai.provider.providers.hermes.HermesWireTrace
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import okhttp3.OkHttpClient
@@ -25,10 +29,12 @@ import org.koin.core.context.GlobalContext
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.uuid.Uuid
 
 /**
  * Debug-only ContentProvider that allows `adb shell` (UID 2000 / root / self) to:
@@ -45,11 +51,14 @@ class HermesAuthDebugProvider : ContentProvider() {
     @Serializable
     private data class ImportPayload(
         val providerId: String = "",
+        val providerName: String = "",
         val username: String = "",
         val password: String = "",
         val verify: Boolean = true,
         val verifyBaseUrl: String = "",
         val updateBaseUrl: Boolean = false,
+        val createIfMissing: Boolean = false,
+        val selectAsDefault: Boolean = false,
     )
 
     @Serializable
@@ -105,6 +114,8 @@ class HermesAuthDebugProvider : ContentProvider() {
 
     private val executor = Executors.newCachedThreadPool()
     private val lastImport = AtomicReference<InFlightImport?>(null)
+    private val traceLock = Any()
+    private val traceLines = ArrayDeque<String>()
 
     /** Dedicated HTTP client with zero logging interceptors so passwords/tokens never touch logcat. */
     private val noLogClient: OkHttpClient by lazy {
@@ -115,7 +126,30 @@ class HermesAuthDebugProvider : ContentProvider() {
             .build()
     }
 
-    override fun onCreate(): Boolean = true
+    override fun onCreate(): Boolean {
+        HermesWireTrace.sink = ::appendTrace
+        return true
+    }
+
+    private fun appendTrace(entry: JsonObject) {
+        val line = entry.toString()
+        synchronized(traceLock) {
+            if (traceLines.size >= MAX_TRACE_LINES) {
+                traceLines.removeFirst()
+            }
+            traceLines.addLast(line)
+        }
+    }
+
+    private fun snapshotTrace(): String = synchronized(traceLock) {
+        if (traceLines.isEmpty()) "" else traceLines.joinToString("\n", postfix = "\n")
+    }
+
+    private fun clearTrace(): Int = synchronized(traceLock) {
+        val count = traceLines.size
+        traceLines.clear()
+        count
+    }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         enforceShellOrSelf()
@@ -138,6 +172,9 @@ class HermesAuthDebugProvider : ContentProvider() {
                 val response = runProbe(providerId, overrideUrl)
                 pipeJson(json.encodeToString(response))
             }
+            path == "trace" && !mode.contains('w') -> {
+                pipeJson(snapshotTrace())
+            }
             else -> throw FileNotFoundException("Unsupported debug auth path or mode: /$path ($mode)")
         }
     }
@@ -151,6 +188,13 @@ class HermesAuthDebugProvider : ContentProvider() {
                 Bundle().apply {
                     putBoolean("ok", result.first)
                     putString("message", result.second)
+                }
+            }
+            "clear_trace" -> {
+                val cleared = clearTrace()
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    putInt("cleared", cleared)
                 }
             }
             else -> throw UnsupportedOperationException("Unsupported debug auth method: $method")
@@ -240,7 +284,22 @@ class HermesAuthDebugProvider : ContentProvider() {
 
         val settingsStore = settingsStore()
         val settings = runBlocking { settingsStore.awaitLoaded() }
-        val target = resolveHermesProvider(settings.providers, payload.providerId)
+        val existingTarget = resolveHermesProvider(settings.providers, payload.providerId)
+        val createdProvider = if (existingTarget == null && payload.createIfMissing) {
+            val initialUrl = payload.verifyBaseUrl.trim().ifBlank { ProviderSetting.Hermes().baseUrl }
+            val initialName = payload.providerName.trim().ifBlank { "Hermes" }
+            ProviderSetting.Hermes(
+                id = payload.providerId.trim().takeIf { it.isNotBlank() }?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                    ?: Uuid.random(),
+                name = initialName,
+                baseUrl = initialUrl,
+                models = listOf(Model(modelId = "hermes", displayName = "Hermes")),
+                enabled = true,
+            )
+        } else {
+            null
+        }
+        val target = existingTarget ?: createdProvider
             ?: return ImportStatus(
                 ok = false,
                 error = if (payload.providerId.isBlank()) {
@@ -273,6 +332,64 @@ class HermesAuthDebugProvider : ContentProvider() {
             password = password,
         )
         val newBaseUrl = if (payload.updateBaseUrl && verifyUrl.isNotBlank()) verifyUrl else target.baseUrl
+        val newName = payload.providerName.trim().ifBlank { target.name }
+
+        // 先更新 SettingsStore（保证 baseUrl / 模型 / 默认助手已指向新地址），再写 Keystore 触发同步，避免同步读到旧地址。
+        runBlocking {
+            settingsStore.update { old ->
+                val defaultModel = target.models.firstOrNull() ?: Model(modelId = "hermes", displayName = "Hermes")
+                val updatedProviders = if (existingTarget != null) {
+                    old.providers.map { p ->
+                        if (p.id == target.id && p is ProviderSetting.Hermes) {
+                            p.copy(
+                                name = newName,
+                                baseUrl = newBaseUrl,
+                                apiKey = "",
+                                enabled = true,
+                                models = p.models.ifEmpty { listOf(defaultModel) },
+                            )
+                        } else {
+                            p
+                        }
+                    }
+                } else {
+                    old.providers + target.copy(
+                        name = newName,
+                        baseUrl = newBaseUrl,
+                        apiKey = "",
+                        enabled = true,
+                        models = target.models.ifEmpty { listOf(defaultModel) },
+                    )
+                }
+                val resolvedModelId = updatedProviders
+                    .filterIsInstance<ProviderSetting.Hermes>()
+                    .firstOrNull { it.id == target.id }
+                    ?.models
+                    ?.firstOrNull()
+                    ?.id
+                if (payload.selectAsDefault && resolvedModelId != null) {
+                    val updatedAssistants = old.assistants.map { a ->
+                        if (a.id == DEFAULT_ASSISTANT_ID) {
+                            a.copy(
+                                chatModelId = resolvedModelId,
+                                hermesProviderId = target.id,
+                                hermesProfileName = "default",
+                            )
+                        } else {
+                            a
+                        }
+                    }
+                    old.copy(
+                        providers = updatedProviders,
+                        assistants = updatedAssistants,
+                        chatModelId = resolvedModelId,
+                        assistantId = DEFAULT_ASSISTANT_ID,
+                    )
+                } else {
+                    old.copy(providers = updatedProviders)
+                }
+            }
+        }
 
         val store = HermesCredentialStore.forContext(appContext)
         store.save(
@@ -287,30 +404,13 @@ class HermesAuthDebugProvider : ContentProvider() {
         if (loaded.username != credential.username || loaded.password != credential.password) {
             return ImportStatus(ok = false, error = "凭据写入后回读校验不一致")
         }
-
-        runBlocking {
-            settingsStore.update { old ->
-                old.copy(
-                    providers = old.providers.map { p ->
-                        if (p.id == target.id && p is ProviderSetting.Hermes) {
-                            p.copy(
-                                baseUrl = newBaseUrl,
-                                apiKey = "",
-                            )
-                        } else {
-                            p
-                        }
-                    },
-                )
-            }
-        }
         HermesAuthManager.clearMessage(resolvedId)
 
         val (title, subtitle) = HermesAuthManager.describeCredential(loaded, "")
         return ImportStatus(
             ok = true,
             providerId = resolvedId,
-            providerDisplayName = target.name,
+            providerDisplayName = newName,
             username = loaded.username,
             verified = verified,
             statusTitle = title,
@@ -465,6 +565,7 @@ class HermesAuthDebugProvider : ContentProvider() {
 
     companion object {
         private const val MAX_PAYLOAD_BYTES = 64 * 1024
+        private const val MAX_TRACE_LINES = 5000
         private const val IMPORT_WAIT_SECONDS = 35L
         private val BEARER_REGEX = Regex("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+")
     }

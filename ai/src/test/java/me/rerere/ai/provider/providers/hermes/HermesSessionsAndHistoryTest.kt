@@ -288,6 +288,7 @@ class HermesSessionsAndHistoryTest {
         }
 
         val snapshots = CopyOnWriteArrayList<HermesTranscriptSnapshot>()
+        val resumedTurns = CopyOnWriteArrayList<HermesGateway.ResumedTurn>()
         val gateway = HermesGateway(
             baseUrl = "http://localhost:9119",
             token = "tok",
@@ -295,11 +296,14 @@ class HermesSessionsAndHistoryTest {
             initialStoredId = "stored-big",
             ticketCallFactory = fakeTicketFactory,
             webSocketFactory = fakeWsFactory,
+            initialReplayState = HermesReplayState(lastSeenSeq = 100L),
             deferInitialHistory = true,
             saveSessionId = {},
         )
         val collector = launch {
-            gateway.collectResumedTurns(onTranscriptSnapshot = { snapshots.add(it) }) {}
+            gateway.collectResumedTurns(onTranscriptSnapshot = { snapshots.add(it) }) {
+                resumedTurns.add(it)
+            }
         }
         try {
             withTimeout(5_000L) {
@@ -315,11 +319,145 @@ class HermesSessionsAndHistoryTest {
             val snap = snapshots.first()
             assertTrue(snap.deferredHistory)
             assertEquals(892, snap.totalMessageCount)
-            assertTrue(snap.requiresTailRefresh)
+            assertTrue("truncated after non-zero lastSeenSeq must trigger REST tail refresh", snap.requiresTailRefresh)
+            assertTrue("idle truncated resume must not spawn phantom ResumedTurn", resumedTurns.isEmpty())
 
             assertEquals("claude-opus-4-6", gateway.sessionMetrics.value?.model)
             assertNotNull(gateway.todoState.value)
             assertEquals(1, gateway.todoState.value?.items?.size)
+        } finally {
+            collector.cancel()
+            gateway.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `deferInitialHistory at lastSeen 0 advances watermark without replaying finished turns or double-fetching tail`() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        var capturedListener: WebSocketListener? = null
+        val fakeSocket = object : WebSocket {
+            override fun request(): Request = Request.Builder().url("http://localhost/api/ws").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean {
+                val frame = Json.parseToJsonElement(text) as JsonObject
+                val id = (frame["id"] as? JsonPrimitive)?.content?.toLongOrNull() ?: return true
+                val method = (frame["method"] as? JsonPrimitive)?.content ?: return true
+                val reply = when (method) {
+                    "session.resume" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject {
+                            put("session_id", "rt-hist")
+                            put("stored_session_id", "stored-hist")
+                            put("message_count", 4)
+                            put("messages", buildJsonArray {})
+                            put("running", false)
+                        })
+                    }
+                    "session.events.since" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject {
+                            put("events", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("type", "message.start")
+                                    put("session_id", "rt-hist")
+                                    put("seq", 1)
+                                    put("payload", buildJsonObject {})
+                                })
+                                add(buildJsonObject {
+                                    put("type", "message.delta")
+                                    put("session_id", "rt-hist")
+                                    put("seq", 2)
+                                    put("payload", buildJsonObject { put("text", "Old turn reply") })
+                                })
+                                add(buildJsonObject {
+                                    put("type", "session.usage")
+                                    put("session_id", "rt-hist")
+                                    put("seq", 3)
+                                    put("payload", buildJsonObject {
+                                        put("usage", buildJsonObject {
+                                            put("model", "deepseek-v4.1-flash-1017")
+                                            put("total", 12000)
+                                        })
+                                    })
+                                })
+                                add(buildJsonObject {
+                                    put("type", "message.complete")
+                                    put("session_id", "rt-hist")
+                                    put("seq", 4)
+                                    put("payload", buildJsonObject { put("text", "Old turn reply") })
+                                })
+                            })
+                            put("latest_seq", 46)
+                            put("truncated", false)
+                        })
+                    }
+                    "approval.pending" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject { put("approvals", buildJsonArray {}) })
+                    }
+                    else -> null
+                }
+                if (reply != null) {
+                    val ws = this
+                    executor.execute { capturedListener?.onMessage(ws, reply.toString()) }
+                }
+                return true
+            }
+            override fun send(bytes: ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() = Unit
+        }
+        val fakeTicketFactory: Call.Factory = OkHttpClient.Builder()
+            .addInterceptor { chain -> ticketResponse(chain.request()) }
+            .build()
+        val fakeWsFactory = WebSocket.Factory { _, listener ->
+            capturedListener = listener
+            val ready = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "event")
+                put("params", buildJsonObject {
+                    put("type", "gateway.ready")
+                    put("payload", buildJsonObject { put("session_authority", false) })
+                })
+            }
+            executor.execute { listener.onMessage(fakeSocket, ready.toString()) }
+            fakeSocket
+        }
+
+        val snapshots = CopyOnWriteArrayList<HermesTranscriptSnapshot>()
+        val resumedTurns = CopyOnWriteArrayList<HermesGateway.ResumedTurn>()
+        val gateway = HermesGateway(
+            baseUrl = "http://localhost:9119",
+            token = "tok",
+            conversationId = "conv-uuid-2",
+            initialStoredId = "stored-hist",
+            ticketCallFactory = fakeTicketFactory,
+            webSocketFactory = fakeWsFactory,
+            deferInitialHistory = true,
+            saveSessionId = {},
+        )
+        val collector = launch {
+            gateway.collectResumedTurns(onTranscriptSnapshot = { snapshots.add(it) }) {
+                resumedTurns.add(it)
+            }
+        }
+        try {
+            withTimeout(5_000L) {
+                gateway.ensureConnected()
+                while (snapshots.isEmpty()) delay(20)
+            }
+            delay(100)
+            assertTrue("Finished historical events at last_seen=0 must NOT spawn phantom ResumedTurn", resumedTurns.isEmpty())
+            val snap = snapshots.first()
+            assertTrue(snap.deferredHistory)
+            assertFalse("Initial last_seen=0 cursor sync must NOT trigger redundant tail refresh", snap.requiresTailRefresh)
+            assertEquals(46L, gateway.currentReplayState().lastSeenSeq)
+            assertEquals("deepseek-v4.1-flash-1017", gateway.sessionMetrics.value?.model)
+            assertEquals(12000L, gateway.sessionMetrics.value?.totalTokens)
         } finally {
             collector.cancel()
             gateway.close()

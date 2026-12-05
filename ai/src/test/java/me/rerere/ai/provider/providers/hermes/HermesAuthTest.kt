@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers.hermes
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -488,6 +489,31 @@ class HermesAuthTest {
     @Test
     fun `default Hermes provider baseUrl points to public ai ants ink endpoint`() {
         assertEquals("https://hermes.ants.ink", ProviderSetting.Hermes().baseUrl)
+    }
+
+    @Test
+    fun `HermesWireTrace redacts sensitive keys and bearer strings`() {
+        val captured = mutableListOf<JsonObject>()
+        val prev = HermesWireTrace.sink
+        HermesWireTrace.sink = { captured.add(it) }
+        try {
+            HermesWireTrace.record {
+                put("kind", "http")
+                put("url", "https://hermes.ants.ink/auth/password-login")
+                put("password", "super-secret-value")
+                put("session_token", "tok-1234567890")
+                put("note", "Header was Bearer abc.def.ghi ok")
+            }
+        } finally {
+            HermesWireTrace.sink = prev
+        }
+        assertEquals(1, captured.size)
+        val raw = captured.single().toString()
+        assertFalse(raw.contains("super-secret-value"))
+        assertFalse(raw.contains("tok-1234567890"))
+        assertFalse(raw.contains("abc.def.ghi"))
+        assertTrue(raw.contains("[REDACTED]"))
+        assertTrue(raw.contains("Bearer [REDACTED]"))
     }
 
     private fun readHttpHeaders(input: BufferedInputStream): String {

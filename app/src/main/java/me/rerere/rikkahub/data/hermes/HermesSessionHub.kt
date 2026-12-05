@@ -191,9 +191,8 @@ class HermesSessionHub(
     }
 
     private fun resetConnections() {
-        val oldHandles = handles.values.toList()
-        handles.clear()
-        oldHandles.forEach { it.dispose() }
+        // 就地重置句柄内的底层连接而不移除 LiveHandle，确保已打开 ChatVM 持有的 StateFlow 订阅持续有效。
+        handles.values.forEach { it.resetForCredentialChange() }
         synchronized(poolLock) {
             sessionsPool.values.forEach { runCatching { it.sessions.close() } }
             sessionsPool.clear()
@@ -450,7 +449,7 @@ class HermesSessionHub(
             }
             try {
                 coroutineScope {
-                    val reconnect = launch { gateway.watchConnection(retryLimit = 3) }
+                    val reconnect = launch { gateway.watchConnection(retryLimit = 8) }
                     try {
                         chunks.collect { chunk ->
                             reply = handler.handle(listOf(reply), chunk).single()
@@ -599,7 +598,11 @@ class HermesSessionHub(
             val key = gatewayKey(target, binding?.serverSessionId, deferHistory = binding != null)
             synchronized(attachLock) {
                 val existing = gateway
-                if (existing != null && activeGatewayKey == key) {
+                val reusableNewSession = existing != null &&
+                    binding != null &&
+                    existing.currentStoredSessionId == binding.serverSessionId &&
+                    activeGatewayKey == gatewayKey(target, null, deferHistory = false)
+                if (existing != null && (activeGatewayKey == key || reusableNewSession)) {
                     return existing
                 }
                 closeGatewayLocked()
@@ -739,6 +742,12 @@ class HermesSessionHub(
         }
 
         private suspend fun refreshLatestRestTail(target: HermesTarget, serverSessionId: String) {
+            // 若当前轮次正在收尾，等待 ChatService 落盘完成再拉 REST 尾页，避免与 AgentEvent.Finished 交错覆盖。
+            var waitedMs = 0L
+            while (callbacks?.isConversationGenerating(conversationId) == true && waitedMs < 4_000L) {
+                delay(50L)
+                waitedMs += 50L
+            }
             historyMutex.withLock {
                 if (wsFallbackFullMessages != null) return
                 runCatching {
@@ -991,6 +1000,26 @@ class HermesSessionHub(
             gateway?.let { runCatching { it.close() } }
             gateway = null
             activeGatewayKey = null
+        }
+
+        fun resetForCredentialChange() {
+            synchronized(attachLock) {
+                initialFetchJob?.cancel()
+                initialFetchJob = null
+                closeGatewayLocked()
+            }
+            _connectionState.value = HermesConnectionState.IDLE
+            _sessionMetrics.value = null
+            _todoState.value = null
+            _error.value = null
+            initialHistoryLoaded = false
+            rawRows = emptyList()
+            nextRestOffset = 0
+            wsFallbackFullMessages = null
+            wsFallbackVisibleCount = 0
+            lastDecodedMessages = emptyList()
+            lastDecodedCount = 0
+            lastDecodedTailId = null
         }
 
         fun dispose() {
