@@ -14,6 +14,8 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
+import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
@@ -34,6 +36,10 @@ internal class HermesSessionState(
         private set
     val connectionState: StateFlow<HermesConnectionState>
         get() = gateway.connectionState
+    val sessionMetrics: StateFlow<HermesSessionMetrics?>
+        get() = gateway.sessionMetrics
+    val todoState: StateFlow<HermesTodoState?>
+        get() = gateway.todoState
     private val snapshotReady = CompletableDeferred<Unit>()
     private var subscription: Job? = null
     private var watcher: Job? = null

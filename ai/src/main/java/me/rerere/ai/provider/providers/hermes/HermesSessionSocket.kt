@@ -43,18 +43,52 @@ private fun IOException.hermesTransportFailure(status: Int? = null): IOException
     else -> this
 }
 
-internal suspend fun socketRequest(base: String, token: String, calls: Call.Factory, timeoutMs: Long): Request {
+internal suspend fun socketRequest(
+    base: String,
+    token: String,
+    calls: Call.Factory,
+    timeoutMs: Long,
+    tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
+): Request {
+    val firstToken = tokenResolver?.invoke(null)?.takeIf { it.isNotBlank() } ?: token
+    val ticket = try {
+        fetchWsTicket(base, firstToken, calls, timeoutMs)
+    } catch (e: TicketUnauthorizedException) {
+        val refreshed = tokenResolver?.invoke(firstToken)?.takeIf { it.isNotBlank() && it != firstToken }
+            ?: throw e.causeException
+        try {
+            fetchWsTicket(base, refreshed, calls, timeoutMs)
+        } catch (retryError: TicketUnauthorizedException) {
+            throw retryError.causeException
+        }
+    }
+    return Request.Builder()
+        .url(base.replaceFirst("http", "ws") + "/api/ws")
+        .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+        .build()
+}
+
+private class TicketUnauthorizedException(val causeException: IOException) : IOException(causeException.message, causeException)
+
+private suspend fun fetchWsTicket(
+    base: String,
+    token: String,
+    calls: Call.Factory,
+    timeoutMs: Long,
+): String {
     val ticketRequest = try {
         Request.Builder()
             .url("$base/api/auth/ws-ticket")
-            .header("Authorization", "Bearer $token")
+            .apply {
+                if (token.isNotBlank()) header("Authorization", "Bearer $token")
+            }
             .post("".toRequestBody("application/json".toMediaType()))
             .build()
     } catch (e: IllegalArgumentException) {
         throw IOException("无效的 Hermes 网关地址", e)
     }
     val call = calls.newCall(ticketRequest)
-    val ticket = withTimeoutOrNull(timeoutMs) {
+    return withTimeoutOrNull(timeoutMs) {
         suspendCancellableCoroutine<String> { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -66,7 +100,11 @@ internal suspend fun socketRequest(base: String, token: String, calls: Call.Fact
                     try {
                         response.use {
                             if (!it.isSuccessful) {
-                                throw IOException("取票失败：HTTP ${it.code}").hermesTransportFailure(it.code)
+                                val failure = IOException("取票失败：HTTP ${it.code}").hermesTransportFailure(it.code)
+                                if (it.code == 401) {
+                                    throw TicketUnauthorizedException(failure)
+                                }
+                                throw failure
                             }
                             val data = Json.parseToJsonElement(it.body.string()) as? JsonObject
                             val ticket = data?.string("ticket") ?: throw IOException("响应里没有 ticket")
@@ -79,10 +117,6 @@ internal suspend fun socketRequest(base: String, token: String, calls: Call.Fact
             })
         }
     } ?: throw IOException("取票超时")
-    return Request.Builder()
-        .url(base.replaceFirst("http", "ws") + "/api/ws")
-        .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
-        .build()
 }
 
 class HermesRpcException(val code: Long?, message: String) : IOException(message)
@@ -96,11 +130,13 @@ internal class HermesSessionSocket(
     private val ticketTimeoutMs: Long = HermesGateway.DEFAULT_TICKET_TIMEOUT_MS,
     private val connectTimeoutMs: Long = HermesGateway.DEFAULT_CONNECT_TIMEOUT_MS,
     attachmentSocket: HermesAttachmentSocket? = null,
+    private val tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
 ) {
     constructor(
         base: String,
         token: String,
         client: OkHttpClient,
+        tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
     ) : this(
         base = base,
         token = token,
@@ -109,6 +145,7 @@ internal class HermesSessionSocket(
         ticketTimeoutMs = HermesGateway.effectiveTicketTimeoutMs(client),
         connectTimeoutMs = HermesGateway.effectiveConnectTimeoutMs(client),
         attachmentSocket = HermesAttachmentSocket(client),
+        tokenResolver = tokenResolver,
     )
 
     private val attachmentSocket = attachmentSocket
@@ -126,7 +163,7 @@ internal class HermesSessionSocket(
             if (closed) throw IOException("Hermes 连接已关闭")
             current?.let { if (!it.closed) return@withLock it }
         }
-        val request = socketRequest(base, token, calls, ticketTimeoutMs)
+        val request = socketRequest(base, token, calls, ticketTimeoutMs, tokenResolver)
         val wire = synchronized(lock) {
             if (closed) throw IOException("Hermes 连接已关闭")
             Wire().also {

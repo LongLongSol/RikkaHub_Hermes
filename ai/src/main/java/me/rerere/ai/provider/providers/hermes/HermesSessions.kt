@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
+import android.net.Uri
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -12,9 +13,8 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
-import android.net.Uri
-import java.io.File
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 
 data class HermesSessionSummary(
@@ -25,6 +25,11 @@ data class HermesSessionSummary(
     val messageCount: Int,
 )
 
+data class HermesOpenedSession(
+    val id: String,
+    val title: String,
+)
+
 /** Server session directory and chat gateways sharing one authenticated connection. */
 class HermesSessions(
     context: Context,
@@ -32,16 +37,36 @@ class HermesSessions(
     private val client: OkHttpClient = HermesGateway.httpClient,
 ) : Closeable {
     private val storage = HermesProvider.preferences(context)
-    private val keyPrefix = "${HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)}:server:"
-    private val socket = HermesSessionSocket(provider.baseUrl.trimEnd('/'), provider.apiKey, client)
+    private val connKey = HermesProvider.connectionKey(provider)
+    private val keyPrefix = "$connKey:server:"
+    private val tokenResolver = HermesProvider.tokenResolver(context, provider, client)
+    private val socket = HermesSessionSocket(
+        base = provider.baseUrl.trimEnd('/'),
+        token = provider.apiKey,
+        client = client,
+        tokenResolver = tokenResolver,
+    )
 
-    suspend fun list(): List<HermesSessionSummary> {
+    suspend fun profiles(): List<HermesProfileSummary> {
+        val wire = socket.connect()
+        return try {
+            val result = wire.rpc("profiles.list", buildJsonObject {
+                put("include_sessions", false)
+            })
+            parseHermesProfiles(result)
+        } catch (e: HermesRpcException) {
+            if (e.code == -32601L) emptyList() else throw e
+        }
+    }
+
+    suspend fun list(profile: String? = null): List<HermesSessionSummary> {
         val wire = socket.connect()
         val rows = wire.rpc("session.list", buildJsonObject {
             if (wire.sessionAuthority) {
                 put("scope", "stored")
                 put("picker", true)
             }
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         })["sessions"] as? JsonArray
             ?: throw IOException("Hermes 响应缺少会话列表")
         return rows.filterIsInstance<JsonObject>().mapNotNull { row ->
@@ -55,11 +80,12 @@ class HermesSessions(
         }
     }
 
-    suspend fun create(requestId: String): HermesSessionSummary {
+    suspend fun create(requestId: String, profile: String? = null): HermesSessionSummary {
         val wire = socket.connect()
         suspend fun createWithKey(key: String) = wire.rpc("session.create", buildJsonObject {
             put("source", "gui")
             put(key, requestId)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         })
         val result = try {
             createWithKey("request_id")
@@ -73,12 +99,13 @@ class HermesSessions(
         return HermesSessionSummary(id, result.string("title").orEmpty(), "", 0.0, 0)
     }
 
-    suspend fun rename(id: String, title: String): String {
+    suspend fun rename(id: String, title: String, profile: String? = null): String {
         val wire = socket.connect()
         val runtimeId = wire.attachedRuntime(id) ?: wire.rpc("session.resume", buildJsonObject {
             put("session_id", id)
             put("omit_messages", true)
             put("defer_history", true)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         }).string("session_id") ?: throw IOException("Hermes 响应缺少运行时会话 ID")
         wire.rpc("session.activate", buildJsonObject {
             put("session_id", runtimeId)
@@ -90,21 +117,27 @@ class HermesSessions(
         }).string("title") ?: throw IOException("Hermes 响应缺少新标题")
     }
 
-    suspend fun delete(id: String) {
-        val result = socket.connect().rpc("session.delete", buildJsonObject { put("session_id", id) })
+    suspend fun delete(id: String, profile: String? = null) {
+        val result = socket.connect().rpc("session.delete", buildJsonObject {
+            put("session_id", id)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        })
         val deleted = result["deleted"] as? JsonPrimitive
         if (deleted != JsonPrimitive(id) && deleted != JsonPrimitive(true)) {
             throw IOException("Hermes 未确认删除会话")
         }
-        val key = keyPrefix + id
+        val key = sessionStorageKey(id, profile)
         val edit = storage.edit().remove(key).remove("$key:seq").remove("$key:epoch").remove("$key:rt")
         storage.all.keys.filter { it.startsWith("$key:attachment:") || it.startsWith("$key:uncertain:") }
             .forEach(edit::remove)
         edit.apply()
+        if (lastOpenedSession(profile)?.id == id) {
+            clearOpenedSession(profile)
+        }
     }
 
-    fun gateway(id: String): HermesGateway {
-        val key = keyPrefix + id
+    fun gateway(id: String, profile: String? = null): HermesGateway {
+        val key = sessionStorageKey(id, profile)
         return HermesGateway(
             baseUrl = provider.baseUrl,
             token = provider.apiKey,
@@ -134,13 +167,16 @@ class HermesSessions(
                         }
                 }
             },
+            tokenResolver = tokenResolver,
+            connectionKeyOverride = connKey,
+            profile = profile?.takeIf { it.isNotBlank() },
         ) { stored ->
             if (!storage.edit().putString(key, stored).commit()) throw IOException("无法保存 Hermes 会话 ID")
         }
     }
 
-    fun rememberAttachment(id: String, ref: String, part: UIMessagePart) {
-        val key = "$keyPrefix$id:attachment:"
+    fun rememberAttachment(id: String, ref: String, part: UIMessagePart, profile: String? = null) {
+        val key = "${sessionStorageKey(id, profile)}:attachment:"
         val encoded = Json.encodeToString<UIMessagePart>(part)
         val edit = storage.edit().putString(key + ref, encoded)
         // Native-media admission moves the staged file to a digest directory and keeps its basename.
@@ -148,7 +184,47 @@ class HermesSessions(
         edit.apply()
     }
 
+    fun savedSelectedProfile(): String? =
+        storage.getString("$connKey:selected_profile", null)?.takeIf { it.isNotBlank() }
+
+    fun rememberSelectedProfile(profileName: String?) {
+        val editor = storage.edit()
+        val clean = profileName?.trim()?.takeIf { it.isNotBlank() }
+        if (clean == null) editor.remove("$connKey:selected_profile")
+        else editor.putString("$connKey:selected_profile", clean)
+        editor.apply()
+    }
+
+    fun lastOpenedSession(profile: String? = null): HermesOpenedSession? {
+        val scope = openedSessionScope(profile)
+        val id = storage.getString("$scope:id", null)?.takeIf { it.isNotBlank() } ?: return null
+        val title = storage.getString("$scope:title", "").orEmpty()
+        return HermesOpenedSession(id = id, title = title)
+    }
+
+    fun rememberOpenedSession(id: String, title: String, profile: String? = null) {
+        val scope = openedSessionScope(profile)
+        storage.edit()
+            .putString("$scope:id", id)
+            .putString("$scope:title", title)
+            .apply()
+    }
+
+    fun clearOpenedSession(profile: String? = null) {
+        val scope = openedSessionScope(profile)
+        storage.edit()
+            .remove("$scope:id")
+            .remove("$scope:title")
+            .apply()
+    }
+
     fun requestScope(id: String) = "server:$id"
+
+    private fun sessionStorageKey(id: String, profile: String?): String =
+        if (profile.isNullOrBlank()) keyPrefix + id else "$keyPrefix$profile:$id"
+
+    private fun openedSessionScope(profile: String?): String =
+        if (profile.isNullOrBlank()) "$connKey:active_session" else "$connKey:active_session:$profile"
 
     override fun close() = socket.close()
 }

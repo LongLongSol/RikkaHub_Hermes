@@ -133,6 +133,9 @@ class HermesGateway internal constructor(
     private val localAttachment: (String) -> UIMessagePart? = { null },
     private val isAttachmentQueueUncertain: (String) -> Boolean = { false },
     private val markAttachmentQueueUncertain: (String) -> Unit = {},
+    private val tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
+    private val connectionKeyOverride: String? = null,
+    private val profile: String? = null,
     private val saveSessionId: (String?) -> Unit,
 ) {
     constructor(
@@ -144,6 +147,9 @@ class HermesGateway internal constructor(
         client: OkHttpClient = httpClient,
         initialReplayState: HermesReplayState = HermesReplayState(),
         saveReplayState: (HermesReplayState) -> Unit = {},
+        tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
+        connectionKeyOverride: String? = null,
+        profile: String? = null,
         saveSessionId: (String?) -> Unit,
     ) : this(
         baseUrl = baseUrl,
@@ -157,6 +163,9 @@ class HermesGateway internal constructor(
         connectTimeoutMs = effectiveConnectTimeoutMs(client),
         initialReplayState = initialReplayState,
         saveReplayState = saveReplayState,
+        tokenResolver = tokenResolver,
+        connectionKeyOverride = connectionKeyOverride,
+        profile = profile,
         saveSessionId = saveSessionId,
     )
 
@@ -226,7 +235,7 @@ class HermesGateway internal constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val base = baseUrl.trimEnd('/')
-    private val connectionKey = HermesProvider.sessionKey(base, token)
+    private val connectionKey = connectionKeyOverride ?: HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
     private val stateLock = Any()
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -255,6 +264,10 @@ class HermesGateway internal constructor(
     private var hasConnectedOnce = false
     private val _connectionState = MutableStateFlow(HermesConnectionState.IDLE)
     val connectionState: StateFlow<HermesConnectionState> = _connectionState.asStateFlow()
+    private val _sessionMetrics = MutableStateFlow<HermesSessionMetrics?>(null)
+    val sessionMetrics: StateFlow<HermesSessionMetrics?> = _sessionMetrics.asStateFlow()
+    private val _todoState = MutableStateFlow<HermesTodoState?>(null)
+    val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
 
     internal fun currentReplayState(): HermesReplayState = synchronized(stateLock) {
         HermesReplayState(
@@ -353,6 +366,7 @@ class HermesGateway internal constructor(
 
     private fun createSessionParams(): JsonObject = buildJsonObject {
         put("source", "gui")
+        profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
     }
 
     private fun resumeSessionParams(storedId: String, includeMessages: Boolean): JsonObject = buildJsonObject {
@@ -360,6 +374,7 @@ class HermesGateway internal constructor(
         put("session_id", storedId)
         put("omit_messages", !includeMessages)
         put("defer_history", !includeMessages)
+        profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
     }
 
     /** truncated 兜底全量重建：不带 omit_messages / defer_history，让服务端返回完整会话历史。 */
@@ -367,6 +382,19 @@ class HermesGateway internal constructor(
         put("source", "gui")
         put("session_id", storedId)
         if (displayProjection) put("display_projection", true)
+        profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+    }
+
+    private fun ingestSessionMetaLocked(data: JsonObject) {
+        (data["info"] as? JsonObject)?.let { info ->
+            _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, info)
+        }
+        if (data["usage"] is JsonObject) {
+            _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, data)
+        }
+        (data["todo_state"] as? JsonObject)?.let { todo ->
+            _todoState.value = mergeHermesTodoState(_todoState.value, todo)
+        }
     }
 
     private fun invalidateStoredSession(cause: Throwable) {
@@ -528,7 +556,7 @@ class HermesGateway internal constructor(
         }
         val request = if (wire == null) {
             try {
-                socketRequest(base, token, ticketCallFactory, ticketTimeoutMs)
+                socketRequest(base, token, ticketCallFactory, ticketTimeoutMs, tokenResolver)
             } catch (e: Exception) {
                 synchronized(stateLock) {
                     if (!closed && connection == null) {
@@ -1028,6 +1056,7 @@ class HermesGateway internal constructor(
                     data.requestId("execution_generation")?.let { executionGeneration = it }
                     if (data["authority_epoch"].unlessNull() != null) canonical = true
                     adoptReplayEpochLocked(data.string("replay_epoch"))
+                    ingestSessionMetaLocked(data)
                     if (resumeId == null) {
                         resetWatermarkLocked(0L, sessionId)
                         lastTurnEnded = false
@@ -1153,6 +1182,7 @@ class HermesGateway internal constructor(
                     data.requestId("execution_generation")?.let { executionGeneration = it }
                     if (data["authority_epoch"].unlessNull() != null) canonical = true
                     adoptReplayEpochLocked(data.string("replay_epoch"))
+                    ingestSessionMetaLocked(data)
                     val snapshotSeq = data.snapshotSequence()
                     if (snapshotSeq != null && snapshotSeq > lastSeenSeq) {
                         advanceWatermarkLocked(snapshotSeq, sessionId)
@@ -1542,7 +1572,18 @@ class HermesGateway internal constructor(
                     active.subagentComplete(it)
                 }
 
+                "session.info", "session.usage" -> {
+                    _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, payload)
+                }
+
+                "todo.updated" -> {
+                    _todoState.value = mergeHermesTodoState(_todoState.value, payload)
+                }
+
                 "message.complete" -> {
+                    if (payload != null && (payload["usage"] is JsonObject || payload["input_tokens"] != null || payload["total_tokens"] != null)) {
+                        _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, payload)
+                    }
                     val text = payload?.string("text")
                     val status = payload?.string("status")?.lowercase()
                     val errorMsg = payload?.string("error") ?: payload?.string("failure_reason")

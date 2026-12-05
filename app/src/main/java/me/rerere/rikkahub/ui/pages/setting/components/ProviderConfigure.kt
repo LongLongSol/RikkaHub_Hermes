@@ -5,10 +5,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ProgressIndicatorDefaults
 import androidx.compose.material3.Icon
@@ -16,13 +22,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -35,6 +44,8 @@ import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.UsageWindow
+import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.account.AccountLoginStatus
@@ -42,17 +53,23 @@ import me.rerere.rikkahub.data.ai.account.ChatGPTAuth
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
 import me.rerere.rikkahub.data.datastore.DEFAULT_PROVIDERS
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.hermes.HermesAuthManager
+import me.rerere.rikkahub.data.hermes.HermesLoginUiState
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.FileImport
+import me.rerere.hugeicons.stroke.Key01
 import me.rerere.hugeicons.stroke.Login03
 import me.rerere.hugeicons.stroke.Logout03
 import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.hugeicons.stroke.UserCircle
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
+import okhttp3.OkHttpClient
 import me.rerere.rikkahub.ui.components.ai.longLabel
 import me.rerere.rikkahub.ui.components.ai.rememberProviderQuota
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -368,11 +385,36 @@ private fun ProviderConfigureOpenAI(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderConfigureHermes(
     provider: ProviderSetting.Hermes,
     onEdit: (provider: ProviderSetting) -> Unit
 ) {
+    val context = LocalContext.current
+    val okHttpClient = koinInject<OkHttpClient>()
+    val settingsStore = koinInject<SettingsStore>()
+    val providerId = provider.id.toString()
+
+    val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val uiStates by HermesAuthManager.uiState.collectAsStateWithLifecycle()
+    val discoveries by HermesAuthManager.discovery.collectAsStateWithLifecycle()
+    val uiState = uiStates[providerId] ?: HermesLoginUiState.Idle
+    val discovery = discoveries[providerId]
+    val storedCredential = remember(providerId, credVersion) {
+        HermesCredentialStore.forContext(context).load(providerId)
+    }
+    val (statusTitle, statusSubtitle) = remember(storedCredential, provider.apiKey) {
+        HermesAuthManager.describeCredential(storedCredential, provider.apiKey)
+    }
+    val working = uiState is HermesLoginUiState.Working
+
+    var password by remember(providerId) { mutableStateOf("") }
+    var showPassword by remember(providerId) { mutableStateOf(false) }
+    var manualToken by remember(providerId) { mutableStateOf(provider.apiKey) }
+    var showManualToken by remember(providerId) { mutableStateOf(false) }
+    var showManualTokenInput by remember(providerId) { mutableStateOf(false) }
+
     CardGroup {
         nameItem(provider, onEdit)
         textFieldItem(
@@ -394,18 +436,289 @@ private fun ProviderConfigureHermes(
             value = provider.clientId,
             onValueChange = { onEdit(provider.copy(clientId = it.trim())) },
         )
-        textFieldItem(
-            label = R.string.hermes_username,
-            value = provider.username,
-            onValueChange = { onEdit(provider.copy(username = it.trim())) },
+    }
+
+    CardGroup(title = { Text("登录与凭据") }) {
+        item(
+            leadingContent = {
+                CardGroupIcon(
+                    icon = HugeIcons.UserCircle,
+                    containerColor = if (storedCredential != null) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    },
+                    contentColor = if (storedCredential != null) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            },
+            headlineContent = { Text(statusTitle) },
+            supportingContent = { Text(statusSubtitle) },
         )
-        textFieldItem(
-            label = R.string.setting_provider_hermes_access_token,
-            value = provider.apiKey,
-            onValueChange = { onEdit(provider.copy(apiKey = it.trim())) },
-            secret = true,
-            maxLines = 3,
+
+        if (uiState !is HermesLoginUiState.Idle) {
+            formItem {
+                val isError = uiState is HermesLoginUiState.Error
+                val container = when (uiState) {
+                    is HermesLoginUiState.Error -> MaterialTheme.colorScheme.errorContainer
+                    is HermesLoginUiState.Success -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                }
+                val contentColor = when (uiState) {
+                    is HermesLoginUiState.Error -> MaterialTheme.colorScheme.onErrorContainer
+                    is HermesLoginUiState.Success -> MaterialTheme.colorScheme.onSecondaryContainer
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                val message = when (uiState) {
+                    is HermesLoginUiState.Working -> uiState.message
+                    is HermesLoginUiState.WaitingBrowser -> uiState.message
+                    is HermesLoginUiState.Success -> uiState.message
+                    is HermesLoginUiState.Error -> uiState.message
+                    HermesLoginUiState.Idle -> ""
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = container,
+                    contentColor = contentColor,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (uiState is HermesLoginUiState.Working || uiState is HermesLoginUiState.WaitingBrowser) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(22.dp))
+                        }
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isError || uiState is HermesLoginUiState.Success) {
+                            IconButton(
+                                onClick = { HermesAuthManager.clearMessage(providerId) },
+                                modifier = Modifier.size(24.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = "关闭提示",
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (storedCredential != null || provider.apiKey.isNotBlank()) {
+            item(
+                onClick = {
+                    if (!working) {
+                        HermesAuthManager.verifyCurrentCredential(context, provider, okHttpClient)
+                    }
+                },
+                leadingContent = { CardGroupIcon(HugeIcons.Connect) },
+                headlineContent = { Text("验证当前凭据") },
+                supportingContent = { Text("测试能否向网关签发 WebSocket 票据，临期时自动续期") },
+            )
+            item(
+                onClick = {
+                    if (!working) {
+                        manualToken = ""
+                        HermesAuthManager.logout(context, provider, settingsStore) { onEdit(it) }
+                    }
+                },
+                leadingContent = {
+                    CardGroupIcon(
+                        icon = HugeIcons.Logout03,
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                },
+                headlineContent = { Text("退出登录 / 清除凭据") },
+            )
+        }
+
+        item(
+            onClick = {
+                if (!working) {
+                    HermesAuthManager.probeGateway(providerId, provider.baseUrl, okHttpClient)
+                }
+            },
+            leadingContent = { CardGroupIcon(HugeIcons.Refresh03) },
+            headlineContent = { Text("检测网关认证方式") },
+            supportingContent = {
+                val text = if (discovery != null) {
+                    val ver = discovery.version?.let { "v$it · " }.orEmpty()
+                    val names = discovery.providers.joinToString(" / ") { "${it.displayName} (${it.name})" }
+                        .ifBlank { if (discovery.authRequired) "需要认证" else "免认证" }
+                    "$ver$names"
+                } else {
+                    "读取网关 /api/status 与 /api/auth/providers"
+                }
+                Text(text)
+            },
         )
+
+        formItem {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "账号密码登录（支持 30 天自动续期）",
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                )
+                OutlinedTextField(
+                    value = provider.username,
+                    onValueChange = { onEdit(provider.copy(username = it.trim())) },
+                    label = { Text(stringResource(R.string.hermes_username)) },
+                    singleLine = true,
+                    enabled = !working,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(stringResource(R.string.hermes_password)) },
+                    singleLine = true,
+                    enabled = !working,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) HugeIcons.ViewOff else HugeIcons.View,
+                                contentDescription = null,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        val pwd = password
+                        HermesAuthManager.loginWithPassword(
+                            context = context,
+                            provider = provider,
+                            username = provider.username,
+                            password = pwd,
+                            client = okHttpClient,
+                            settingsStore = settingsStore,
+                        ) { synced ->
+                            password = ""
+                            onEdit(synced)
+                        }
+                    },
+                    enabled = !working && provider.baseUrl.isNotBlank() && provider.username.isNotBlank() && password.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("账号密码登录")
+                }
+            }
+        }
+
+        item(
+            onClick = {
+                if (!working) {
+                    HermesAuthManager.startKeycloakLogin(
+                        context = context,
+                        provider = provider,
+                        scopeStr = HermesAuthClient.DEFAULT_OIDC_SCOPE,
+                        settingsStore = settingsStore,
+                    )
+                }
+            },
+            leadingContent = { CardGroupIcon(HugeIcons.Login03) },
+            headlineContent = { Text(stringResource(R.string.hermes_login_keycloak)) },
+            supportingContent = { Text("Public Client + PKCE，回调至 hermesclient://callback，自动获取 ID Token 并续期") },
+        )
+
+        item(
+            onClick = { showManualTokenInput = !showManualTokenInput },
+            leadingContent = { CardGroupIcon(HugeIcons.Key01) },
+            headlineContent = { Text("粘贴长期令牌 / Session Token") },
+            supportingContent = {
+                Text(if (showManualTokenInput) "收起令牌输入框" else "粘贴 Bearer / Session Token 并使用 Android Keystore 加密存储")
+            },
+        )
+
+        if (showManualTokenInput) {
+            formItem {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = manualToken,
+                        onValueChange = { manualToken = it.trim() },
+                        label = { Text(stringResource(R.string.setting_provider_hermes_access_token)) },
+                        placeholder = { Text("粘贴长期 Token 或网关 Session Token") },
+                        maxLines = 4,
+                        enabled = !working,
+                        visualTransformation = if (showManualToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showManualToken = !showManualToken }) {
+                                Icon(
+                                    imageVector = if (showManualToken) HugeIcons.ViewOff else HugeIcons.View,
+                                    contentDescription = null,
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                HermesAuthManager.saveManualToken(
+                                    context = context,
+                                    provider = provider,
+                                    rawToken = manualToken,
+                                    verifyFirst = true,
+                                    client = okHttpClient,
+                                    settingsStore = settingsStore,
+                                ) { synced ->
+                                    manualToken = ""
+                                    showManualTokenInput = false
+                                    onEdit(synced)
+                                }
+                            },
+                            enabled = !working && manualToken.isNotBlank() && provider.baseUrl.isNotBlank(),
+                        ) {
+                            Text("验证并加密保存")
+                        }
+                        TextButton(
+                            onClick = {
+                                HermesAuthManager.saveManualToken(
+                                    context = context,
+                                    provider = provider,
+                                    rawToken = manualToken,
+                                    verifyFirst = false,
+                                    client = okHttpClient,
+                                    settingsStore = settingsStore,
+                                ) { synced ->
+                                    manualToken = ""
+                                    showManualTokenInput = false
+                                    onEdit(synced)
+                                }
+                            },
+                            enabled = !working && manualToken.isNotBlank(),
+                        ) {
+                            Text("仅加密保存")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

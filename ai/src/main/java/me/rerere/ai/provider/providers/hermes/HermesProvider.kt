@@ -76,6 +76,7 @@ class HermesProvider(
         val entry = if (conversationId != null) {
             session(context, providerSetting, conversationId, client)
         } else {
+            val resolver = tokenResolver(context, providerSetting, client)
             CachedSession(
                 HermesGateway(
                     baseUrl = providerSetting.baseUrl,
@@ -84,6 +85,8 @@ class HermesProvider(
                     initialStoredId = null,
                     ephemeral = true,
                     client = client,
+                    tokenResolver = resolver,
+                    connectionKeyOverride = connectionKey(providerSetting),
                 ) {},
             )
         }
@@ -113,8 +116,24 @@ class HermesProvider(
             return "${base.length}:$base$apiKey".encodeUtf8().sha256().hex()
         }
 
+        fun connectionKey(provider: ProviderSetting.Hermes): String =
+            if (provider.apiKey.isNotBlank()) {
+                sessionKey(provider.baseUrl, provider.apiKey)
+            } else {
+                sessionKey(provider.baseUrl, "secure:${provider.id}")
+            }
+
         private fun persistenceKey(provider: ProviderSetting.Hermes, conversationId: String) =
-            "${sessionKey(provider.baseUrl, provider.apiKey)}:$conversationId"
+            "${connectionKey(provider)}:$conversationId"
+
+        internal fun tokenResolver(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+        ): suspend (String?) -> String? {
+            val store = HermesCredentialStore.forContext(context)
+            return { rejected -> HermesAuthClient.resolveAccessToken(store, provider, client, rejected) }
+        }
 
         internal fun preferences(context: Context) =
             context.applicationContext.getSharedPreferences("hermes_sessions", Context.MODE_PRIVATE)
@@ -155,6 +174,8 @@ class HermesProvider(
                     client = client,
                     initialReplayState = loadReplayState(storage, key),
                     saveReplayState = { state -> persistReplayState(storage, key, state) },
+                    tokenResolver = tokenResolver(context, provider, client),
+                    connectionKeyOverride = connectionKey(provider),
                 ) { id ->
                     val editor = storage.edit()
                     if (id == null) {

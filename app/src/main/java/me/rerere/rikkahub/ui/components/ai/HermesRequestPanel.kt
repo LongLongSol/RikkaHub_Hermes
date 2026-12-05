@@ -58,8 +58,8 @@ import kotlin.uuid.Uuid
 
 @Composable
 fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String, watch: Boolean = true) {
-    val connectionKey = remember(provider.baseUrl, provider.apiKey) {
-        HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)
+    val connectionKey = remember(provider.id, provider.baseUrl, provider.apiKey) {
+        HermesProvider.connectionKey(provider)
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

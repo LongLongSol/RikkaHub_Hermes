@@ -42,7 +42,7 @@ object HermesOidc {
             "client_id" to clientId,
             "response_type" to "code",
             "redirect_uri" to REDIRECT,
-            "scope" to "openid profile email",
+            "scope" to "openid offline_access",
             "state" to ch.state,
             "code_challenge" to challengeOf(ch.verifier),
             "code_challenge_method" to "S256",
@@ -87,8 +87,9 @@ object HermesOidc {
             client.newCall(req).execute().use { res ->
                 val text = res.body?.string().orEmpty()
                 if (!res.isSuccessful) throw IllegalStateException("换取 token 失败：HTTP ${res.code}")
-                JSONObject(text).optString("access_token").ifEmpty {
-                    throw IllegalStateException("响应里没有 access_token")
+                val obj = JSONObject(text)
+                obj.optString("id_token").ifEmpty { obj.optString("access_token") }.ifEmpty {
+                    throw IllegalStateException("响应里没有 id_token 或 access_token")
                 }
             }
         }

@@ -1,9 +1,15 @@
 package me.rerere.rikkahub.ui.pages.hermes
 
+import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
+import me.rerere.ai.provider.providers.hermes.HermesAuthMethod
+import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
+import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
+import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.rikkahub.ui.components.message.foldLongToolText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -74,5 +80,46 @@ class HermesUxHelpersTest {
         assertEquals(1, foldedChars.totalLines)
         assertEquals(650, foldedChars.totalChars)
         assertTrue(foldedChars.preview.length <= 404)
+    }
+
+    @Test
+    fun `usage summary, model short name, profile resolution, and auth credential description work as expected`() {
+        assertEquals("claude-sonnet-4", shortHermesModelName("anthropic/claude-sonnet-4"))
+        assertNull(shortHermesModelName("   "))
+
+        val metrics = HermesSessionMetrics(
+            model = "anthropic/claude-sonnet-4",
+            contextUsed = 12_400,
+            contextMax = 200_000,
+            totalTokens = 15_800,
+            costUsd = 0.025,
+        )
+        val summary = formatHermesUsageSummary(metrics)
+        assertTrue(summary != null && "12.4k/200.0k (6%)" in summary)
+        assertTrue(summary != null && "15.8k tok" in summary)
+        assertTrue(summary != null && "$0.025" in summary)
+
+        val profiles = listOf(
+            HermesProfileSummary(name = "default", displayName = "默认", isDefault = true),
+            HermesProfileSummary(name = "work", displayName = "工作区", isDefault = false),
+        )
+        assertNull(resolveEffectiveRpcProfile(profiles, null))
+        assertNull(resolveEffectiveRpcProfile(profiles, "default"))
+        assertEquals("work", resolveEffectiveRpcProfile(profiles, "work"))
+
+        val (signedOutTitle, _) = HermesAuthManager.describeCredential(null, "")
+        assertEquals("未登录", signedOutTitle)
+
+        val (pwdTitle, pwdSub) = HermesAuthManager.describeCredential(
+            HermesAuthCredential(
+                accessToken = "at",
+                refreshToken = "rt",
+                authMethod = HermesAuthMethod.PASSWORD,
+                userId = "long",
+            ),
+            "",
+        )
+        assertTrue("账号密码" in pwdTitle && "long" in pwdTitle)
+        assertTrue("自动续期" in pwdSub && "Keystore" in pwdSub)
     }
 }

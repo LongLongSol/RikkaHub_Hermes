@@ -54,6 +54,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -64,6 +65,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -102,13 +105,19 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
     val context = LocalContext.current
     val okHttpClient = koinInject<OkHttpClient>()
     val scope = rememberCoroutineScope()
-    val sessions = remember(provider.baseUrl, provider.apiKey, okHttpClient) {
+    val authVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val sessions = remember(provider.id, provider.baseUrl, provider.apiKey, authVersion, okHttpClient) {
         HermesSessions(context, provider, okHttpClient)
     }
     val rooms = remember(sessions) { mutableMapOf<String, HermesSessionState>() }
     val snackbars = remember { SnackbarHostState() }
     var rows by remember(sessions) { mutableStateOf(emptyList<HermesSessionSummary>()) }
+    var profiles by remember(sessions) { mutableStateOf(emptyList<HermesProfileSummary>()) }
+    var selectedProfileName by rememberSaveable(provider.id.toString()) {
+        mutableStateOf(sessions.savedSelectedProfile())
+    }
     var selected by remember(sessions) { mutableStateOf<HermesSessionSummary?>(null) }
+    var restoreAttempted by remember(sessions, selectedProfileName) { mutableStateOf(false) }
     var busy by remember(sessions) { mutableStateOf(false) }
     var refreshing by remember(sessions) { mutableStateOf(false) }
     var listError by remember(sessions) { mutableStateOf<String?>(null) }
@@ -117,6 +126,13 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
     var createRequestId by remember(sessions) { mutableStateOf<String?>(null) }
     var searchQuery by remember(sessions) { mutableStateOf("") }
 
+    val effectiveRpcProfile = remember(profiles, selectedProfileName) {
+        resolveEffectiveRpcProfile(profiles, selectedProfileName)
+    }
+    val openHermesLoginSettings = {
+        nav.navigate(Screen.SettingProviderDetail(provider.id.toString()))
+    }
+
     DisposableEffect(sessions) {
         onDispose {
             rooms.values.forEach { it.close() }
@@ -124,12 +140,53 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
         }
     }
 
+    suspend fun open(row: HermesSessionSummary, profileOverride: String? = effectiveRpcProfile) {
+        rooms.remove(row.id)?.close()
+        val room = HermesSessionState(scope, sessions.gateway(row.id, profileOverride)) { ref, part ->
+            sessions.rememberAttachment(row.id, ref, part, profileOverride)
+        }
+        try {
+            room.open()
+            rooms[row.id] = room
+        } catch (e: Exception) {
+            room.close()
+            throw e
+        }
+        sessions.rememberOpenedSession(row.id, row.title, profileOverride)
+        selected = row
+    }
+
     suspend fun refresh() {
         if (refreshing) return
         refreshing = true
         try {
-            rows = sessions.list()
+            val loadedProfiles = runCatching { sessions.profiles() }.getOrDefault(emptyList())
+            if (loadedProfiles.isNotEmpty()) {
+                profiles = loadedProfiles
+                if (selectedProfileName != null && loadedProfiles.none { it.name == selectedProfileName }) {
+                    selectedProfileName = loadedProfiles.firstOrNull { it.isDefault }?.name
+                    sessions.rememberSelectedProfile(selectedProfileName)
+                }
+            }
+            val rpcProfile = resolveEffectiveRpcProfile(
+                if (loadedProfiles.isNotEmpty()) loadedProfiles else profiles,
+                selectedProfileName,
+            )
+            val loadedRows = sessions.list(rpcProfile)
+            rows = loadedRows
             listError = null
+
+            // 进程重建 / 旋转后自动恢复上次打开的会话
+            if (selected == null && !restoreAttempted) {
+                restoreAttempted = true
+                val lastOpened = sessions.lastOpenedSession(rpcProfile)
+                if (lastOpened != null) {
+                    val target = loadedRows.firstOrNull { it.id == lastOpened.id }
+                        ?: HermesSessionSummary(lastOpened.id, lastOpened.title, "", 0.0, 0)
+                    runCatching { open(target, rpcProfile) }
+                        .onFailure { sessions.clearOpenedSession(rpcProfile) }
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -139,19 +196,19 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
         }
     }
 
-    suspend fun open(row: HermesSessionSummary) {
-        rooms.remove(row.id)?.close()
-        val room = HermesSessionState(scope, sessions.gateway(row.id)) { ref, part ->
-            sessions.rememberAttachment(row.id, ref, part)
-        }
-        try {
-            room.open()
-            rooms[row.id] = room
-        } catch (e: Exception) {
-            room.close()
-            throw e
-        }
-        selected = row
+    fun switchProfile(target: HermesProfileSummary) {
+        if (busy || refreshing) return
+        val activeRoom = selected?.id?.let { rooms[it] }
+        if (activeRoom?.sending == true) return
+        rooms.values.forEach { it.close() }
+        rooms.clear()
+        selected = null
+        rows = emptyList()
+        searchQuery = ""
+        listError = null
+        selectedProfileName = target.name
+        restoreAttempted = false
+        sessions.rememberSelectedProfile(target.name)
     }
 
     fun perform(action: suspend () -> Unit) {
@@ -178,10 +235,11 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
             if (rooms[id]?.sending == true) return
             if (rooms[id]?.running == false) rooms.remove(id)?.close()
         }
+        sessions.clearOpenedSession(effectiveRpcProfile)
         selected = null
     }
 
-    LaunchedEffect(sessions, selected?.id) {
+    LaunchedEffect(sessions, selected?.id, selectedProfileName) {
         if (selected == null) refresh()
     }
     BackHandler(selected != null) { backToList() }
@@ -206,6 +264,12 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                 },
                 actions = {
                     if (current == null) {
+                        HermesProfileSelector(
+                            profiles = profiles,
+                            selectedProfileName = selectedProfileName,
+                            enabled = !busy && !refreshing,
+                            onSelect = ::switchProfile,
+                        )
                         TextButton(onClick = { nav.navigate(Screen.Setting) }) { Text("设置") }
                         TextButton(
                             enabled = !busy && !refreshing,
@@ -213,10 +277,10 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                                 perform {
                                     val requestId = createRequestId ?: UUID.randomUUID().toString()
                                     createRequestId = requestId
-                                    val new = sessions.create(requestId)
+                                    val new = sessions.create(requestId, effectiveRpcProfile)
                                     createRequestId = null
                                     refresh()
-                                    open(rows.firstOrNull { it.id == new.id } ?: new)
+                                    open(rows.firstOrNull { it.id == new.id } ?: new, effectiveRpcProfile)
                                 }
                             },
                         ) { Text("新建") }
@@ -234,7 +298,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                     provider = provider,
                     requestScope = sessions.requestScope(current.id),
                     room = rooms.getValue(current.id),
-                    onOpenSettings = { nav.navigate(Screen.Setting) },
+                    onOpenSettings = openHermesLoginSettings,
                     modifier = Modifier.padding(padding),
                 )
             }
@@ -288,7 +352,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                             HermesErrorBanner(
                                 rawMessage = error,
                                 onRetry = { scope.launch { refresh() } },
-                                onOpenSettings = { nav.navigate(Screen.Setting) },
+                                onOpenSettings = openHermesLoginSettings,
                             )
                         }
                     } else if (!refreshing && rows.isEmpty()) {
@@ -367,10 +431,13 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                     onClick = {
                         rename = null
                         perform {
-                            val updated = sessions.rename(row.id, title.trim())
+                            val updated = sessions.rename(row.id, title.trim(), effectiveRpcProfile)
                             val renamedRow = row.copy(title = updated)
                             rows = rows.map { if (it.id == row.id) renamedRow else it }
-                            if (selected?.id == row.id) selected = renamedRow
+                            if (selected?.id == row.id) {
+                                selected = renamedRow
+                                sessions.rememberOpenedSession(row.id, updated, effectiveRpcProfile)
+                            }
                             refresh()
                         }
                     },
@@ -389,7 +456,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                 TextButton(onClick = {
                     delete = null
                     perform {
-                        sessions.delete(row.id)
+                        sessions.delete(row.id, effectiveRpcProfile)
                         rows = rows.filterNot { it.id == row.id }
                         rooms.remove(row.id)?.close()
                         if (selected?.id == row.id) backToList()
@@ -441,6 +508,8 @@ private fun HermesSessionChat(
     val keyboard = LocalSoftwareKeyboardController.current
     val input = remember { ChatInputState() }
     val connectionState by room.connectionState.collectAsStateWithLifecycle()
+    val sessionMetrics by room.sessionMetrics.collectAsStateWithLifecycle()
+    val todoState by room.todoState.collectAsStateWithLifecycle()
     var importing by remember { mutableStateOf(false) }
     var inputNotice by remember { mutableStateOf<String?>(null) }
     var showAttachments by remember { mutableStateOf(false) }
@@ -507,6 +576,8 @@ private fun HermesSessionChat(
             state = connectionState,
             onRetry = room::retryConnect,
         )
+        HermesSessionUsageBar(metrics = sessionMetrics)
+        HermesTodoCard(todoState = todoState)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 state = listState,

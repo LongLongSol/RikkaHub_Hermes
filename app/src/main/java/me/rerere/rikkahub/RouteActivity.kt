@@ -239,7 +239,16 @@ class RouteActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent) {
         // Hermes 的 OIDC 回调：hermesclient://callback?code=…
         if (intent.data?.scheme == "hermesclient") {
-            me.rerere.rikkahub.data.hermes.HermesManager.handleCallback(intent.dataString.orEmpty(), okHttpClient)
+            val rawUri = intent.dataString.orEmpty()
+            val handled = me.rerere.rikkahub.data.hermes.HermesAuthManager.handleCallback(
+                context = this,
+                uri = rawUri,
+                client = okHttpClient,
+                settingsStore = settingsStore,
+            )
+            if (!handled) {
+                me.rerere.rikkahub.data.hermes.HermesManager.handleCallback(rawUri, okHttpClient)
+            }
             return
         }
         val backStack = navStack ?: run {

@@ -58,15 +58,21 @@ import org.koin.compose.koinInject
 @Composable
 fun SettingHermesPage() {
     val nav = LocalNavController.current
-    val providers = LocalSettings.current.providers.filterIsInstance<ProviderSetting.Hermes>()
-        .filter { it.enabled && it.apiKey.isNotBlank() }
+    val context = LocalContext.current
+    val allProviders = LocalSettings.current.providers
+    val authVersion by me.rerere.ai.provider.providers.hermes.HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val providers = remember(allProviders, authVersion) {
+        allProviders.filterIsInstance<ProviderSetting.Hermes>()
+            .filter {
+                it.enabled && me.rerere.ai.provider.providers.hermes.HermesAuthClient.hasStoredCredential(context, it)
+            }
+    }
     val config by HermesManager.config.collectAsStateWithLifecycle()
     val status by HermesManager.status.collectAsStateWithLifecycle()
     val error by HermesManager.error.collectAsStateWithLifecycle()
     val messages by HermesManager.messages.collectAsStateWithLifecycle()
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val context = LocalContext.current
     val okHttpClient = koinInject<OkHttpClient>()
     val listState = rememberLazyListState()
 

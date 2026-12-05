@@ -217,8 +217,9 @@ internal fun HermesErrorBanner(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (info.action == HermesErrorAction.OPEN_SETTINGS && onOpenSettings != null) {
+                        val settingsLabel = if (info.title == "认证已失效" || info.title == "无访问权限") "去登录" else "去设置"
                         FilledTonalButton(onClick = onOpenSettings) {
-                            Text("去设置")
+                            Text(settingsLabel)
                         }
                     } else if (info.action == HermesErrorAction.RETRY && onRetry != null) {
                         FilledTonalButton(onClick = onRetry) {
