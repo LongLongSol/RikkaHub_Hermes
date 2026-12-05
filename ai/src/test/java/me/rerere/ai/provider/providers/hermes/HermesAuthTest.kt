@@ -84,7 +84,7 @@ class HermesAuthTest {
             username = "long",
             password = "super-secret-password-12345",
         )
-        store.save("prov-1", cred, baseUrl = "https://ai.ants.ink/hermes", sessionToken = "mem-only-token")
+        store.save("prov-1", cred, baseUrl = "https://hermes.ants.ink", sessionToken = "mem-only-token")
 
         val storedCiphertext = storage.map.values.single()
         assertFalse(storedCiphertext.contains("super-secret-password"))
@@ -93,7 +93,7 @@ class HermesAuthTest {
         assertEquals(cred, store.load("prov-1"))
         assertEquals(
             "mem-only-token",
-            store.getCachedSessionToken("prov-1", "https://ai.ants.ink/hermes", "long"),
+            store.getCachedSessionToken("prov-1", "https://hermes.ants.ink", "long"),
         )
 
         // Tamper with ciphertext -> load must return null and remove corrupt record
@@ -127,7 +127,7 @@ class HermesAuthTest {
         }
 
         val result = HermesAuthClient.loginWithPassword(
-            baseUrl = "https://ai.ants.ink/hermes/",
+            baseUrl = "https://hermes.ants.ink/",
             username = " long ",
             password = "my-secret",
             client = client,
@@ -141,7 +141,7 @@ class HermesAuthTest {
             jsonResponse(req, 200, """{"session_token":"alt-session-tok"}""")
         }
         val altResult = HermesAuthClient.loginWithPassword(
-            baseUrl = "https://ai.ants.ink/hermes",
+            baseUrl = "https://hermes.ants.ink",
             username = "alice",
             password = "pw",
             client = altClient,
@@ -182,7 +182,7 @@ class HermesAuthTest {
             jsonResponse(req, 401, """{"detail":"Invalid credentials"}""")
         }
         val err401 = runCatching {
-            HermesAuthClient.loginWithPassword("https://ai.ants.ink/hermes", "long", "wrong", unauthorizedClient)
+            HermesAuthClient.loginWithPassword("https://hermes.ants.ink", "long", "wrong", unauthorizedClient)
         }.exceptionOrNull()
         assertTrue(err401 is HermesAuthException)
         assertTrue(err401?.message.orEmpty().contains("用户名或密码错误"))
@@ -191,13 +191,13 @@ class HermesAuthTest {
             jsonResponse(req, 403, """{"detail":"password login disabled"}""")
         }
         val err403 = runCatching {
-            HermesAuthClient.loginWithPassword("https://ai.ants.ink/hermes", "long", "pw", forbiddenClient)
+            HermesAuthClient.loginWithPassword("https://hermes.ants.ink", "long", "pw", forbiddenClient)
         }.exceptionOrNull()
         assertTrue(err403 is HermesAuthException)
 
         val timeoutClient = fakeClient { throw java.net.SocketTimeoutException("connect timed out") }
         val timeoutErr = runCatching {
-            HermesAuthClient.loginWithPassword("https://ai.ants.ink/hermes", "long", "pw", timeoutClient)
+            HermesAuthClient.loginWithPassword("https://hermes.ants.ink", "long", "pw", timeoutClient)
         }.exceptionOrNull()
         assertTrue(timeoutErr is IOException)
         assertTrue(timeoutErr?.message.orEmpty().contains("超时"))
@@ -211,7 +211,7 @@ class HermesAuthTest {
     @Test
     fun `cold start auto-login uses encrypted saved credentials without persisting session token`() = runBlocking {
         val (storeBeforeRestart, backingStorage, cipher) = testStore()
-        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        val provider = ProviderSetting.Hermes(baseUrl = "https://hermes.ants.ink", apiKey = "")
         storeBeforeRestart.save(
             providerId = provider.id.toString(),
             credential = HermesAuthCredential(username = "long", password = "my-password"),
@@ -285,7 +285,7 @@ class HermesAuthTest {
     @Test
     fun `socketRequest silently re-logins once with stored credentials when session token is dropped with 401`() = runBlocking {
         val (store, _, _) = testStore()
-        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        val provider = ProviderSetting.Hermes(baseUrl = "https://hermes.ants.ink", apiKey = "")
         store.save(
             providerId = provider.id.toString(),
             credential = HermesAuthCredential(username = "long", password = "my-password"),
@@ -359,7 +359,7 @@ class HermesAuthTest {
     @Test
     fun `watcher stops immediately on HermesAuthException instead of retrying wrong password`() = runBlocking {
         val (store, _, _) = testStore()
-        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        val provider = ProviderSetting.Hermes(baseUrl = "https://hermes.ants.ink", apiKey = "")
         store.save(
             providerId = provider.id.toString(),
             credential = HermesAuthCredential(username = "long", password = "outdated-password"),
@@ -487,7 +487,7 @@ class HermesAuthTest {
 
     @Test
     fun `default Hermes provider baseUrl points to public ai ants ink endpoint`() {
-        assertEquals("https://ai.ants.ink/hermes", ProviderSetting.Hermes().baseUrl)
+        assertEquals("https://hermes.ants.ink", ProviderSetting.Hermes().baseUrl)
     }
 
     private fun readHttpHeaders(input: BufferedInputStream): String {

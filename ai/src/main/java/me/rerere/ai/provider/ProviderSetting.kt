@@ -143,7 +143,7 @@ sealed class ProviderSetting {
         @Transient override val description: @Composable (() -> Unit) = {},
         @Transient override val shortDescription: @Composable (() -> Unit) = {},
         override var apiKey: String = "",
-        override var baseUrl: String = "https://ai.ants.ink/hermes",
+        override var baseUrl: String = "https://hermes.ants.ink",
     ) : ApiKey() {
         override fun withQuotaQuery(query: QuotaQuery): ApiKey = copy(quotaQuery = query)
 
