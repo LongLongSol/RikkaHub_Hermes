@@ -18,6 +18,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class ServerToolDiffTest {
 
@@ -295,6 +296,8 @@ class ServerToolDiffTest {
             ),
         )
         val conversation = Conversation(
+            id = Uuid.random(),
+            assistantId = Uuid.random(),
             messageNodes = listOf(MessageNode(messages = listOf(branch0, branch1), selectIndex = 1)),
         )
 
@@ -317,5 +320,9 @@ class ServerToolDiffTest {
     }
 
     private fun conversationWithMessages(vararg messages: UIMessage): Conversation =
-        Conversation(messageNodes = messages.map { MessageNode.of(it) })
+        Conversation(
+            id = Uuid.random(),
+            assistantId = Uuid.random(),
+            messageNodes = messages.map { MessageNode.of(it) },
+        )
 }
