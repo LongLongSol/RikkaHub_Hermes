@@ -1,19 +1,30 @@
 package me.rerere.rikkahub.ui.pages.hermes
 
+import android.content.Intent
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -21,11 +32,15 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -33,24 +48,34 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.components.ai.MediaFileInputRow
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.hooks.ChatInputState
+import me.rerere.ui.components.DotLoading
 import org.koin.compose.koinInject
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -90,6 +115,7 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
     var rename by remember(sessions) { mutableStateOf<HermesSessionSummary?>(null) }
     var delete by remember(sessions) { mutableStateOf<HermesSessionSummary?>(null) }
     var createRequestId by remember(sessions) { mutableStateOf<String?>(null) }
+    var searchQuery by remember(sessions) { mutableStateOf("") }
 
     DisposableEffect(sessions) {
         onDispose {
@@ -204,9 +230,16 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
         val current = selected
         if (current != null) {
             key(current.id) {
-                HermesSessionChat(provider, sessions.requestScope(current.id), rooms.getValue(current.id), Modifier.padding(padding))
+                HermesSessionChat(
+                    provider = provider,
+                    requestScope = sessions.requestScope(current.id),
+                    room = rooms.getValue(current.id),
+                    onOpenSettings = { nav.navigate(Screen.Setting) },
+                    modifier = Modifier.padding(padding),
+                )
             }
         } else {
+            val filteredRows = remember(rows, searchQuery) { filterHermesSessions(rows, searchQuery) }
             PullToRefreshBox(
                 isRefreshing = refreshing,
                 onRefresh = { if (!busy) scope.launch { refresh() } },
@@ -215,48 +248,102 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (rows.isNotEmpty() || searchQuery.isNotBlank()) {
+                        item(key = "__search__") {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                placeholder = { Text("搜索会话标题或内容…") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = HugeIcons.Search01,
+                                        contentDescription = "搜索会话",
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                trailingIcon = if (searchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(
+                                                imageVector = HugeIcons.Cancel01,
+                                                contentDescription = "清除搜索",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
                     val error = listError
                     if (error != null) {
-                        item {
-                            Text(error, color = MaterialTheme.colorScheme.error)
-                            TextButton(onClick = { scope.launch { refresh() } }) { Text("重试") }
+                        item(key = "__error__") {
+                            HermesErrorBanner(
+                                rawMessage = error,
+                                onRetry = { scope.launch { refresh() } },
+                                onOpenSettings = { nav.navigate(Screen.Setting) },
+                            )
                         }
                     } else if (!refreshing && rows.isEmpty()) {
-                        item { Text("还没有会话") }
-                    }
-                    item {
-                        CardGroup {
-                            for (row in rows) {
-                                item(
-                                    onClick = { perform { open(row) } },
-                                    supportingContent = {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            if (row.preview.isNotBlank()) {
-                                                Text(row.preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            }
-                                            val startedAt = row.startedAt.takeIf { it.isFinite() && it > 0 }
-                                            val time = startedAt?.let {
-                                                DateUtils.getRelativeTimeSpanString(
-                                                    (it * 1000).toLong(),
-                                                    System.currentTimeMillis(),
-                                                    DateUtils.MINUTE_IN_MILLIS,
-                                                )
-                                            }
-                                            Text(listOfNotNull(time, "${row.messageCount} 条消息").joinToString(" · "))
-                                        }
-                                    },
-                                    trailingContent = {
-                                        SessionMenu(row, !busy && !refreshing, { rename = it }, { delete = it })
-                                    },
+                        item(key = "__empty__") { Text("还没有会话") }
+                    } else if (searchQuery.isNotBlank() && filteredRows.isEmpty()) {
+                        item(key = "__no_match__") {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(
-                                        row.displayTitle,
-                                        style = MaterialTheme.typography.titleSmallEmphasized,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    Text("没有找到匹配的会话", style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = { searchQuery = "" }) { Text("清除搜索") }
+                                }
+                            }
+                        }
+                    }
+                    if (filteredRows.isNotEmpty()) {
+                        item(key = "__sessions__") {
+                            CardGroup {
+                                for (row in filteredRows) {
+                                    item(
+                                        onClick = { perform { open(row) } },
+                                        supportingContent = {
+                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                if (row.preview.isNotBlank()) {
+                                                    Text(row.preview, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                val startedAt = row.startedAt.takeIf { it.isFinite() && it > 0 }
+                                                val time = startedAt?.let {
+                                                    DateUtils.getRelativeTimeSpanString(
+                                                        (it * 1000).toLong(),
+                                                        System.currentTimeMillis(),
+                                                        DateUtils.MINUTE_IN_MILLIS,
+                                                    )
+                                                }
+                                                Text(listOfNotNull(time, "${row.messageCount} 条消息").joinToString(" · "))
+                                            }
+                                        },
+                                        trailingContent = {
+                                            SessionMenu(row, !busy && !refreshing, { rename = it }, { delete = it })
+                                        },
+                                    ) {
+                                        Text(
+                                            row.displayTitle,
+                                            style = MaterialTheme.typography.titleSmallEmphasized,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -342,18 +429,23 @@ private fun HermesSessionChat(
     provider: ProviderSetting.Hermes,
     requestScope: String,
     room: HermesSessionState,
+    onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val model = provider.models.firstOrNull()
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val files: FilesManager = koinInject()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val input = remember { ChatInputState() }
+    val connectionState by room.connectionState.collectAsStateWithLifecycle()
     var importing by remember { mutableStateOf(false) }
     var inputNotice by remember { mutableStateOf<String?>(null) }
     var showAttachments by remember { mutableStateOf(false) }
+    var followBottom by remember(room) { mutableStateOf(true) }
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
     val picker = rememberChatAttachmentPickerActions(
         inputState = input,
         setting = LocalSettings.current,
@@ -375,34 +467,108 @@ private fun HermesSessionChat(
         }
     }
 
-    val messages = room.messages
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex)
+    LaunchedEffect(listState) {
+        snapshotFlow { Triple(dragging, listState.isScrollInProgress, listState.canScrollForward) }
+            .collect { (isDragged, scrolling, canForward) ->
+                if (isDragged) {
+                    followBottom = !canForward
+                } else if (!scrolling && !canForward) {
+                    followBottom = true
+                }
+            }
     }
+
+    val messages = room.messages
+    val scrollSignature = remember(messages) {
+        val last = messages.lastOrNull()
+        val textLen = last?.toText()?.length ?: 0
+        val partsCount = last?.parts?.size ?: 0
+        val finishedTools = last?.parts?.count { it is UIMessagePart.ServerTool && it.isFinished } ?: 0
+        "${messages.size}:$partsCount:$textLen:$finishedTools"
+    }
+    LaunchedEffect(scrollSignature) {
+        if (messages.isNotEmpty() && followBottom) {
+            listState.scrollToItem(messages.size)
+        }
+    }
+
+    fun shareMessage(message: UIMessage) {
+        val text = message.toText().trim()
+        if (text.isEmpty()) return
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching { context.startActivity(Intent.createChooser(intent, "分享消息")) }
+    }
+
     Column(modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            items(messages, key = { it.id.toString() }) { message ->
-                ChatMessage(
-                    node = message.toMessageNode(),
-                    model = model,
-                    loading = room.running && message == messages.lastOrNull(),
-                    hermesTranscript = true,
-                    onFork = {},
-                    onRegenerate = {},
-                    onEdit = {},
-                    onShare = {},
-                    onDelete = {},
-                    onUpdate = {},
-                )
+        HermesConnectionStatusStrip(
+            state = connectionState,
+            onRetry = room::retryConnect,
+        )
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                itemsIndexed(messages, key = { _, it -> it.id.toString() }) { index, message ->
+                    ChatMessage(
+                        node = message.toMessageNode(),
+                        model = model,
+                        loading = room.running && index == messages.lastIndex,
+                        lastMessage = index == messages.lastIndex,
+                        hermesTranscript = true,
+                        onFork = {},
+                        onRegenerate = {},
+                        onEdit = {},
+                        onShare = { shareMessage(message) },
+                        onDelete = {},
+                        onUpdate = {},
+                    )
+                }
+                item(key = "__bottom_sentinel__") {
+                    Spacer(Modifier.height(1.dp))
+                }
+            }
+            val hasMessages = messages.isNotEmpty()
+            val showJumpToBottom by remember(listState, hasMessages) {
+                derivedStateOf { !followBottom && listState.canScrollForward && hasMessages }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showJumpToBottom,
+                enter = fadeIn() + slideInVertically { it / 2 },
+                exit = fadeOut() + slideOutVertically { it / 2 },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+            ) {
+                SmallFloatingActionButton(
+                    onClick = {
+                        followBottom = true
+                        scope.launch { listState.animateScrollToItem(messages.size) }
+                    },
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.ArrowDown01,
+                        contentDescription = "回到底部",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
         HermesRequestPanel(provider, requestScope, watch = false)
-        room.error?.let { Text(it, Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error) }
+        room.error?.let { err ->
+            HermesErrorBanner(
+                rawMessage = err,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                onRetry = room::retryConnect,
+                onOpenSettings = onOpenSettings,
+                onDismiss = room::clearError,
+            )
+        }
         inputNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
         if (input.messageContent.isNotEmpty()) {
             MediaFileInputRow(state = input, canRemove = !room.sending, canDraw = false)
@@ -450,8 +616,61 @@ private fun HermesSessionChat(
                     focus.clearFocus()
                     keyboard?.hide()
                     inputNotice = null
+                    followBottom = true
                     room.send(input.getContents(), input::clearInput)
                 }) { Text("发送") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HermesConnectionStatusStrip(
+    state: HermesConnectionState,
+    onRetry: () -> Unit,
+) {
+    val visible = state == HermesConnectionState.CONNECTING ||
+        state == HermesConnectionState.RECONNECTING ||
+        state == HermesConnectionState.DISCONNECTED
+    AnimatedVisibility(visible = visible) {
+        val isError = state == HermesConnectionState.DISCONNECTED
+        val text = when (state) {
+            HermesConnectionState.CONNECTING -> "正在连接 Hermes 网关…"
+            HermesConnectionState.RECONNECTING -> "连接已断开，正在自动重连…"
+            HermesConnectionState.DISCONNECTED -> "与 Hermes 网关断开连接"
+            else -> ""
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = if (isError) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.secondaryContainer
+            },
+            contentColor = if (isError) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!isError) {
+                    DotLoading(size = 8.dp)
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isError) {
+                    TextButton(onClick = onRetry) { Text("重连") }
+                }
             }
         }
     }

@@ -49,6 +49,7 @@ internal fun decodeHermesHistory(
                         input = result.input ?: existing.input,
                         output = result.output ?: existing.output,
                         status = result.status,
+                        metadata = HermesToolMeta.mergeMetadata(existing.metadata, result.metadata),
                     )
                 }
             }
@@ -85,27 +86,43 @@ internal fun decodeHermesHistory(
                     val function = (call["function"] as? JsonObject) ?: call
                     val id = call.string("id") ?: continue
                     val name = function.string("name") ?: continue
+                    val args = function["arguments"].historyValue()
                     add(UIMessagePart.ServerTool(
                         toolCallId = id,
                         toolName = name,
-                        input = function["arguments"].historyValue(),
+                        input = args,
                         status = if (running) ServerToolStatus.IN_PROGRESS else ServerToolStatus.COMPLETED,
+                        metadata = HermesToolMeta.buildToolMetadata(
+                            toolName = name,
+                            input = args,
+                        ),
                     ))
                 }
             }, time)
 
             "tool" -> {
+                val toolName = row.string("name") ?: row.string("tool_name") ?: "tool"
                 val input = row["args"].historyValue() ?: row["context"].historyValue()
                 val output = row["result"].historyValue() ?: row["content"].historyValue()
                 val failed = (row["is_error"] as? JsonPrimitive)?.booleanOrNull == true ||
                     row.string("status") in setOf("error", "failed") ||
                     (output as? JsonObject)?.get("error")?.let { it != JsonNull && it != JsonPrimitive(false) } == true
+                val metaObj = row["tool_result_metadata"] as? JsonObject
                 appendAssistant(listOf(UIMessagePart.ServerTool(
                     toolCallId = row.string("tool_call_id") ?: row.string("id") ?: Uuid.random().toString(),
-                    toolName = row.string("name") ?: row.string("tool_name") ?: "tool",
+                    toolName = toolName,
                     input = input,
                     output = output,
                     status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
+                    metadata = HermesToolMeta.buildToolMetadata(
+                        toolName = toolName,
+                        input = input,
+                        context = row.string("context"),
+                        summary = row.string("summary"),
+                        durationSeconds = (row["duration_s"] as? JsonPrimitive)?.doubleOrNull,
+                        inlineDiff = row.string("inline_diff") ?: metaObj?.string("inline_diff"),
+                        labels = row["labels"].nonNullOrNull(),
+                    ),
                 )), time)
             }
         }

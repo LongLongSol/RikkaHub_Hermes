@@ -1,0 +1,78 @@
+package me.rerere.rikkahub.ui.pages.hermes
+
+import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
+import me.rerere.rikkahub.ui.components.message.foldLongToolText
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HermesUxHelpersTest {
+
+    @Test
+    fun `classifyHermesError maps 401, 407, TLS, network, and 4023 into actionable Chinese messages`() {
+        val auth = classifyHermesError("取票失败：HTTP 401")
+        assertEquals("认证已失效", auth.title)
+        assertEquals(HermesErrorAction.OPEN_SETTINGS, auth.action)
+        assertEquals("取票失败：HTTP 401", auth.raw)
+
+        val proxy = classifyHermesError("Hermes 代理认证失败，请检查用户名和密码")
+        assertEquals("代理认证失败", proxy.title)
+        assertEquals(HermesErrorAction.OPEN_SETTINGS, proxy.action)
+
+        val tls = classifyHermesError("javax.net.ssl.SSLHandshakeException: CertPathValidatorException")
+        assertEquals("HTTPS 证书校验失败", tls.title)
+        assertEquals(HermesErrorAction.OPEN_SETTINGS, tls.action)
+
+        val net = classifyHermesError("Failed to connect to /127.0.0.1:9119")
+        assertEquals("无法连接 Hermes 网关", net.title)
+        assertEquals(HermesErrorAction.RETRY, net.action)
+
+        val netWithProxyHint = classifyHermesError("连接 Hermes 网关失败，请检查网络和代理设置")
+        assertEquals("无法连接 Hermes 网关", netWithProxyHint.title)
+        assertEquals(HermesErrorAction.RETRY, netWithProxyHint.action)
+
+        val active = classifyHermesError("无法删除活动会话（4023）")
+        assertEquals("无法删除活动会话", active.title)
+        assertEquals(HermesErrorAction.NONE, active.action)
+    }
+
+    @Test
+    fun `filterHermesSessions matches title, preview, and id case-insensitively`() {
+        val rows = listOf(
+            HermesSessionSummary("sess-1", "Android 打包脚本", "已修完 gradle 缓存", 100.0, 4),
+            HermesSessionSummary("sess-2", "Weekly Plan", "Review Hermes gateway auth", 200.0, 2),
+            HermesSessionSummary("sess-3", "", "部署 nginx 反向代理", 300.0, 1),
+        )
+        assertEquals(3, filterHermesSessions(rows, "").size)
+        assertEquals(3, filterHermesSessions(rows, "   ").size)
+        assertEquals(listOf("sess-1"), filterHermesSessions(rows, "gradle").map { it.id })
+        assertEquals(listOf("sess-2"), filterHermesSessions(rows, "HERMES").map { it.id })
+        assertEquals(listOf("sess-3"), filterHermesSessions(rows, "nginx").map { it.id })
+        assertEquals(listOf("sess-2"), filterHermesSessions(rows, "sess-2").map { it.id })
+        assertTrue(filterHermesSessions(rows, "nonexistent-xyz").isEmpty())
+    }
+
+    @Test
+    fun `foldLongToolText keeps short output intact and folds long multi-line or long single-line output`() {
+        val short = foldLongToolText("line 1\nline 2\nline 3")
+        assertFalse(short.isFolded)
+        assertEquals(3, short.totalLines)
+        assertEquals("line 1\nline 2\nline 3", short.preview)
+
+        val manyLines = (1..25).joinToString("\r\n") { "log line $it" }
+        val foldedLines = foldLongToolText(manyLines)
+        assertTrue(foldedLines.isFolded)
+        assertEquals(25, foldedLines.totalLines)
+        assertTrue(foldedLines.preview.endsWith("\n…"))
+        assertTrue(foldedLines.preview.contains("log line 8"))
+        assertFalse(foldedLines.preview.contains("log line 9"))
+
+        val longSingle = "a".repeat(650)
+        val foldedChars = foldLongToolText(longSingle)
+        assertTrue(foldedChars.isFolded)
+        assertEquals(1, foldedChars.totalLines)
+        assertEquals(650, foldedChars.totalChars)
+        assertTrue(foldedChars.preview.length <= 404)
+    }
+}

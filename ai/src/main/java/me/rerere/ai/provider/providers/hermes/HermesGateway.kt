@@ -15,6 +15,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
@@ -34,6 +35,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.ServerToolStatus
@@ -249,6 +252,9 @@ class HermesGateway internal constructor(
     private var closed = false
     private var watcherJob: Job? = null
     private val watchers = mutableSetOf<WatcherHandle>()
+    private var hasConnectedOnce = false
+    private val _connectionState = MutableStateFlow(HermesConnectionState.IDLE)
+    val connectionState: StateFlow<HermesConnectionState> = _connectionState.asStateFlow()
 
     internal fun currentReplayState(): HermesReplayState = synchronized(stateLock) {
         HermesReplayState(
@@ -498,8 +504,46 @@ class HermesGateway internal constructor(
         method: String,
         storedId: String?,
     ): Connection? {
-        val wire = sharedSocket?.connect()
-        val request = if (wire == null) socketRequest(base, token, ticketCallFactory, ticketTimeoutMs) else null
+        synchronized(stateLock) {
+            if (closed) return null
+            _connectionState.value = if (hasConnectedOnce) {
+                HermesConnectionState.RECONNECTING
+            } else {
+                HermesConnectionState.CONNECTING
+            }
+        }
+        val wire = try {
+            sharedSocket?.connect()
+        } catch (e: Exception) {
+            synchronized(stateLock) {
+                if (!closed && connection == null) {
+                    _connectionState.value = if (watchers.isNotEmpty()) {
+                        HermesConnectionState.RECONNECTING
+                    } else {
+                        HermesConnectionState.DISCONNECTED
+                    }
+                }
+            }
+            throw e
+        }
+        val request = if (wire == null) {
+            try {
+                socketRequest(base, token, ticketCallFactory, ticketTimeoutMs)
+            } catch (e: Exception) {
+                synchronized(stateLock) {
+                    if (!closed && connection == null) {
+                        _connectionState.value = if (watchers.isNotEmpty()) {
+                            HermesConnectionState.RECONNECTING
+                        } else {
+                            HermesConnectionState.DISCONNECTED
+                        }
+                    }
+                }
+                throw e
+            }
+        } else {
+            null
+        }
         val current = synchronized(stateLock) {
             if (closed) return null
             Connection(method, storedId).also {
@@ -987,6 +1031,8 @@ class HermesGateway internal constructor(
                     if (resumeId == null) {
                         resetWatermarkLocked(0L, sessionId)
                         lastTurnEnded = false
+                        hasConnectedOnce = true
+                        _connectionState.value = HermesConnectionState.CONNECTED
                         ready.complete(Unit)
                         return
                     }
@@ -1201,6 +1247,8 @@ class HermesGateway internal constructor(
                     } else if (truncatedRebuildPerformed && resumedRunning == false && requests.isEmpty()) {
                         lastTurnEnded = true
                     }
+                    hasConnectedOnce = true
+                    _connectionState.value = HermesConnectionState.CONNECTED
                     ready.complete(Unit)
                 }
 
@@ -1431,13 +1479,22 @@ class HermesGateway internal constructor(
                     active.text(delta)
                 }
 
-                "reasoning.delta" -> payload?.string("text")?.let { delta ->
+                "reasoning.delta", "thinking.delta" -> payload?.string("text")?.let { delta ->
                     val active = turn ?: run {
                         if (justFinishedTurn || lastTurnEnded) return
                         ensureResumedTurn()
                     } ?: return
                     sawLiveEventDuringResume = true
                     active.reasoning(delta)
+                }
+
+                "reasoning.available" -> payload?.string("text")?.let { text ->
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
+                    sawLiveEventDuringResume = true
+                    active.reasoningAvailable(text)
                 }
 
                 "tool.start" -> payload?.let {
@@ -1449,6 +1506,15 @@ class HermesGateway internal constructor(
                     active.toolStart(it)
                 }
 
+                "tool.progress" -> payload?.let {
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
+                    sawLiveEventDuringResume = true
+                    active.toolProgress(it)
+                }
+
                 "tool.complete" -> payload?.let {
                     val active = turn ?: run {
                         if (justFinishedTurn || lastTurnEnded) return
@@ -1458,9 +1524,35 @@ class HermesGateway internal constructor(
                     active.toolComplete(it)
                 }
 
+                "subagent.spawn_requested", "subagent.start", "subagent.progress", "subagent.tool" -> payload?.let {
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
+                    sawLiveEventDuringResume = true
+                    active.subagentUpdate(type, it)
+                }
+
+                "subagent.complete" -> payload?.let {
+                    val active = turn ?: run {
+                        if (justFinishedTurn || lastTurnEnded) return
+                        ensureResumedTurn()
+                    } ?: return
+                    sawLiveEventDuringResume = true
+                    active.subagentComplete(it)
+                }
+
                 "message.complete" -> {
                     val text = payload?.string("text")
-                    if (turn != null) {
+                    val status = payload?.string("status")?.lowercase()
+                    val errorMsg = payload?.string("error") ?: payload?.string("failure_reason")
+                    if (status == "error" && text.isNullOrEmpty() && !errorMsg.isNullOrBlank()) {
+                        sawLiveEventDuringResume = true
+                        justFinishedTurn = true
+                        lastTurnEnded = true
+                        clearRequests("本轮出错")
+                        failTurn(IOException(errorMsg))
+                    } else if (turn != null) {
                         sawLiveEventDuringResume = true
                         justFinishedTurn = true
                         lastTurnEnded = true
@@ -1516,7 +1608,17 @@ class HermesGateway internal constructor(
         }
 
         fun disconnect(cause: Throwable, graceful: Boolean = false) {
-            if (connection === this) connection = null
+            val wasActive = connection === this
+            if (wasActive) {
+                connection = null
+                if (!closed) {
+                    _connectionState.value = if (watchers.isNotEmpty()) {
+                        HermesConnectionState.RECONNECTING
+                    } else {
+                        HermesConnectionState.DISCONNECTED
+                    }
+                }
+            }
             replayingEvents = false
             parkedLiveEvents.clear()
             pendingTruncatedOpenRequests = null
@@ -1708,32 +1810,154 @@ class HermesGateway internal constructor(
             events.trySend(StreamChunk.ReasoningDelta(id, delta))
         }
 
+        fun reasoningAvailable(text: String) {
+            if (text.isEmpty()) return
+            reasoning(text)
+            endReasoning()
+        }
+
         fun toolStart(payload: JsonObject) {
             val id = payload.string("tool_id") ?: payload.string("tool_call_id") ?: return
             val name = payload.string("name") ?: payload.string("tool_name") ?: return
             if (!toolIds.add(id)) return
             endText()
             endReasoning()
+            val input = payload["args"].unlessNull() ?: payload["args_text"].unlessNull()
+            val metadata = HermesToolMeta.buildToolMetadata(
+                toolName = name,
+                input = input,
+                context = payload.string("context") ?: payload.string("preview"),
+                labels = payload["labels"].unlessNull(),
+            )
             events.trySend(StreamChunk.ServerToolStart(
                 id = id,
                 toolName = name,
-                input = payload["args"].unlessNull() ?: payload["args_text"].unlessNull(),
-                metadata = payload["context"].unlessNull()?.let { JsonObject(mapOf("context" to it)) },
+                input = input,
+                metadata = metadata,
+            ))
+        }
+
+        fun toolProgress(payload: JsonObject) {
+            val id = payload.string("tool_id") ?: payload.string("tool_call_id") ?: return
+            val name = payload.string("name") ?: payload.string("tool_name") ?: ""
+            if (id !in toolIds && name.isNotBlank()) {
+                toolIds.add(id)
+                endText()
+                endReasoning()
+            }
+            val percent = (payload["percent"] as? JsonPrimitive)?.intOrNull
+            val progress = (payload["progress"] as? JsonPrimitive)?.doubleOrNull
+            val total = (payload["total"] as? JsonPrimitive)?.doubleOrNull
+            val message = payload.string("message")
+            val progressText = listOfNotNull(
+                percent?.let { "$it%" } ?: if (progress != null && total != null && total > 0.0) {
+                    "${progress.toInt()}/${total.toInt()}"
+                } else {
+                    null
+                },
+                message,
+            ).joinToString(" · ").takeIf { it.isNotBlank() } ?: return
+            val metadata = HermesToolMeta.buildToolMetadata(
+                toolName = name,
+                progressText = progressText,
+            )
+            events.trySend(StreamChunk.ServerToolStart(
+                id = id,
+                toolName = name,
+                metadata = metadata,
             ))
         }
 
         fun toolComplete(payload: JsonObject) {
             val id = payload.string("tool_id") ?: payload.string("tool_call_id") ?: return
+            val name = payload.string("name") ?: payload.string("tool_name").orEmpty()
             if (id !in toolIds) toolStart(payload)
             val result = payload["result"].unlessNull()
             val resultObject = result as? JsonObject
             val failed = (payload["is_error"] as? JsonPrimitive)?.booleanOrNull ?: resultObject.indicatesFailure()
+            val input = payload["args"].unlessNull()
+            val metadata = HermesToolMeta.buildToolMetadata(
+                toolName = name,
+                input = input,
+                summary = payload.string("summary"),
+                durationSeconds = (payload["duration_s"] as? JsonPrimitive)?.doubleOrNull,
+                inlineDiff = payload.string("inline_diff"),
+                labels = payload["labels"].unlessNull(),
+                clearProgress = true,
+            )
             events.trySend(StreamChunk.ServerToolEnd(
                 id = id,
-                input = payload["args"].unlessNull(),
+                input = input,
                 output = result ?: payload["result_text"].unlessNull(),
                 status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
-                metadata = payload["summary"].unlessNull()?.let { JsonObject(mapOf("summary" to it)) },
+                metadata = metadata,
+            ))
+        }
+
+        private fun subagentId(payload: JsonObject): String {
+            val raw = payload.string("subagent_id")
+                ?: payload.string("delegation_id")
+                ?: payload.string("child_session_id")
+                ?: "task-${(payload["task_index"] as? JsonPrimitive)?.intOrNull ?: 0}"
+            return "hermes-subagent:$raw"
+        }
+
+        private fun buildSubagentMetadata(eventType: String, payload: JsonObject): JsonObject = buildJsonObject {
+            put(HermesToolMeta.KEY_KIND, HermesToolKind.SUBAGENT.wireValue)
+            payload.string("goal")?.let { put(HermesToolMeta.KEY_SUBAGENT_GOAL, it) }
+            val status = payload.string("status") ?: when (eventType) {
+                "subagent.spawn_requested" -> "queued"
+                "subagent.complete" -> "completed"
+                else -> "running"
+            }
+            put(HermesToolMeta.KEY_SUBAGENT_STATUS, status)
+            payload.string("model")?.let { put(HermesToolMeta.KEY_SUBAGENT_MODEL, it) }
+            (payload["tool_count"] as? JsonPrimitive)?.intOrNull?.let { put(HermesToolMeta.KEY_SUBAGENT_TOOL_COUNT, it) }
+            (payload["duration_seconds"] as? JsonPrimitive)?.doubleOrNull?.let { put(HermesToolMeta.KEY_DURATION_S, it) }
+            payload.string("tool_name")?.let { put(HermesToolMeta.KEY_SUBAGENT_CURRENT_TOOL, it) }
+            (payload.string("tool_preview") ?: payload.string("text"))?.let {
+                put(HermesToolMeta.KEY_SUBAGENT_CURRENT_PREVIEW, it)
+            }
+            payload.string("summary")?.let { put(HermesToolMeta.KEY_SUMMARY, it) }
+            payload.string("child_session_id")?.let { put(HermesToolMeta.KEY_SUBAGENT_CHILD_SESSION, it) }
+            (payload["files_read"] as? JsonArray)?.let { put(HermesToolMeta.KEY_SUBAGENT_FILES_READ, it) }
+            (payload["files_written"] as? JsonArray)?.let { put(HermesToolMeta.KEY_SUBAGENT_FILES_WRITTEN, it) }
+            (payload["output_tail"] as? JsonArray)?.let { put(HermesToolMeta.KEY_SUBAGENT_OUTPUT_TAIL, it) }
+        }
+
+        fun subagentUpdate(eventType: String, payload: JsonObject) {
+            val id = subagentId(payload)
+            if (toolIds.add(id)) {
+                endText()
+                endReasoning()
+            }
+            events.trySend(StreamChunk.ServerToolStart(
+                id = id,
+                toolName = "子 Agent",
+                input = payload.string("goal")?.let { buildJsonObject { put("goal", it) } },
+                metadata = buildSubagentMetadata(eventType, payload),
+            ))
+        }
+
+        fun subagentComplete(payload: JsonObject) {
+            val id = subagentId(payload)
+            if (toolIds.add(id)) {
+                endText()
+                endReasoning()
+                events.trySend(StreamChunk.ServerToolStart(
+                    id = id,
+                    toolName = "子 Agent",
+                    input = payload.string("goal")?.let { buildJsonObject { put("goal", it) } },
+                    metadata = buildSubagentMetadata("subagent.complete", payload),
+                ))
+            }
+            val statusText = payload.string("status")?.lowercase()
+            val failed = statusText in setOf("failed", "error", "cancelled", "canceled", "interrupted", "timeout")
+            events.trySend(StreamChunk.ServerToolEnd(
+                id = id,
+                output = payload.string("summary")?.let(::JsonPrimitive) ?: payload["output_tail"].unlessNull(),
+                status = if (failed) ServerToolStatus.FAILED else ServerToolStatus.COMPLETED,
+                metadata = buildSubagentMetadata("subagent.complete", payload),
             ))
         }
 
@@ -2254,6 +2478,7 @@ class HermesGateway internal constructor(
     fun close() {
         val jobToCancel = synchronized(stateLock) {
             closed = true
+            _connectionState.value = HermesConnectionState.IDLE
             val cause = IOException("Hermes 连接已关闭")
             watchers.forEach { it.outcome.complete(null) }
             watchers.clear()

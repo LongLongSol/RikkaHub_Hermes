@@ -220,7 +220,7 @@ fun ChatMessage(
 
         val motionScheme = MaterialTheme.motionScheme
         AnimatedVisibility(
-            visible = showActions && !hermesTranscript,
+            visible = showActions,
             enter = slideInVertically(motionScheme.defaultSpatialSpec()) { it / 2 } +
                 fadeIn(motionScheme.defaultEffectsSpec()),
             exit = slideOutVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
@@ -229,17 +229,25 @@ fun ChatMessage(
             Column(
                 modifier = Modifier.animateContentSize()
             ) {
-                ChatMessageActionButtons(
-                    message = message,
-                    onRegenerate = onRegenerate,
-                    node = node,
-                    onUpdate = onUpdate,
-                    onOpenActionSheet = {
-                        showActionsSheet = true
-                    },
-                    onTranslate = onTranslate,
-                    onClearTranslation = onClearTranslation
-                )
+                if (hermesTranscript) {
+                    HermesTranscriptActionButtons(
+                        message = message,
+                        onSelectAndCopy = { showSelectCopySheet = true },
+                        onShare = onShare,
+                    )
+                } else {
+                    ChatMessageActionButtons(
+                        message = message,
+                        onRegenerate = onRegenerate,
+                        node = node,
+                        onUpdate = onUpdate,
+                        onOpenActionSheet = {
+                            showActionsSheet = true
+                        },
+                        onTranslate = onTranslate,
+                        onClearTranslation = onClearTranslation
+                    )
+                }
             }
         }
 
@@ -350,6 +358,10 @@ private fun MessagePartsBlock(
                     hapticFeedback.performHapticFeedback(HapticFeedbackType.KeyboardTap)
                 }
             }
+    }
+
+    if (isHermes && role == MessageRole.ASSISTANT) {
+        HermesTurnCapabilitiesBar(parts = parts)
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)

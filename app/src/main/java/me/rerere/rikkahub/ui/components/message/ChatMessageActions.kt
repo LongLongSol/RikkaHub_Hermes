@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.message
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -214,6 +215,90 @@ fun ColumnScope.ChatMessageActionButtons(
         onDismiss = { showRegenerateConfirm = false },
         text = { Text(stringResource(R.string.regenerate_confirm_message)) }
     )
+}
+
+/** Hermes 服务器会话消息的轻量操作行：只做本地复制/选段/分享/朗读，不改服务端历史。 */
+@Composable
+fun ColumnScope.HermesTranscriptActionButtons(
+    message: UIMessage,
+    onSelectAndCopy: () -> Unit,
+    onShare: () -> Unit,
+) {
+    val context = LocalContext.current
+    val settings = LocalSettings.current
+    val hasText = remember(message.parts) { message.toText().isNotBlank() }
+    if (!hasText) return
+
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        ChatMessageActionButton(
+            icon = HugeIcons.Copy01,
+            contentDescription = stringResource(R.string.copy),
+            onClick = {
+                context.copyMessageToClipboard(message)
+                Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
+            },
+        )
+        ChatMessageActionButton(
+            icon = HugeIcons.TextSelection,
+            contentDescription = stringResource(R.string.select_and_copy),
+            onClick = onSelectAndCopy,
+        )
+        ChatMessageActionButton(
+            icon = HugeIcons.Share04,
+            contentDescription = stringResource(R.string.share),
+            onClick = onShare,
+        )
+        if (message.role == MessageRole.ASSISTANT) {
+            val tts = LocalTTSState.current
+            val isSpeaking by tts.isSpeaking.collectAsState()
+            val isAvailable by tts.isAvailable.collectAsState()
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+                IconToggleButton(
+                    checked = isSpeaking,
+                    onCheckedChange = { speak ->
+                        if (speak) {
+                            var textToSpeak = message.toText()
+                            if (settings.displaySetting.ttsOnlyReadQuoted) {
+                                textToSpeak = textToSpeak.extractQuotedContentAsText() ?: textToSpeak
+                            }
+                            if (settings.displaySetting.ttsOnlyReadOutsideBrackets) {
+                                textToSpeak = textToSpeak.removeBracketedContent() ?: textToSpeak
+                            }
+                            tts.speak(textToSpeak)
+                        } else {
+                            tts.stop()
+                        }
+                    },
+                    shapes = IconButtonDefaults.toggleableShapes(),
+                    modifier = Modifier.size(IconButtonDefaults.extraSmallContainerSize()),
+                    enabled = isAvailable,
+                    colors = IconButtonDefaults.iconToggleButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        checkedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        checkedContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = if (isSpeaking) HugeIcons.StopCircle else HugeIcons.VolumeHigh,
+                        contentDescription = stringResource(R.string.tts),
+                        modifier = Modifier.size(ActionIconSize),
+                    )
+                }
+            }
+        }
+        if (settings.displaySetting.showDateTimeInMessage) {
+            Text(
+                text = message.createdAt.toJavaLocalDateTime().toMessageTimeString(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+    }
 }
 
 private val ActionIconSize = 18.dp

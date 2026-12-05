@@ -18,10 +18,14 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
+import me.rerere.ai.ui.StreamChunkHandler
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.Call
 import okhttp3.Callback
@@ -1462,6 +1466,284 @@ class HermesGatewayTest {
         val image = UIMessagePart.Image("file:///local/upload.png")
         val messages = decodeHermesHistory(snapshot) { if (it == "/native-inputs/hash/upload.png") image else null }
         assertEquals(listOf(UIMessagePart.Text("Describe the shapes."), image), messages.single().parts)
+    }
+
+    @Test
+    fun `M6 connectionState tracks connect, reconnect, and close transitions`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway(initialStoredId = "stored-conn")
+        try {
+            assertEquals(HermesConnectionState.IDLE, gateway.connectionState.value)
+            val watcher = launch(Dispatchers.Default) { gateway.watchConnection() }
+            val ws1 = harness.awaitSocket(0)
+            assertEquals(HermesConnectionState.CONNECTING, gateway.connectionState.value)
+            ws1.emitGatewayReady()
+            ws1.awaitClientMethod("client.capabilities")
+            val r1 = ws1.awaitClientMethod("session.resume")
+            ws1.replyResult(r1.id, buildJsonObject {
+                put("session_id", "rt-1")
+                put("stored_session_id", "stored-conn")
+                put("running", false)
+            })
+            ws1.replyEmptyEventsSince()
+            val p1 = ws1.awaitClientMethod("approval.pending")
+            ws1.replyResult(p1.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            gateway.ensureConnected()
+            assertEquals(HermesConnectionState.CONNECTED, gateway.connectionState.value)
+
+            ws1.fail(IOException("drop"))
+            val ws2 = harness.awaitSocket(1)
+            assertEquals(HermesConnectionState.RECONNECTING, gateway.connectionState.value)
+            ws2.emitGatewayReady()
+            ws2.awaitClientMethod("client.capabilities")
+            val r2 = ws2.awaitClientMethod("session.resume")
+            ws2.replyResult(r2.id, buildJsonObject {
+                put("session_id", "rt-2")
+                put("stored_session_id", "stored-conn")
+                put("running", false)
+            })
+            ws2.replyEmptyEventsSince()
+            val p2 = ws2.awaitClientMethod("approval.pending")
+            ws2.replyResult(p2.id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            withTimeout(2_000L) {
+                while (gateway.connectionState.value != HermesConnectionState.CONNECTED) delay(10)
+            }
+            watcher.cancelAndJoin()
+        } finally {
+            gateway.close()
+        }
+        assertEquals(HermesConnectionState.IDLE, gateway.connectionState.value)
+    }
+
+    @Test
+    fun `M6 tool progress, duration, inline_diff, thinking delta, and reasoning available`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway()
+        try {
+            val connectJob = launch(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-tools")
+                put("stored_session_id", "stored-tools")
+            })
+            connectJob.join()
+
+            val chunks = gateway.submit("run patch")
+            val collected = async(Dispatchers.Default) { chunks.toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            ws.emitEvent("thinking.delta", "rt-tools", buildJsonObject { put("text", "step 1") })
+            ws.emitEvent("reasoning.available", "rt-tools", buildJsonObject { put("text", " final thought") })
+            ws.emitEvent("tool.start", "rt-tools", buildJsonObject {
+                put("tool_id", "t1")
+                put("name", "patch")
+                put("args", buildJsonObject { put("path", "src/App.kt") })
+            })
+            ws.emitEvent("tool.progress", "rt-tools", buildJsonObject {
+                put("tool_id", "t1")
+                put("name", "patch")
+                put("percent", 50)
+                put("message", "applying")
+            })
+            ws.emitEvent("tool.complete", "rt-tools", buildJsonObject {
+                put("tool_id", "t1")
+                put("name", "patch")
+                put("duration_s", 1.25)
+                put("summary", "Updated 1 file")
+                put("inline_diff", "--- a/App.kt\n+++ b/App.kt\n+val x = 1")
+                put("result", buildJsonObject { put("ok", true) })
+            })
+            ws.emitEvent("message.delta", "rt-tools", buildJsonObject { put("text", "Done") })
+            ws.emitEvent("message.complete", "rt-tools", buildJsonObject { put("text", "Done") })
+
+            val list = withTimeout(2_000L) { collected.await() }
+            val handler = StreamChunkHandler()
+            var messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("run patch"))))
+            list.forEach { messages = handler.handle(messages, it) }
+            val assistant = messages.last()
+            val reasoning = assistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+            assertEquals("step 1 final thought", reasoning.reasoning)
+            val tool = assistant.parts.filterIsInstance<UIMessagePart.ServerTool>().single()
+            assertEquals("patch", tool.toolName)
+            assertEquals(ServerToolStatus.COMPLETED, tool.status)
+            assertEquals("file", tool.metadata?.string(HermesToolMeta.KEY_KIND))
+            assertEquals("src/App.kt", tool.metadata?.string(HermesToolMeta.KEY_ARG_SUMMARY))
+            assertEquals("Updated 1 file", tool.metadata?.string(HermesToolMeta.KEY_SUMMARY))
+            assertEquals(1.25, (tool.metadata?.get(HermesToolMeta.KEY_DURATION_S) as? JsonPrimitive)?.doubleOrNull)
+            assertEquals("--- a/App.kt\n+++ b/App.kt\n+val x = 1", tool.metadata?.string(HermesToolMeta.KEY_INLINE_DIFF))
+            assertNull(tool.metadata?.string(HermesToolMeta.KEY_PROGRESS_TEXT))
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M6 subagent lifecycle events map to structured subagent ServerTool`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway()
+        try {
+            val connectJob = launch(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-sub")
+                put("stored_session_id", "stored-sub")
+            })
+            connectJob.join()
+
+            val chunks = gateway.submit("delegate audit")
+            val collected = async(Dispatchers.Default) { chunks.toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            ws.emitEvent("subagent.start", "rt-sub", buildJsonObject {
+                put("subagent_id", "sub-42")
+                put("goal", "Inspect build scripts")
+                put("model", "qwen3-coder")
+                put("task_count", 1)
+                put("task_index", 0)
+            })
+            ws.emitEvent("subagent.tool", "rt-sub", buildJsonObject {
+                put("subagent_id", "sub-42")
+                put("goal", "Inspect build scripts")
+                put("tool_name", "read_file")
+                put("tool_preview", "build.gradle.kts")
+                put("tool_count", 2)
+                put("task_count", 1)
+                put("task_index", 0)
+            })
+            ws.emitEvent("subagent.complete", "rt-sub", buildJsonObject {
+                put("subagent_id", "sub-42")
+                put("goal", "Inspect build scripts")
+                put("model", "qwen3-coder")
+                put("status", "completed")
+                put("tool_count", 3)
+                put("duration_seconds", 4.6)
+                put("summary", "All Gradle targets are clean.")
+                put("files_read", JsonArray(listOf(JsonPrimitive("build.gradle.kts"))))
+                put("output_tail", JsonArray(listOf(buildJsonObject {
+                    put("tool", "read_file")
+                    put("preview", "build.gradle.kts")
+                    put("is_error", false)
+                })))
+                put("task_count", 1)
+                put("task_index", 0)
+            })
+            ws.emitEvent("message.complete", "rt-sub", buildJsonObject { put("text", "Audit finished.") })
+
+            val list = withTimeout(2_000L) { collected.await() }
+            val handler = StreamChunkHandler()
+            var messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("delegate audit"))))
+            list.forEach { messages = handler.handle(messages, it) }
+            val subTool = messages.last().parts.filterIsInstance<UIMessagePart.ServerTool>().single()
+            assertTrue(HermesToolMeta.isSubagent(subTool))
+            val info = HermesToolMeta.extractSubagentInfo(subTool)
+            assertEquals("Inspect build scripts", info.goal)
+            assertEquals("qwen3-coder", info.model)
+            assertEquals(3, info.toolCount)
+            assertEquals(4.6, info.durationSeconds)
+            assertEquals("All Gradle targets are clean.", info.summary)
+            assertEquals(listOf("build.gradle.kts"), info.filesRead)
+            assertEquals(1, info.outputTail.size)
+            assertEquals(ServerToolStatus.COMPLETED, subTool.status)
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M6 message complete with error status and empty text fails turn clearly`() = runBlocking {
+        val harness = FakeHermesServer()
+        val gateway = harness.newGateway()
+        try {
+            val connectJob = launch(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = harness.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-err")
+                put("stored_session_id", "stored-err")
+            })
+            connectJob.join()
+
+            val chunks = gateway.submit("trigger err")
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+            ws.emitEvent("message.complete", "rt-err", buildJsonObject {
+                put("text", "")
+                put("status", "error")
+                put("error", "Upstream provider rate limited")
+            })
+
+            var caught: Throwable? = null
+            try {
+                withTimeout(2_000L) { chunks.toList() }
+            } catch (e: Throwable) {
+                caught = e
+            }
+            assertTrue("Expected IOException, got $caught", caught is IOException)
+            assertEquals("Upstream provider rate limited", caught?.message)
+        } finally {
+            gateway.close()
+        }
+    }
+
+    @Test
+    fun `M6 decodeHermesHistory preserves skill, memory, duration, and inline_diff metadata`() {
+        val snapshot = buildJsonObject {
+            put("display_messages", JsonArray(listOf(
+                buildJsonObject {
+                    put("role", "assistant")
+                    put("tool_calls", JsonArray(listOf(
+                        buildJsonObject {
+                            put("id", "c1")
+                            put("function", buildJsonObject {
+                                put("name", "skill_view")
+                                put("arguments", """{"name":"git-workflow"}""")
+                            })
+                        },
+                        buildJsonObject {
+                            put("id", "c2")
+                            put("function", buildJsonObject {
+                                put("name", "memory")
+                                put("arguments", """{"action":"add","target":"USER.md","content":"prefers concise replies"}""")
+                            })
+                        },
+                    )))
+                },
+                buildJsonObject {
+                    put("role", "tool")
+                    put("tool_call_id", "c1")
+                    put("name", "skill_view")
+                    put("duration_s", 0.4)
+                    put("summary", "Loaded git-workflow")
+                    put("content", """{"ok":true}""")
+                },
+                buildJsonObject {
+                    put("role", "tool")
+                    put("tool_call_id", "c2")
+                    put("name", "memory")
+                    put("duration_s", 0.2)
+                    put("content", """{"saved":true}""")
+                },
+            )))
+        }
+        val messages = decodeHermesHistory(snapshot)
+        val caps = HermesToolMeta.extractTurnCapabilities(messages.single().parts)
+        assertEquals(2, caps.size)
+        assertEquals(HermesToolKind.SKILL, caps[0].kind)
+        assertEquals("Loaded git-workflow", caps[0].title)
+        assertEquals(HermesToolKind.MEMORY, caps[1].kind)
+        assertEquals("add · USER.md · prefers concise replies", caps[1].title)
+        val skillTool = messages.single().parts.filterIsInstance<UIMessagePart.ServerTool>().first()
+        assertEquals("0.4s", HermesToolMeta.formatDuration(skillTool.metadata))
     }
 
     // ---- Test Fakes ----

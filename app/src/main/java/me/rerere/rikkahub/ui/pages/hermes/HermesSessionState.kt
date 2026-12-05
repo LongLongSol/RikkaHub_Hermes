@@ -9,8 +9,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
@@ -30,6 +32,8 @@ internal class HermesSessionState(
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    val connectionState: StateFlow<HermesConnectionState>
+        get() = gateway.connectionState
     private val snapshotReady = CompletableDeferred<Unit>()
     private var subscription: Job? = null
     private var watcher: Job? = null
@@ -110,6 +114,25 @@ internal class HermesSessionState(
 
     fun interrupt() {
         scope.launch { gateway.interrupt() }
+    }
+
+    fun clearError() {
+        error = null
+    }
+
+    fun retryConnect() {
+        error = null
+        watcher?.cancel()
+        watcher = scope.launch {
+            try {
+                gateway.ensureConnected()
+                gateway.watchConnection()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "Hermes 连接失败"
+            }
+        }
     }
 
     fun close() {
