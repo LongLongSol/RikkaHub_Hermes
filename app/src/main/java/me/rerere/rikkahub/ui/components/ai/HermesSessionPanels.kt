@@ -1,5 +1,6 @@
-package me.rerere.rikkahub.ui.pages.hermes
+package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,13 +13,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoItem
@@ -42,7 +43,6 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.Hourglass
-import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.ui.components.DotLoading
 
@@ -84,9 +84,85 @@ internal fun resolveEffectiveRpcProfile(
     return if (clean == "default") null else clean
 }
 
+/**
+ * 嵌入官方聊天页顶部 `Scaffold.topBar` 下方的 Hermes 会话状态组：
+ * 断线顶部细状态条 + 用量条（上下文占比/累计 token/缓存命中/调用次数）+ Todo 任务进度卡片。
+ */
+@Composable
+fun HermesSessionHeaderStrips(
+    connectionState: HermesConnectionState,
+    metrics: HermesSessionMetrics?,
+    todoState: HermesTodoState?,
+    onRetryConnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        HermesConnectionStatusStrip(
+            state = connectionState,
+            onRetry = onRetryConnect,
+        )
+        HermesSessionUsageBar(metrics = metrics)
+        HermesTodoCard(todoState = todoState)
+    }
+}
+
+@Composable
+fun HermesConnectionStatusStrip(
+    state: HermesConnectionState,
+    onRetry: () -> Unit,
+) {
+    val visible = state == HermesConnectionState.CONNECTING ||
+        state == HermesConnectionState.RECONNECTING ||
+        state == HermesConnectionState.DISCONNECTED
+    AnimatedVisibility(visible = visible) {
+        val isError = state == HermesConnectionState.DISCONNECTED
+        val text = when (state) {
+            HermesConnectionState.CONNECTING -> "正在连接 Hermes 网关…"
+            HermesConnectionState.RECONNECTING -> "连接已断开，正在自动重连…"
+            HermesConnectionState.DISCONNECTED -> "与 Hermes 网关断开连接"
+            else -> ""
+        }
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = if (isError) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.secondaryContainer
+            },
+            contentColor = if (isError) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            },
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!isError) {
+                    DotLoading(size = 8.dp)
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isError) {
+                    TextButton(onClick = onRetry) { Text("重连") }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HermesSessionUsageBar(
+fun HermesSessionUsageBar(
     metrics: HermesSessionMetrics?,
     modifier: Modifier = Modifier,
 ) {
@@ -227,7 +303,7 @@ private fun UsageMetricPill(label: String, value: String) {
 }
 
 @Composable
-internal fun HermesTodoCard(
+fun HermesTodoCard(
     todoState: HermesTodoState?,
     modifier: Modifier = Modifier,
 ) {
@@ -365,105 +441,5 @@ private fun HermesTodoRow(item: HermesTodoItem) {
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-    }
-}
-
-@Composable
-internal fun HermesProfileSelector(
-    profiles: List<HermesProfileSummary>,
-    selectedProfileName: String?,
-    enabled: Boolean,
-    onSelect: (HermesProfileSummary) -> Unit,
-) {
-    if (profiles.isEmpty()) return
-    var expanded by remember { mutableStateOf(false) }
-    val active = remember(profiles, selectedProfileName) {
-        profiles.firstOrNull { it.name == selectedProfileName }
-            ?: profiles.firstOrNull { it.isDefault }
-            ?: profiles.first()
-    }
-    Box {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(enabled = enabled) { expanded = true },
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Layers01,
-                    contentDescription = "切换 Profile",
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = active.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (profiles.size > 1) {
-                    Icon(
-                        imageVector = HugeIcons.ArrowDown01,
-                        contentDescription = null,
-                        modifier = Modifier.size(13.dp),
-                    )
-                }
-            }
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            profiles.forEach { profile ->
-                val isSelected = profile.name == active.name
-                DropdownMenuItem(
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = profile.label,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val sub = listOfNotNull(
-                                shortHermesModelName(profile.model),
-                                profile.description.takeIf { it.isNotBlank() },
-                            ).joinToString(" · ")
-                            if (sub.isNotBlank()) {
-                                Text(
-                                    text = sub,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    },
-                    trailingIcon = if (isSelected) {
-                        {
-                            Icon(
-                                imageVector = HugeIcons.Tick01,
-                                contentDescription = "当前 Profile",
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    } else {
-                        null
-                    },
-                    onClick = {
-                        expanded = false
-                        if (!isSelected) onSelect(profile)
-                    },
-                )
-            }
-        }
     }
 }

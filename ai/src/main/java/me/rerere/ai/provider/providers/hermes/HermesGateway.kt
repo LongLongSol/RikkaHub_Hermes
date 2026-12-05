@@ -75,6 +75,9 @@ data class HermesTranscriptSnapshot(
     val messages: List<HermesTranscriptMessage>,
     val running: Boolean,
     val uiMessages: List<UIMessage> = emptyList(),
+    val deferredHistory: Boolean = false,
+    val totalMessageCount: Int? = null,
+    val requiresTailRefresh: Boolean = false,
 )
 
 class HermesAsk internal constructor(
@@ -137,6 +140,7 @@ class HermesGateway internal constructor(
     private val tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
     private val connectionKeyOverride: String? = null,
     private val profile: String? = null,
+    private val deferInitialHistory: Boolean = false,
     private val saveSessionId: (String?) -> Unit,
 ) {
     constructor(
@@ -151,6 +155,7 @@ class HermesGateway internal constructor(
         tokenResolver: (suspend (rejectedToken: String?) -> String?)? = null,
         connectionKeyOverride: String? = null,
         profile: String? = null,
+        deferInitialHistory: Boolean = false,
         saveSessionId: (String?) -> Unit,
     ) : this(
         baseUrl = baseUrl,
@@ -167,6 +172,7 @@ class HermesGateway internal constructor(
         tokenResolver = tokenResolver,
         connectionKeyOverride = connectionKeyOverride,
         profile = profile,
+        deferInitialHistory = deferInitialHistory,
         saveSessionId = saveSessionId,
     )
 
@@ -272,6 +278,8 @@ class HermesGateway internal constructor(
     val sessionMetrics: StateFlow<HermesSessionMetrics?> = _sessionMetrics.asStateFlow()
     private val _todoState = MutableStateFlow<HermesTodoState?>(null)
     val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
+    val currentStoredSessionId: String?
+        get() = synchronized(stateLock) { storedSessionId }
 
     internal fun currentReplayState(): HermesReplayState = synchronized(stateLock) {
         HermesReplayState(
@@ -613,8 +621,10 @@ class HermesGateway internal constructor(
         val disconnected = CompletableDeferred<Unit>()
         var socket: WebSocket? = null
         private var link: HermesSessionSocket.Link? = null
-        private val authoritativeResume = sharedSocket != null && resumeId != null && turn == null
+        private val authoritativeResume = sharedSocket != null && resumeId != null && turn == null && !deferInitialHistory
         private var serverSnapshot: JsonObject? = null
+        private var deferredMessageCount: Int? = null
+        private var deferredSnapshotEmitted = false
 
         private var sessionId: String? = null
         private var nextId = 10L
@@ -1078,15 +1088,24 @@ class HermesGateway internal constructor(
                         return
                     }
                     if (authoritativeResume) serverSnapshot = data
+                    deferredMessageCount = (data["message_count"] as? JsonPrimitive)?.intOrNull
                     resumedRunning = parseResumedRunning(data)
                     if (resumedRunning == true) lastTurnEnded = false
-                    resumedFinalText = if (authoritativeResume) data.inflightText()
-                    else extractResumedAssistantText(data, turn?.promptText)
+                    resumedFinalText = if (authoritativeResume || deferInitialHistory) {
+                        data.inflightText() ?: extractResumedAssistantText(data, turn?.promptText)
+                    } else {
+                        extractResumedAssistantText(data, turn?.promptText)
+                    }
                     registerOpenRequests(data["open_requests"] as? JsonArray)
                     // 暂停即时事件分发，等待 session.events.since 按 seq 顺序补齐，避免实时帧抢跑导致丢帧/乱序。
                     replayingEvents = true
-                    if (authoritativeResume && watermarkSessionId != null && watermarkSessionId != sessionId) {
+                    if ((authoritativeResume || deferInitialHistory) && watermarkSessionId != null && watermarkSessionId != sessionId) {
                         resetWatermarkLocked(runtimeSid = sessionId)
+                    }
+                    if (deferInitialHistory && turn == null && resumedRunning != true && lastSeenSeq == 0L) {
+                        data.snapshotSequence()?.let { seq ->
+                            if (seq > 0L) advanceWatermarkLocked(seq, sessionId)
+                        }
                     }
                     requestedLastSeen = lastSeenSeq
                     logInfo("session.events.since send: session_id=$sessionId last_seen=$requestedLastSeen")
@@ -1103,11 +1122,25 @@ class HermesGateway internal constructor(
                         }
                         val code = error.requestId("code")?.longOrNull
                         logWarn("session.events.since failed: code=$code msg=${error.string("message")}")
-                        if (code == -32601L && turn != null && initialResumeOmittedMessages && resumeId != null) {
+                        if (code == -32601L && !deferInitialHistory && turn != null && initialResumeOmittedMessages && resumeId != null) {
                             send(4L, "session.resume", fullResumeSessionParams(resumeId, sessionAuthority))
                             return
                         }
                         publishServerSnapshot()
+                        if (deferInitialHistory && !deferredSnapshotEmitted) {
+                            deferredSnapshotEmitted = true
+                            recoveryEventsChannel.trySend(
+                                RecoveryEvent.TranscriptRebuilt(
+                                    HermesTranscriptSnapshot(
+                                        messages = emptyList(),
+                                        running = resumedRunning == true || requests.isNotEmpty(),
+                                        deferredHistory = true,
+                                        totalMessageCount = deferredMessageCount,
+                                        requiresTailRefresh = false,
+                                    ),
+                                ),
+                            )
+                        }
                         replayingEvents = false
                         drainParkedLiveEvents()
                         if (turn != null && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
@@ -1138,13 +1171,36 @@ class HermesGateway internal constructor(
                     val snapshotNeedsFence = serverSnapshot != null && serverSnapshot?.snapshotSequence() == null &&
                         replayHead > requestedLastSeen
                     if ((truncated || snapshotNeedsFence) && resumeId != null) {
-                        pendingTruncatedOpenRequests = openReqs
                         val headSeq = maxOf(if (epochChanged) 0L else lastSeenSeq, replayHead)
                         if (epochChanged) {
                             resetWatermarkLocked(headSeq, sessionId)
                         } else if (headSeq > lastSeenSeq) {
                             advanceWatermarkLocked(headSeq, sessionId)
                         }
+                        if (deferInitialHistory) {
+                            logInfo("session.events.since truncated under deferredHistory -> requesting REST tail refresh stored=$resumeId head_seq=$headSeq")
+                            registerOpenRequests(openReqs)
+                            deferredSnapshotEmitted = true
+                            recoveryEventsChannel.trySend(
+                                RecoveryEvent.TranscriptRebuilt(
+                                    HermesTranscriptSnapshot(
+                                        messages = emptyList(),
+                                        running = resumedRunning == true || requests.isNotEmpty(),
+                                        deferredHistory = true,
+                                        totalMessageCount = deferredMessageCount,
+                                        requiresTailRefresh = true,
+                                    ),
+                                ),
+                            )
+                            replayingEvents = false
+                            drainParkedLiveEvents()
+                            if (turn != null && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
+                                turn?.catchUpText(resumedFinalText!!)
+                            }
+                            send(5L, "approval.pending", sessionParams())
+                            return
+                        }
+                        pendingTruncatedOpenRequests = openReqs
                         val reason = if (truncated) "truncated" else "snapshot has no sequence"
                         logInfo("session.events.since $reason -> full session.resume stored=$resumeId head_seq=$headSeq")
                         send(4L, "session.resume", fullResumeSessionParams(resumeId, sessionAuthority))
@@ -1162,6 +1218,20 @@ class HermesGateway internal constructor(
                     val coveredSeq = serverSnapshot?.snapshotSequence()
                     if (coveredSeq != null) advanceWatermarkLocked(coveredSeq, sessionId)
                     publishServerSnapshot()
+                    if (deferInitialHistory && !deferredSnapshotEmitted) {
+                        deferredSnapshotEmitted = true
+                        recoveryEventsChannel.trySend(
+                            RecoveryEvent.TranscriptRebuilt(
+                                HermesTranscriptSnapshot(
+                                    messages = emptyList(),
+                                    running = resumedRunning == true || requests.isNotEmpty(),
+                                    deferredHistory = true,
+                                    totalMessageCount = deferredMessageCount,
+                                    requiresTailRefresh = false,
+                                ),
+                            ),
+                        )
+                    }
                     val orderedEvents = rawEvents.sortedWith(
                         compareBy<JsonObject> { (it["seq"] as? JsonPrimitive)?.longOrNull ?: Long.MAX_VALUE },
                     )
@@ -1285,7 +1355,10 @@ class HermesGateway internal constructor(
                             finishTurn(resumedFinalText)
                         }
                     } else if (!ephemeral && !justFinishedTurn && (resumedRunning == true || requests.isNotEmpty())) {
-                        ensureResumedTurn()
+                        val resumed = ensureResumedTurn()
+                        if (deferInitialHistory && !sawLiveEventDuringResume && !resumedFinalText.isNullOrEmpty()) {
+                            resumed?.catchUpText(resumedFinalText!!)
+                        }
                     } else if (truncatedRebuildPerformed && resumedRunning == false && requests.isEmpty()) {
                         lastTurnEnded = true
                     }
@@ -1419,7 +1492,11 @@ class HermesGateway internal constructor(
             val data = serverSnapshot ?: return
             serverSnapshot = null
             val running = resumedRunning == true
-            val messages = decodeHermesHistory(data, localAttachment)
+            val messages = decodeHermesHistory(
+                snapshot = data,
+                sessionKey = storedSessionId ?: resumeId,
+                localAttachment = localAttachment,
+            )
             val last = messages.lastOrNull()
             val partial = data.inflightText().takeIf { running }
             val streamPartial = partial != null && (last?.parts?.lastOrNull() as? UIMessagePart.Text)?.text == partial
@@ -1445,7 +1522,11 @@ class HermesGateway internal constructor(
             if (!sessionAuthority) adoptReplayEpochLocked(payload?.string("replay_epoch"))
             if (sharedSocket == null) send(1L, "client.capabilities", hermesCapabilities(!ephemeral))
             val params = if (sessionMethod == "session.resume" && resumeId != null) {
-                val includeMessages = authoritativeResume || (turn != null && replayEpoch == null && lastSeenSeq == 0L)
+                val includeMessages = if (deferInitialHistory) {
+                    false
+                } else {
+                    authoritativeResume || (turn != null && replayEpoch == null && lastSeenSeq == 0L)
+                }
                 initialResumeOmittedMessages = !includeMessages
                 if (authoritativeResume) fullResumeSessionParams(resumeId, sessionAuthority)
                 else resumeSessionParams(resumeId, includeMessages = includeMessages)

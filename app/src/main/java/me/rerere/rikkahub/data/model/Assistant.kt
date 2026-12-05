@@ -52,6 +52,8 @@ data class Assistant(
     val enableTimeReminder: Boolean = false, // 时间间隔提醒注入
     val timeReminderIntervalMinutes: Int = 60, // 时间提醒间隔（分钟，至少 1 分钟）
     val allowConversationSystemPrompt: Boolean = false, // 允许对话单独重写 system prompt
+    val hermesProviderId: Uuid? = null, // 绑定的 Hermes 提供商 ID（用于按 profile 同步助手与会话）
+    val hermesProfileName: String? = null, // 绑定的 Hermes profile 名称（null 或 "default" 表示默认 profile）
 )
 
 @Serializable

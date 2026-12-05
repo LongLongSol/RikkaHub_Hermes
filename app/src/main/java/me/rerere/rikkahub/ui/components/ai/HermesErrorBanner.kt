@@ -1,4 +1,4 @@
-package me.rerere.rikkahub.ui.pages.hermes
+package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,7 +25,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AlertCircle
 import me.rerere.hugeicons.stroke.Cancel01
@@ -119,21 +118,8 @@ internal fun classifyHermesError(rawMessage: String?): HermesErrorInfo {
     }
 }
 
-internal fun filterHermesSessions(
-    rows: List<HermesSessionSummary>,
-    query: String,
-): List<HermesSessionSummary> {
-    val needle = query.trim()
-    if (needle.isEmpty()) return rows
-    return rows.filter { row ->
-        row.title.contains(needle, ignoreCase = true) ||
-            row.preview.contains(needle, ignoreCase = true) ||
-            row.id.contains(needle, ignoreCase = true)
-    }
-}
-
 @Composable
-internal fun HermesErrorBanner(
+fun HermesErrorBanner(
     rawMessage: String,
     modifier: Modifier = Modifier,
     onRetry: (() -> Unit)? = null,

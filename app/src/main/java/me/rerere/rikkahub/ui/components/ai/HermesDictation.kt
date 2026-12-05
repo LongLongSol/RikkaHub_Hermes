@@ -1,4 +1,4 @@
-package me.rerere.rikkahub.ui.pages.hermes
+package me.rerere.rikkahub.ui.components.ai
 
 import android.Manifest
 import android.content.Intent
@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
@@ -20,7 +21,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -31,10 +34,11 @@ import me.rerere.hugeicons.stroke.Mic01
 private const val FINALIZING_TIMEOUT_MS = 12_000L
 
 @Composable
-internal fun HermesDictation(
+fun HermesDictation(
     enabled: Boolean,
     onStatus: (String?) -> Unit,
     onTranscript: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -136,6 +140,7 @@ internal fun HermesDictation(
 
     IconButton(
         enabled = enabled && !finalizing,
+        modifier = modifier.size(30.dp),
         onClick = {
             val active = recognizer
             if (active != null) {
@@ -153,6 +158,10 @@ internal fun HermesDictation(
             }
         },
     ) {
-        Icon(HugeIcons.Mic01, contentDescription = if (recognizer == null) "语音输入" else "结束录音")
+        Icon(
+            imageVector = HugeIcons.Mic01,
+            contentDescription = if (recognizer == null) "语音输入" else "结束录音",
+            modifier = Modifier.size(20.dp),
+        )
     }
 }

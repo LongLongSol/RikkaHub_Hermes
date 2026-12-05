@@ -1,10 +1,9 @@
-package me.rerere.rikkahub.ui.pages.hermes
+package me.rerere.rikkahub.ui.components.ai
 
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
 import me.rerere.ai.provider.providers.hermes.HermesAuthException
 import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
-import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.rikkahub.ui.components.message.foldLongToolText
 import org.junit.Assert.assertEquals
@@ -45,22 +44,6 @@ class HermesUxHelpersTest {
         val active = classifyHermesError("无法删除活动会话（4023）")
         assertEquals("无法删除活动会话", active.title)
         assertEquals(HermesErrorAction.NONE, active.action)
-    }
-
-    @Test
-    fun `filterHermesSessions matches title, preview, and id case-insensitively`() {
-        val rows = listOf(
-            HermesSessionSummary("sess-1", "Android 打包脚本", "已修完 gradle 缓存", 100.0, 4),
-            HermesSessionSummary("sess-2", "Weekly Plan", "Review Hermes gateway auth", 200.0, 2),
-            HermesSessionSummary("sess-3", "", "部署 nginx 反向代理", 300.0, 1),
-        )
-        assertEquals(3, filterHermesSessions(rows, "").size)
-        assertEquals(3, filterHermesSessions(rows, "   ").size)
-        assertEquals(listOf("sess-1"), filterHermesSessions(rows, "gradle").map { it.id })
-        assertEquals(listOf("sess-2"), filterHermesSessions(rows, "HERMES").map { it.id })
-        assertEquals(listOf("sess-3"), filterHermesSessions(rows, "nginx").map { it.id })
-        assertEquals(listOf("sess-2"), filterHermesSessions(rows, "sess-2").map { it.id })
-        assertTrue(filterHermesSessions(rows, "nonexistent-xyz").isEmpty())
     }
 
     @Test

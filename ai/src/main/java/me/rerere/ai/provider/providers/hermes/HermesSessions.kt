@@ -2,20 +2,51 @@ package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+
+/**
+ * 自动化/内部会话来源集合（对齐 Hermes 服务端 `hermes_cli/sessions_cmd.py` 的 `_AUTOMATED_SOURCES`
+ * 与 `web_routers/sessions.py` 的 `exclude_sources=cron` 及子代理过滤规则）。
+ */
+val HERMES_EXCLUDED_SESSION_SOURCES: Set<String> = setOf(
+    "cron",
+    "cronjob",
+    "cron_job",
+    "scheduled",
+    "schedule",
+    "timer",
+    "webhook",
+    "push",
+    "kanban",
+    "tool",
+    "oneshot",
+    "subagent",
+)
+
+private val HERMES_REST_EXCLUDE_SOURCES_PARAM =
+    listOf("cron", "webhook", "push", "kanban", "tool", "oneshot").joinToString(",")
 
 data class HermesSessionSummary(
     val id: String,
@@ -23,7 +54,73 @@ data class HermesSessionSummary(
     val preview: String,
     val startedAt: Double,
     val messageCount: Int,
-)
+    val lastActive: Double = startedAt,
+    val source: String = "",
+    val pinned: Boolean = false,
+    val kind: String = "",
+    val cronJobId: String? = null,
+) {
+    val effectiveUpdatedAt: Double
+        get() = lastActive.takeIf { it.isFinite() && it > 0.0 } ?: startedAt
+}
+
+/**
+ * 判断该 Hermes 会话是否属于定时任务或自动化内部会话，应从聊天历史中过滤掉。
+ */
+fun isExcludedHermesSession(summary: HermesSessionSummary): Boolean {
+    val source = summary.source.trim().lowercase()
+    if (source in HERMES_EXCLUDED_SESSION_SOURCES || source.startsWith("cron")) return true
+    val kind = summary.kind.trim().lowercase()
+    if (kind in HERMES_EXCLUDED_SESSION_SOURCES || kind.startsWith("cron")) return true
+    if (!summary.cronJobId.isNullOrBlank()) return true
+    if (source.isEmpty()) {
+        val idLower = summary.id.trim().lowercase()
+        if (idLower.startsWith("cron_") || idLower.startsWith("cron:") || idLower.startsWith("cron-")) {
+            return true
+        }
+    }
+    return false
+}
+
+fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
+    val id = row.string("id") ?: return null
+    val startedAt = (row["started_at"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+    val lastActive = (row["last_active"] as? JsonPrimitive)?.doubleOrNull
+        ?: (row["updated_at"] as? JsonPrimitive)?.doubleOrNull
+        ?: startedAt
+    return HermesSessionSummary(
+        id = id,
+        title = row.string("title").orEmpty(),
+        preview = (row.string("last_reply") ?: row.string("preview")).orEmpty(),
+        startedAt = startedAt,
+        messageCount = (row["message_count"] as? JsonPrimitive)?.intOrNull ?: 0,
+        lastActive = lastActive,
+        source = row.string("source").orEmpty(),
+        pinned = (row["pinned"] as? JsonPrimitive)?.booleanOrNull == true,
+        kind = row.string("kind") ?: row.string("type").orEmpty(),
+        cronJobId = row.string("cron_job_id") ?: row.string("job_id"),
+    )
+}
+
+data class HermesMessagesPage(
+    val sessionId: String,
+    val rows: List<JsonObject>,
+    val limit: Int,
+    val offset: Int,
+    val order: String,
+    val returned: Int,
+    val orderHonored: Boolean,
+    val notFound: Boolean = false,
+) {
+    val hasMore: Boolean
+        get() = !notFound && orderHonored && limit > 0 && returned >= limit
+}
+
+class HermesRestUnsupportedException(message: String) : IOException(message)
+
+private class HermesSessionNotFoundException(message: String) : IOException(message)
+
+private class RestUnauthorizedException(val statusCode: Int) : IOException("HTTP $statusCode")
 
 data class HermesOpenedSession(
     val id: String,
@@ -39,9 +136,11 @@ class HermesSessions(
     private val storage = HermesProvider.preferences(context)
     private val connKey = HermesProvider.connectionKey(provider)
     private val keyPrefix = "$connKey:server:"
+    private val base = provider.baseUrl.trimEnd('/')
+    private val restClient = HermesGateway.ticketClient(client)
     private val tokenResolver = HermesProvider.tokenResolver(context, provider, client)
     private val socket = HermesSessionSocket(
-        base = provider.baseUrl.trimEnd('/'),
+        base = base,
         token = provider.apiKey,
         client = client,
         tokenResolver = tokenResolver,
@@ -59,7 +158,39 @@ class HermesSessions(
         }
     }
 
-    suspend fun list(profile: String? = null): List<HermesSessionSummary> {
+    /**
+     * 拉取服务端会话列表（自动过滤定时任务与内部自动化会话）。
+     * 优先走 REST `GET /api/sessions?order=recent&exclude_sources=...`（SQL 层即过滤 cron 并返回 `last_active`），
+     * 若旧版网关不支持该 REST 路由则自动回退到 WS `session.list` 并在客户端按同样规则过滤。
+     */
+    suspend fun list(profile: String? = null, limit: Int = 100): List<HermesSessionSummary> {
+        val restList = try {
+            listViaRest(profile = profile, limit = limit)
+        } catch (_: HermesRestUnsupportedException) {
+            null
+        }
+        val raw = restList ?: listViaWs(profile = profile)
+        return raw.filterNot(::isExcludedHermesSession)
+    }
+
+    private suspend fun listViaRest(profile: String?, limit: Int): List<HermesSessionSummary> {
+        val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
+        val url = baseUrl.newBuilder()
+            .addPathSegments("api/sessions")
+            .addQueryParameter("order", "recent")
+            .addQueryParameter("limit", limit.coerceIn(1, 100).toString())
+            .addQueryParameter("exclude_sources", HERMES_REST_EXCLUDE_SOURCES_PARAM)
+            .apply {
+                profile?.takeIf { it.isNotBlank() }?.let { addQueryParameter("profile", it) }
+            }
+            .build()
+        val obj = restGetJson(url.toString())
+        val rows = obj["sessions"] as? JsonArray
+            ?: throw IOException("Hermes 响应缺少会话列表")
+        return rows.filterIsInstance<JsonObject>().mapNotNull(::parseHermesSessionSummary)
+    }
+
+    private suspend fun listViaWs(profile: String?): List<HermesSessionSummary> {
         val wire = socket.connect()
         val rows = wire.rpc("session.list", buildJsonObject {
             if (wire.sessionAuthority) {
@@ -69,14 +200,122 @@ class HermesSessions(
             profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         })["sessions"] as? JsonArray
             ?: throw IOException("Hermes 响应缺少会话列表")
-        return rows.filterIsInstance<JsonObject>().mapNotNull { row ->
-            HermesSessionSummary(
-                id = row.string("id") ?: return@mapNotNull null,
-                title = row.string("title").orEmpty(),
-                preview = (row.string("last_reply") ?: row.string("preview")).orEmpty(),
-                startedAt = (row["started_at"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
-                messageCount = (row["message_count"] as? JsonPrimitive)?.intOrNull ?: 0,
+        return rows.filterIsInstance<JsonObject>().mapNotNull(::parseHermesSessionSummary)
+    }
+
+    /**
+     * 懒加载拉取单个会话的一页历史消息（倒序分页 `order=latest`，返回数组按时间正序排列）。
+     * 若服务端不支持该接口则抛出 [HermesRestUnsupportedException]，调用方可回退到 WS 全量恢复后客户端分页。
+     */
+    suspend fun fetchMessagesPage(
+        id: String,
+        profile: String? = null,
+        limit: Int = 30,
+        offset: Int = 0,
+    ): HermesMessagesPage {
+        val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
+        val clampedLimit = limit.coerceIn(1, 500)
+        val clampedOffset = offset.coerceAtLeast(0)
+        val url = baseUrl.newBuilder()
+            .addPathSegments("api/sessions")
+            .addPathSegment(id)
+            .addPathSegment("messages")
+            .addQueryParameter("limit", clampedLimit.toString())
+            .addQueryParameter("offset", clampedOffset.toString())
+            .addQueryParameter("order", "latest")
+            .addQueryParameter("include_compacted", "true")
+            .apply {
+                profile?.takeIf { it.isNotBlank() }?.let { addQueryParameter("profile", it) }
+            }
+            .build()
+        val obj = try {
+            restGetJson(url.toString())
+        } catch (_: HermesSessionNotFoundException) {
+            return HermesMessagesPage(
+                sessionId = id,
+                rows = emptyList(),
+                limit = clampedLimit,
+                offset = clampedOffset,
+                order = "latest",
+                returned = 0,
+                orderHonored = false,
+                notFound = true,
             )
+        }
+        return parseHermesMessagesPage(
+            fallbackSessionId = id,
+            requestedLimit = clampedLimit,
+            requestedOffset = clampedOffset,
+            payload = obj,
+        )
+    }
+
+    private suspend fun restGetJson(url: String): JsonObject = withContext(Dispatchers.IO) {
+        val firstToken = tokenResolver.invoke(null)?.takeIf { it.isNotBlank() } ?: provider.apiKey
+        try {
+            executeRestGetJson(url, firstToken)
+        } catch (e: RestUnauthorizedException) {
+            val refreshed = tokenResolver.invoke(firstToken)?.takeIf { it.isNotBlank() && it != firstToken }
+                ?: throw HermesAuthException("Hermes 认证已失效，请重新登录（HTTP ${e.statusCode}）")
+            try {
+                executeRestGetJson(url, refreshed)
+            } catch (retryError: RestUnauthorizedException) {
+                throw HermesAuthException("Hermes 认证已失效，请重新登录（HTTP ${retryError.statusCode}）")
+            }
+        }
+    }
+
+    private fun executeRestGetJson(url: String, token: String): JsonObject {
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .apply {
+                if (token.isNotBlank()) header("Authorization", "Bearer $token")
+            }
+            .build()
+        try {
+            restClient.newCall(request).execute().use { response ->
+                val text = response.body.string()
+                when (response.code) {
+                    in 200..299 -> {
+                        return runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                            ?: throw IOException("Hermes 返回了无效的 JSON 响应")
+                    }
+                    401 -> throw RestUnauthorizedException(401)
+                    403 -> throw HermesAuthException("没有权限访问 Hermes 服务器（HTTP 403）")
+                    405, 501 -> throw HermesRestUnsupportedException("服务端不支持 REST 接口（HTTP ${response.code}）")
+                    404 -> {
+                        val detail = runCatching {
+                            (Json.parseToJsonElement(text) as? JsonObject)?.string("detail")
+                        }.getOrNull()?.lowercase().orEmpty()
+                        if ("session" in detail && "not found" in detail) {
+                            throw HermesSessionNotFoundException("会话不存在：$detail")
+                        }
+                        throw HermesRestUnsupportedException("服务端未提供该 REST 接口（HTTP 404）")
+                    }
+                    else -> {
+                        val detail = runCatching {
+                            val err = Json.parseToJsonElement(text) as? JsonObject
+                            err?.string("detail") ?: err?.string("message")
+                        }.getOrNull()
+                        throw IOException(detail?.let { "请求 Hermes 失败（HTTP ${response.code}）：$it" }
+                            ?: "请求 Hermes 失败：HTTP ${response.code}")
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            throw when (e) {
+                is HermesAuthException,
+                is HermesRestUnsupportedException,
+                is HermesSessionNotFoundException,
+                is RestUnauthorizedException,
+                -> e
+                is SocketTimeoutException -> IOException("连接 Hermes 网关超时，请检查服务器地址和网络", e)
+                is UnknownHostException -> IOException("无法解析 Hermes 服务器域名，请检查服务器地址和网络", e)
+                is ConnectException -> IOException("连接 Hermes 网关失败，请检查网络和代理设置", e)
+                is SSLException -> IOException("HTTPS 证书校验失败，请检查服务器地址和证书配置", e)
+                else -> e
+            }
         }
     }
 
@@ -137,12 +376,37 @@ class HermesSessions(
         }
     }
 
-    fun gateway(id: String, profile: String? = null): HermesGateway {
+    fun localAttachmentResolver(id: String, profile: String? = null): (String) -> UIMessagePart? {
+        val key = sessionStorageKey(id, profile)
+        return { ref ->
+            val encoded = storage.getString("$key:attachment:$ref", null)
+                ?: storage.getString("$key:attachment:image:${ref.substringAfterLast('/')}", null)
+            encoded?.let { json ->
+                runCatching { Json.decodeFromString<UIMessagePart>(json) }.getOrNull()
+                    ?.takeIf { part ->
+                        val url = when (part) {
+                            is UIMessagePart.Image -> part.url
+                            is UIMessagePart.Document -> part.url
+                            else -> ""
+                        }
+                        Uri.parse(url).path?.let { File(it).isFile } == true
+                    }
+            }
+        }
+    }
+
+    fun gateway(
+        id: String,
+        profile: String? = null,
+        requestScopeOverride: String? = null,
+        deferInitialHistory: Boolean = false,
+        onStoredSessionId: ((String?) -> Unit)? = null,
+    ): HermesGateway {
         val key = sessionStorageKey(id, profile)
         return HermesGateway(
             baseUrl = provider.baseUrl,
             token = provider.apiKey,
-            conversationId = requestScope(id),
+            conversationId = requestScopeOverride ?: requestScope(id),
             initialStoredId = storage.getString(key, null) ?: id,
             ticketCallFactory = HermesGateway.ticketClient(client),
             webSocketFactory = socket.webSocketFactory,
@@ -153,26 +417,54 @@ class HermesSessions(
             sharedSocket = socket,
             isAttachmentQueueUncertain = { runtime -> storage.getBoolean("$key:uncertain:$runtime", false) },
             markAttachmentQueueUncertain = { runtime -> storage.edit().putBoolean("$key:uncertain:$runtime", true).commit() },
-            localAttachment = { ref ->
-                val encoded = storage.getString("$key:attachment:$ref", null)
-                    ?: storage.getString("$key:attachment:image:${ref.substringAfterLast('/')}", null)
-                encoded?.let { json ->
-                    runCatching { Json.decodeFromString<UIMessagePart>(json) }.getOrNull()
-                        ?.takeIf { part ->
-                            val url = when (part) {
-                                is UIMessagePart.Image -> part.url
-                                is UIMessagePart.Document -> part.url
-                                else -> ""
-                            }
-                            Uri.parse(url).path?.let { File(it).isFile } == true
-                        }
-                }
-            },
+            localAttachment = localAttachmentResolver(id, profile),
             tokenResolver = tokenResolver,
             connectionKeyOverride = connKey,
             profile = profile?.takeIf { it.isNotBlank() },
+            deferInitialHistory = deferInitialHistory,
         ) { stored ->
             if (!storage.edit().putString(key, stored).commit()) throw IOException("无法保存 Hermes 会话 ID")
+            onStoredSessionId?.invoke(stored)
+        }
+    }
+
+    fun gatewayForNewSession(
+        localKey: String,
+        profile: String? = null,
+        requestScope: String = localKey,
+        onStoredSessionId: ((String?) -> Unit)? = null,
+    ): HermesGateway {
+        val key = sessionStorageKey("local:$localKey", profile)
+        return HermesGateway(
+            baseUrl = provider.baseUrl,
+            token = provider.apiKey,
+            conversationId = requestScope,
+            initialStoredId = storage.getString(key, null),
+            ticketCallFactory = HermesGateway.ticketClient(client),
+            webSocketFactory = socket.webSocketFactory,
+            ticketTimeoutMs = HermesGateway.effectiveTicketTimeoutMs(client),
+            connectTimeoutMs = HermesGateway.effectiveConnectTimeoutMs(client),
+            initialReplayState = HermesProvider.loadReplayState(storage, key),
+            saveReplayState = { HermesProvider.persistReplayState(storage, key, it) },
+            sharedSocket = socket,
+            isAttachmentQueueUncertain = { runtime -> storage.getBoolean("$key:uncertain:$runtime", false) },
+            markAttachmentQueueUncertain = { runtime -> storage.edit().putBoolean("$key:uncertain:$runtime", true).commit() },
+            localAttachment = localAttachmentResolver("local:$localKey", profile),
+            tokenResolver = tokenResolver,
+            connectionKeyOverride = connKey,
+            profile = profile?.takeIf { it.isNotBlank() },
+            deferInitialHistory = false,
+        ) { stored ->
+            val edit = storage.edit()
+            if (stored == null) {
+                edit.remove(key)
+            } else {
+                edit.putString(key, stored)
+                val serverKey = sessionStorageKey(stored, profile)
+                edit.putString(serverKey, stored)
+            }
+            if (!edit.commit()) throw IOException("无法保存 Hermes 会话 ID")
+            onStoredSessionId?.invoke(stored)
         }
     }
 
@@ -228,4 +520,30 @@ class HermesSessions(
         if (profile.isNullOrBlank()) "$connKey:active_session" else "$connKey:active_session:$profile"
 
     override fun close() = socket.close()
+}
+
+internal fun parseHermesMessagesPage(
+    fallbackSessionId: String,
+    requestedLimit: Int,
+    requestedOffset: Int,
+    payload: JsonObject,
+): HermesMessagesPage {
+    val rows = (payload["messages"] as? JsonArray)
+        .orEmpty()
+        .filterIsInstance<JsonObject>()
+    val pagination = payload["pagination"] as? JsonObject
+    val limit = (pagination?.get("limit") as? JsonPrimitive)?.intOrNull ?: requestedLimit
+    val offset = (pagination?.get("offset") as? JsonPrimitive)?.intOrNull ?: requestedOffset
+    val order = pagination?.string("order").orEmpty()
+    val returned = (pagination?.get("returned") as? JsonPrimitive)?.intOrNull ?: rows.size
+    val orderHonored = order.equals("latest", ignoreCase = true)
+    return HermesMessagesPage(
+        sessionId = payload.string("session_id") ?: fallbackSessionId,
+        rows = rows,
+        limit = limit,
+        offset = offset,
+        order = order,
+        returned = returned,
+        orderHonored = orderHonored,
+    )
 }

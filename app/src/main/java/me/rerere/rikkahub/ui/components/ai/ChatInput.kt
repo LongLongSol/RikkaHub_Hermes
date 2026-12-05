@@ -147,6 +147,9 @@ fun ChatInput(
     onStartVoiceMode: (() -> Unit)? = null,
     voiceState: VoiceSessionState = VoiceSessionState(),
     onStopVoiceMode: () -> Unit = {},
+    hermesDictationEnabled: Boolean = false,
+    sendBlocked: Boolean = false,
+    onHermesDictationStatus: (String?) -> Unit = {},
     aboveInput: @Composable () -> Unit = {},
 ) {
     val toaster = LocalToaster.current
@@ -358,6 +361,16 @@ fun ChatInput(
                                     }
                                 }
                             )
+                        } else if (hermesDictationEnabled && !voiceState.isActive) {
+                            HermesDictation(
+                                enabled = !sendBlocked,
+                                onStatus = onHermesDictationStatus,
+                                onTranscript = { transcript ->
+                                    val existing = state.textContent.text.toString()
+                                    val spacer = if (existing.isBlank() || transcript.isBlank()) "" else " "
+                                    state.setMessageText(existing + spacer + transcript)
+                                },
+                            )
                         }
 
                         // 录音中熄屏会截断语音输入；两种情况共用一个，各放一个的话先结束的那个会清掉亮屏标记
@@ -372,7 +385,7 @@ fun ChatInput(
                         ) {
                             SendButton(
                                 loading = loading,
-                                empty = state.isEmpty(),
+                                empty = state.isEmpty() || sendBlocked,
                                 onClick = { sendMessage() },
                                 onLongClick = { sendMessageWithoutAnswer() },
                             )

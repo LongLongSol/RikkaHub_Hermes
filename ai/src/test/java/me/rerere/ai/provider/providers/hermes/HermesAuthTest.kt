@@ -115,7 +115,7 @@ class HermesAuthTest {
     @Test
     fun `loginWithPassword accepts JSON token fields and sends basic provider payload`() = runBlocking {
         val client = fakeClient { req ->
-            assertEquals("/hermes/auth/password-login", req.url.encodedPath)
+            assertEquals("/auth/password-login", req.url.encodedPath)
             assertEquals("POST", req.method)
             val buf = okio.Buffer()
             req.body!!.writeTo(buf)
@@ -231,7 +231,7 @@ class HermesAuthTest {
         val ticketCalls = AtomicInteger(0)
         val client = fakeClient { req ->
             when (req.url.encodedPath) {
-                "/hermes/auth/password-login" -> {
+                "/auth/password-login" -> {
                     loginCalls.incrementAndGet()
                     val buf = okio.Buffer()
                     req.body!!.writeTo(buf)
@@ -241,7 +241,7 @@ class HermesAuthTest {
                     jsonResponse(req, 200, """{"access_token":"fresh-after-restart"}""")
                 }
 
-                "/hermes/api/auth/ws-ticket" -> {
+                "/api/auth/ws-ticket" -> {
                     ticketCalls.incrementAndGet()
                     assertEquals("Bearer fresh-after-restart", req.header("Authorization"))
                     jsonResponse(req, 200, """{"ticket":"ticket-cold-start"}""")
@@ -297,7 +297,7 @@ class HermesAuthTest {
         val loginCalls = AtomicInteger(0)
         val client = fakeClient { req ->
             when (req.url.encodedPath) {
-                "/hermes/api/auth/ws-ticket" -> {
+                "/api/auth/ws-ticket" -> {
                     val attempt = ticketCalls.incrementAndGet()
                     when (req.header("Authorization")) {
                         "Bearer stale-session-token" -> jsonResponse(req, 401, """{"error":"session_expired"}""")
@@ -306,7 +306,7 @@ class HermesAuthTest {
                     }
                 }
 
-                "/hermes/auth/password-login" -> {
+                "/auth/password-login" -> {
                     loginCalls.incrementAndGet()
                     jsonResponse(req, 200, """{"access_token":"relogged-session-token","user_id":"long"}""")
                 }
@@ -370,8 +370,8 @@ class HermesAuthTest {
         val loginAttempts = AtomicInteger(0)
         val client = fakeClient { req ->
             when (req.url.encodedPath) {
-                "/hermes/api/auth/ws-ticket" -> jsonResponse(req, 401, """{"error":"unauthorized"}""")
-                "/hermes/auth/password-login" -> {
+                "/api/auth/ws-ticket" -> jsonResponse(req, 401, """{"error":"unauthorized"}""")
+                "/auth/password-login" -> {
                     loginAttempts.incrementAndGet()
                     jsonResponse(req, 401, """{"detail":"bad password"}""")
                 }

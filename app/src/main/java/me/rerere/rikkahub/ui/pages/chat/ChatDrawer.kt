@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -121,6 +122,9 @@ fun ChatDrawerContent(
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
+    val isHermesAssistant by drawerVm.isCurrentAssistantHermes.collectAsStateWithLifecycle()
+    val hermesSyncing by drawerVm.hermesSyncing.collectAsStateWithLifecycle()
+    val hermesSyncError by drawerVm.hermesSyncError.collectAsStateWithLifecycle()
     val conversationListState = rememberLazyListState(
         initialFirstVisibleItemIndex = drawerVm.scrollIndex,
         initialFirstVisibleItemScrollOffset = drawerVm.scrollOffset,
@@ -308,6 +312,52 @@ fun ChatDrawerContent(
                 drawerHeader()
             }
 
+            if (isHermesAssistant && (hermesSyncing || hermesSyncError != null)) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (hermesSyncError != null) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (hermesSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                        Text(
+                            text = hermesSyncError ?: "正在同步 Hermes 会话…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hermesSyncError != null) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (hermesSyncError != null && !hermesSyncing) {
+                            TextButton(onClick = { drawerVm.refreshHermes(includeProfiles = true) }) {
+                                Text("重试")
+                            }
+                        }
+                    }
+                }
+            }
+
             ConversationList(
                 current = current,
                 conversations = conversations,
@@ -325,9 +375,9 @@ fun ChatDrawerContent(
                 },
                 onDelete = {
                     scope.launch {
-                        vm.deleteConversation(it).join()
+                        val deleted = vm.deleteConversationAndCheck(it)
                         conversations.refresh()
-                        if (it.id == current.id) {
+                        if (deleted && it.id == current.id) {
                             navigateToChatPage(navController)
                         }
                     }

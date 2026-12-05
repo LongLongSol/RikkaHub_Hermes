@@ -337,6 +337,54 @@ class ConversationRepository(
         messageFtsManager.indexConversation(conversation)
     }
 
+    /**
+     * 仅持久化会话元数据（不写入 `message_node` 表，也不触发 base64 检查）。
+     * 用于 Hermes 这类服务端托管历史的会话，避免把远程历史或内联图片重复写入 Room。
+     */
+    suspend fun upsertMetadataOnly(conversation: Conversation) {
+        val metadataOnly = conversation.copy(messageNodes = emptyList())
+        val entity = conversationToConversationEntity(metadataOnly)
+        database.withTransaction {
+            if (conversationDAO.existsById(entity.id)) {
+                conversationDAO.update(entity)
+            } else {
+                conversationDAO.insert(entity)
+            }
+        }
+    }
+
+    /**
+     * 同步远程会话列表摘要到 Room：已存在时仅更新标题/时间/归属/置顶，保留本地文件夹与配置快照；
+     * 不存在时插入元数据占位行（`messageNodes = emptyList()`）。
+     */
+    suspend fun upsertRemoteSummary(conversation: Conversation) {
+        val metadataOnly = conversation.copy(messageNodes = emptyList())
+        database.withTransaction {
+            val id = metadataOnly.id.toString()
+            if (conversationDAO.existsById(id)) {
+                conversationDAO.updateRemoteSummary(
+                    id = id,
+                    title = metadataOnly.title,
+                    createAt = metadataOnly.createAt.toEpochMilli(),
+                    updateAt = metadataOnly.updateAt.toEpochMilli(),
+                    assistantId = metadataOnly.assistantId.toString(),
+                    isPinned = metadataOnly.isPinned,
+                )
+            } else {
+                conversationDAO.insert(conversationToConversationEntity(metadataOnly))
+            }
+        }
+    }
+
+    suspend fun deleteMetadataOnly(conversationId: Uuid) {
+        val id = conversationId.toString()
+        messageFtsManager.deleteConversation(id)
+        database.withTransaction {
+            favoriteDAO.deleteNodeFavoritesOfConversation(id)
+            conversationDAO.deleteById(id)
+        }
+    }
+
     suspend fun deleteConversation(conversation: Conversation) {
         // 获取完整的 Conversation（包含 messageNodes）以正确清理文件
         val fullConversation = if (conversation.messageNodes.isEmpty()) {

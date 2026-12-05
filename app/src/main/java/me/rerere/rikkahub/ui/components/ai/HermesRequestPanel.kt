@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,36 +52,14 @@ import me.rerere.ai.provider.providers.hermes.HermesAnswerResult
 import me.rerere.ai.provider.providers.hermes.HermesAsk
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProvider
-import me.rerere.rikkahub.service.ChatService
-import okhttp3.OkHttpClient
-import org.koin.compose.koinInject
-import kotlin.uuid.Uuid
 
 @Composable
-fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String, watch: Boolean = true) {
+fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String) {
     val connectionKey = remember(provider.id, provider.baseUrl, provider.apiKey) {
         HermesProvider.connectionKey(provider)
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    if (watch) {
-        val chatService = koinInject<ChatService>()
-        val okHttpClient = koinInject<OkHttpClient>()
-        LaunchedEffect(connectionKey, conversationId, okHttpClient) {
-            try {
-                val id = Uuid.parseOrNull(conversationId)
-                if (id != null) {
-                    chatService.watchHermesSession(id, provider)
-                } else {
-                    HermesProvider.recover(context, provider, conversationId, client = okHttpClient)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w("HermesRequestPanel", "Hermes session watch ended with error", e)
-            }
-        }
-    }
     val pending by HermesGateway.pending.collectAsStateWithLifecycle()
     val asks = pending.values.filter { it.conversationId == conversationId && it.connectionKey == connectionKey }
     if (asks.isEmpty()) return
@@ -227,6 +204,7 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
                         value = textAnswers[question.id].orEmpty(),
                         onValueChange = { textAnswers = textAnswers + (question.id to it) },
                         enabled = enabled,
+                        placeholder = { Text("输入回答…") },
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 3,
                     )
@@ -249,6 +227,14 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
                             )
                         }
                     }
+                    OutlinedTextField(
+                        value = textAnswers[question.id].orEmpty(),
+                        onValueChange = { textAnswers = textAnswers + (question.id to it) },
+                        enabled = enabled,
+                        placeholder = { Text("或自由输入回答…") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 2,
+                    )
                 }
             }
         }
@@ -260,11 +246,16 @@ private fun ClarifyRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObje
                 for (question in questions) {
                     if (question.id in locked) continue
                     val selected = selections[question.id].orEmpty()
+                    val customText = textAnswers[question.id]?.trim()?.takeIf { it.isNotEmpty() }
                     val answer = when {
-                        question.choices.isEmpty() -> textAnswers[question.id]?.takeIf { it.isNotBlank() }
-                        selected.isEmpty() -> null
-                        question.multiSelect -> JsonArray(selected.map { JsonPrimitive(it) }).toString()
-                        else -> selected.single()
+                        question.choices.isEmpty() -> customText
+                        question.multiSelect -> {
+                            val combined = selected.toList() + listOfNotNull(customText)
+                            if (combined.isEmpty()) null else JsonArray(combined.map { JsonPrimitive(it) }).toString()
+                        }
+                        customText != null -> customText
+                        selected.isNotEmpty() -> selected.single()
+                        else -> null
                     }
                     put(question.id, answer?.let { JsonPrimitive(it) } ?: JsonNull)
                 }

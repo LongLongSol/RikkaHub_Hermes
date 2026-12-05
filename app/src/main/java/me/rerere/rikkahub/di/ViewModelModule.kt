@@ -43,6 +43,7 @@ val viewModelModule = module {
             backgroundShellManager = get(),
             draftStore = get(),
             appScope = get(),
+            hermesSessionHub = get(),
         )
     }
     viewModelOf(::ChatDrawerVM)

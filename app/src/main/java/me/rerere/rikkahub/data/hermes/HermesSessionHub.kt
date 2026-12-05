@@ -1,0 +1,1043 @@
+package me.rerere.rikkahub.data.hermes
+
+import android.app.Application
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import me.rerere.ai.agent.AgentEvent
+import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAuthException
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesProvider
+import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
+import me.rerere.ai.provider.providers.hermes.HermesRpcException
+import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
+import me.rerere.ai.provider.providers.hermes.HermesSessions
+import me.rerere.ai.provider.providers.hermes.HermesTodoState
+import me.rerere.ai.provider.providers.hermes.HermesTranscriptSnapshot
+import me.rerere.ai.provider.providers.hermes.decodeHermesHistoryRows
+import me.rerere.ai.ui.StreamChunkHandler
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import okhttp3.OkHttpClient
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.uuid.Uuid
+
+private const val TAG = "HermesSessionHub"
+const val HERMES_HISTORY_PAGE_SIZE = 30
+private const val HERMES_SESSION_LIST_LIMIT = 100
+private const val HANDLE_IDLE_EVICT_MS = 15_000L
+
+data class HermesPrependedEvent(
+    val token: Long,
+    val addedNodeCount: Int,
+)
+
+data class HermesHistoryState(
+    val initialLoading: Boolean = false,
+    val isLoadingOlder: Boolean = false,
+    val hasMoreOlder: Boolean = false,
+    val loadedRawCount: Int = 0,
+    val totalMessageCount: Int? = null,
+    val prependedEvent: HermesPrependedEvent? = null,
+)
+
+interface HermesConversationCallbacks {
+    suspend fun applyHermesHistory(
+        conversationId: Uuid,
+        messages: List<UIMessage>,
+        modelId: Uuid,
+        tailAnchorId: Uuid?,
+        onlyIfEmpty: Boolean = false,
+    )
+
+    fun attachResumedHermesTurn(
+        conversationId: Uuid,
+        resumed: HermesGateway.ResumedTurn,
+    )
+
+    fun syncHermesConversationSummary(conversation: Conversation)
+
+    fun isConversationGenerating(conversationId: Uuid): Boolean
+}
+
+/**
+ * 统一的 Hermes 原生同步与运行时协调中心：
+ * - 将 Hermes 服务端 `profiles.list` 映射同步到 RikkaHub 原生 `Settings.assistants`；
+ * - 将服务端非定时任务会话同步到 RikkaHub 原生 `ConversationRepository`（仅元数据行，无消息体重复落盘）；
+ * - 为当前打开的 Hermes 会话管理 REST 分页懒加载（首批 30 条，上滑继续拉取更早批次）与轻量延迟 WS 长连接，
+ *   提供连接状态、用量条、todo 卡片、审批/澄清面板作用域以及文本/图片/文件全链路流式发送。
+ */
+class HermesSessionHub(
+    private val context: Application,
+    private val appScope: AppScope,
+    private val settingsStore: SettingsStore,
+    private val conversationRepo: ConversationRepository,
+    private val okHttpClient: OkHttpClient,
+    val registry: HermesSessionRegistry,
+) {
+    private data class SessionsPoolEntry(
+        val signature: String,
+        val sessions: HermesSessions,
+    )
+
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.w(TAG, "Unhandled HermesSessionHub error", throwable)
+    }
+    private val hubScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
+    private val sessionsPool = ConcurrentHashMap<Uuid, SessionsPoolEntry>()
+    private val poolLock = Any()
+    private val profileSyncMutex = Mutex()
+    private val sessionSyncMutex = Mutex()
+    private val prependedTokenSeq = AtomicLong(1L)
+
+    @Volatile
+    private var callbacks: HermesConversationCallbacks? = null
+
+    private val _syncing = MutableStateFlow(false)
+    val syncing: StateFlow<Boolean> = _syncing.asStateFlow()
+
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError.asStateFlow()
+
+    private val handles = ConcurrentHashMap<Uuid, LiveHandle>()
+
+    init {
+        // 凭据更新（登录 / 登出）后自动清理旧连接池并触发同步。
+        hubScope.launch {
+            var initialized = false
+            HermesCredentialStore.version.collect {
+                if (!initialized) {
+                    initialized = true
+                    return@collect
+                }
+                resetConnections()
+                runCatching { syncProfilesAndSessions() }
+            }
+        }
+    }
+
+    fun registerCallbacks(delegate: HermesConversationCallbacks) {
+        callbacks = delegate
+    }
+
+    fun clearSyncError() {
+        _syncError.value = null
+    }
+
+    fun isHermesBound(conversationId: Uuid): Boolean =
+        registry.getByConversationId(conversationId) != null
+
+    fun hasCredentials(provider: ProviderSetting.Hermes): Boolean {
+        if (!provider.enabled || provider.baseUrl.isBlank()) return false
+        val store = HermesCredentialStore.forContext(context)
+        return store.load(provider.id.toString()) != null || provider.apiKey.isNotBlank()
+    }
+
+    private fun sessionsFor(provider: ProviderSetting.Hermes): HermesSessions {
+        val credVersion = HermesCredentialStore.version.value
+        val signature = "${provider.baseUrl.trimEnd('/')}|${provider.apiKey}|$credVersion"
+        synchronized(poolLock) {
+            val existing = sessionsPool[provider.id]
+            if (existing != null && existing.signature == signature) {
+                return existing.sessions
+            }
+            existing?.sessions?.let { old -> runCatching { old.close() } }
+            val created = HermesSessions(context, provider, okHttpClient)
+            sessionsPool[provider.id] = SessionsPoolEntry(signature, created)
+            return created
+        }
+    }
+
+    private fun resetConnections() {
+        val oldHandles = handles.values.toList()
+        handles.clear()
+        oldHandles.forEach { it.dispose() }
+        synchronized(poolLock) {
+            sessionsPool.values.forEach { runCatching { it.sessions.close() } }
+            sessionsPool.clear()
+        }
+    }
+
+    // ---- 1. Profile -> 原生 Assistant 同步 + 会话列表 -> 原生 ConversationEntity 同步 ----
+
+    suspend fun syncProfilesAndSessions(assistantId: Uuid? = null) {
+        val settings = settingsStore.awaitLoaded()
+        val hermesProviders = settings.providers
+            .filterIsInstance<ProviderSetting.Hermes>()
+            .filter(::hasCredentials)
+        if (hermesProviders.isEmpty()) {
+            _syncError.value = null
+            return
+        }
+
+        _syncing.value = true
+        try {
+            var lastError: Throwable? = null
+            for (provider in hermesProviders) {
+                runCatching { ensureHermesModelAndSyncProfiles(provider) }
+                    .onFailure { e ->
+                        if (e is CancellationException) throw e
+                        Log.w(TAG, "syncProfiles failed for ${provider.id}", e)
+                        lastError = e
+                    }
+            }
+            val latestSettings = settingsStore.awaitLoaded()
+            val targetAssistant = assistantId?.let { latestSettings.getAssistantById(it) }
+                ?: latestSettings.getCurrentAssistant()
+            if (latestSettings.resolveHermesTarget(targetAssistant) != null) {
+                runCatching { syncSessionsForAssistantInternal(targetAssistant.id) }
+                    .onFailure { e ->
+                        if (e is CancellationException) throw e
+                        Log.w(TAG, "syncSessionsForAssistant failed for ${targetAssistant.id}", e)
+                        lastError = e
+                    }
+            }
+            _syncError.value = lastError?.let { formatSyncError(it) }
+        } finally {
+            _syncing.value = false
+        }
+    }
+
+    suspend fun syncSessionsForAssistant(assistantId: Uuid) {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getAssistantById(assistantId) ?: return
+        val target = settings.resolveHermesTarget(assistant) ?: return
+        if (!hasCredentials(target.provider)) return
+
+        _syncing.value = true
+        try {
+            syncSessionsForAssistantInternal(assistantId)
+            _syncError.value = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "syncSessionsForAssistant failed for $assistantId", e)
+            _syncError.value = formatSyncError(e)
+        } finally {
+            _syncing.value = false
+        }
+    }
+
+    private suspend fun ensureHermesModelAndSyncProfiles(provider: ProviderSetting.Hermes) {
+        profileSyncMutex.withLock {
+            // 若该 Hermes 提供商尚未添加默认模型，自动补齐一个 `Hermes` 模型以供原生助手绑定。
+            val effectiveProvider = if (provider.models.isEmpty()) {
+                val defaultModel = Model(modelId = "hermes", displayName = "Hermes")
+                settingsStore.update { old ->
+                    val updatedProviders = old.providers.map { p ->
+                        if (p.id == provider.id && p is ProviderSetting.Hermes && p.models.isEmpty()) {
+                            p.copy(models = listOf(defaultModel))
+                        } else {
+                            p
+                        }
+                    }
+                    old.copy(providers = updatedProviders)
+                }
+                settingsStore.awaitLoaded().providers
+                    .filterIsInstance<ProviderSetting.Hermes>()
+                    .firstOrNull { it.id == provider.id } ?: provider
+            } else {
+                provider
+            }
+
+            val profiles = sessionsFor(effectiveProvider).profiles()
+            settingsStore.update { old ->
+                val latestProvider = old.providers
+                    .filterIsInstance<ProviderSetting.Hermes>()
+                    .firstOrNull { it.id == effectiveProvider.id } ?: effectiveProvider
+                mergeHermesProfileAssistants(old, latestProvider, profiles)
+            }
+        }
+    }
+
+    private suspend fun syncSessionsForAssistantInternal(assistantId: Uuid) {
+        sessionSyncMutex.withLock {
+            val settings = settingsStore.awaitLoaded()
+            val assistant = settings.getAssistantById(assistantId) ?: return
+            val target = settings.resolveHermesTarget(assistant) ?: return
+            if (!hasCredentials(target.provider)) return
+
+            val sessions = sessionsFor(target.provider)
+            val summaries = sessions.list(profile = target.profileName, limit = HERMES_SESSION_LIST_LIMIT)
+            val seenServerIds = HashSet<String>(summaries.size)
+
+            for (summary in summaries) {
+                seenServerIds.add(summary.id)
+                val convId = registry.resolveOrRegisterSynced(
+                    providerId = target.provider.id,
+                    profileKey = target.profileKey,
+                    serverSessionId = summary.id,
+                )
+                val stub = summary.toNativeConversationStub(
+                    conversationId = convId,
+                    assistantId = assistant.id,
+                    modelId = target.model.id,
+                )
+                conversationRepo.upsertRemoteSummary(stub)
+                callbacks?.syncHermesConversationSummary(stub)
+            }
+
+            // 仅在返回数未触及单页上限时剪枝远端已删除的同步占位行，避免把超过 100 条的历史误当成已删除。
+            if (summaries.size < HERMES_SESSION_LIST_LIMIT) {
+                val syncedBindings = registry.listSyncedBindings(target.provider.id, target.profileKey)
+                for (binding in syncedBindings) {
+                    if (binding.serverSessionId in seenServerIds) continue
+                    val convId = runCatching { Uuid.parse(binding.conversationId) }.getOrNull() ?: continue
+                    if (callbacks?.isConversationGenerating(convId) == true) continue
+                    if (handles[convId]?.isReferenced == true) continue
+                    registry.removeByConversationId(convId)
+                    conversationRepo.deleteMetadataOnly(convId)
+                }
+            }
+        }
+    }
+
+    // ---- 2. 单会话实时句柄（懒加载 + 连接状态 + 用量 + Todo + 流式发送） ----
+
+    fun observeConnectionState(conversationId: Uuid): StateFlow<HermesConnectionState> =
+        getOrCreateHandle(conversationId).connectionState
+
+    fun observeSessionMetrics(conversationId: Uuid): StateFlow<HermesSessionMetrics?> =
+        getOrCreateHandle(conversationId).sessionMetrics
+
+    fun observeTodoState(conversationId: Uuid): StateFlow<HermesTodoState?> =
+        getOrCreateHandle(conversationId).todoState
+
+    fun observeHistoryState(conversationId: Uuid): StateFlow<HermesHistoryState> =
+        getOrCreateHandle(conversationId).historyState
+
+    fun observeError(conversationId: Uuid): StateFlow<Throwable?> =
+        getOrCreateHandle(conversationId).error
+
+    fun clearError(conversationId: Uuid) {
+        handles[conversationId]?.clearError()
+    }
+
+    fun attach(conversationId: Uuid, target: HermesTarget) {
+        if (!hasCredentials(target.provider)) return
+        val handle = getOrCreateHandle(conversationId)
+        handle.acquire(target)
+    }
+
+    fun detach(conversationId: Uuid) {
+        handles[conversationId]?.release()
+    }
+
+    fun loadOlderMessages(conversationId: Uuid) {
+        handles[conversationId]?.loadOlder()
+    }
+
+    fun retryConnect(conversationId: Uuid) {
+        handles[conversationId]?.retryConnect()
+    }
+
+    suspend fun interrupt(conversationId: Uuid) {
+        handles[conversationId]?.interrupt()
+    }
+
+    suspend fun renameRemote(conversationId: Uuid, target: HermesTarget, title: String): String {
+        val binding = registry.getByConversationId(conversationId) ?: return title
+        val sessions = sessionsFor(target.provider)
+        return sessions.rename(binding.serverSessionId, title, profile = target.profileName)
+    }
+
+    /**
+     * 删除远端 Hermes 会话：
+     * - 未绑定远端会话 ID（本地尚未发送过）直接返回；
+     * - 服务端已不存在（4007 / not found）按幂等成功处理；
+     * - 服务端返回活跃占用（4023）或其他错误时向上抛出，绝不假删除。
+     */
+    suspend fun deleteRemote(conversationId: Uuid, target: HermesTarget) {
+        handles.remove(conversationId)?.dispose()
+        val binding = registry.getByConversationId(conversationId) ?: return
+        val sessions = sessionsFor(target.provider)
+        try {
+            sessions.delete(binding.serverSessionId, profile = target.profileName)
+        } catch (e: HermesRpcException) {
+            val msg = e.message?.lowercase().orEmpty()
+            val notFound = e.code == 4007L || e.code == 404L || "not found" in msg || "不存在" in msg
+            if (!notFound) throw e
+        }
+        registry.removeByConversationId(conversationId)
+    }
+
+    /**
+     * 通过官方 `ChatService.runTurn` 发起一轮 Hermes 流式对话（完整支持文本、图片、PDF/文件附件与多 profile）。
+     */
+    fun streamTurn(
+        conversationId: Uuid,
+        target: HermesTarget,
+        userMessage: UIMessage,
+    ): Flow<AgentEvent> = flow {
+        val handle = getOrCreateHandle(conversationId)
+        handle.ensureTarget(target)
+        handle.clearError()
+
+        val text = userMessage.parts
+            .filterIsInstance<UIMessagePart.Text>()
+            .joinToString("") { it.originalUserText ?: it.text }
+        val attachmentParts = userMessage.parts.filter {
+            it is UIMessagePart.Image || it is UIMessagePart.Document
+        }
+        var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = target.model.id)
+        if (text.isBlank() && attachmentParts.isEmpty()) {
+            emit(AgentEvent.Finished(reply, AgentFinishReason.Completed))
+            return@flow
+        }
+
+        val sessions = sessionsFor(target.provider)
+        val gateway = handle.ensureGatewayForTurn(target)
+        val handler = StreamChunkHandler(target.model)
+
+        handle.turnMutex.withLock {
+            gateway.ensureConnected()
+            currentCoroutineContext().ensureActive()
+            val chunks = if (attachmentParts.isNotEmpty()) {
+                val attachments = attachmentParts.map { it.hermesAttachment() }
+                try {
+                    gateway.submitAttachments(text, attachments) { ref, part ->
+                        val sid = gateway.currentStoredSessionId ?: "local:$conversationId"
+                        sessions.rememberAttachment(sid, ref, part, profile = target.profileName)
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    throw IOException(e.hermesAttachmentMessage(), e)
+                }
+            } else {
+                gateway.submit(text)
+            }
+            try {
+                coroutineScope {
+                    val reconnect = launch { gateway.watchConnection(retryLimit = 3) }
+                    try {
+                        chunks.collect { chunk ->
+                            reply = handler.handle(listOf(reply), chunk).single()
+                            emit(AgentEvent.MessageUpdated(reply))
+                        }
+                    } finally {
+                        reconnect.cancelAndJoin()
+                    }
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { gateway.interrupt() }
+                throw e
+            } catch (e: Exception) {
+                gateway.failTurn(e)
+                handle.recordError(e)
+                throw e
+            }
+        }
+
+        emit(AgentEvent.Finished(reply, AgentFinishReason.Completed))
+        handle.ensurePersistentWatchAfterTurn(target)
+        hubScope.launch {
+            // 对话结束后刷新一次列表摘要，让服务端自动生成的标题实时同步到顶栏和抽屉。
+            val assistantId = settingsStore.awaitLoaded().let { settings ->
+                conversationRepo.getConversationById(conversationId)?.assistantId
+                    ?: settings.getCurrentAssistant().id
+            }
+            runCatching { syncSessionsForAssistantInternal(assistantId) }
+        }
+    }
+
+    private fun getOrCreateHandle(conversationId: Uuid): LiveHandle =
+        handles.computeIfAbsent(conversationId) { LiveHandle(conversationId) }
+
+    private fun formatSyncError(error: Throwable): String = when (error) {
+        is HermesAuthException -> error.message?.takeIf { it.isNotBlank() } ?: "Hermes 登录已失效，请在设置中重新连接"
+        else -> error.message?.takeIf { it.isNotBlank() } ?: "同步 Hermes 会话失败"
+    }
+
+    private inner class LiveHandle(val conversationId: Uuid) {
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+        private val refCount = AtomicInteger(0)
+        private val attachLock = Any()
+        private val historyMutex = Mutex()
+        val turnMutex = Mutex()
+
+        private var activeTarget: HermesTarget? = null
+        private var activeGatewayKey: String? = null
+        private var gateway: HermesGateway? = null
+        private var gatewayForwardJobs: List<Job> = emptyList()
+        private var watchJob: Job? = null
+        private var initialFetchJob: Job? = null
+        private var evictJob: Job? = null
+
+        private var rawRows: List<JsonObject> = emptyList()
+        private var nextRestOffset: Int = 0
+        private var wsFallbackFullMessages: List<UIMessage>? = null
+        private var wsFallbackVisibleCount: Int = 0
+        private var lastDecodedMessages: List<UIMessage> = emptyList()
+        private var lastDecodedTailId: Uuid? = null
+        private var lastDecodedCount: Int = 0
+        private var initialHistoryLoaded = false
+        private var disposed = false
+
+        private val _connectionState = MutableStateFlow(HermesConnectionState.IDLE)
+        val connectionState: StateFlow<HermesConnectionState> = _connectionState.asStateFlow()
+
+        private val _sessionMetrics = MutableStateFlow<HermesSessionMetrics?>(null)
+        val sessionMetrics: StateFlow<HermesSessionMetrics?> = _sessionMetrics.asStateFlow()
+
+        private val _todoState = MutableStateFlow<HermesTodoState?>(null)
+        val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
+
+        private val _historyState = MutableStateFlow(HermesHistoryState())
+        val historyState: StateFlow<HermesHistoryState> = _historyState.asStateFlow()
+
+        private val _error = MutableStateFlow<Throwable?>(null)
+        val error: StateFlow<Throwable?> = _error.asStateFlow()
+
+        val isReferenced: Boolean get() = refCount.get() > 0
+
+        fun clearError() {
+            _error.value = null
+        }
+
+        fun recordError(e: Throwable) {
+            if (e !is CancellationException) _error.value = e
+        }
+
+        fun ensureTarget(target: HermesTarget) {
+            synchronized(attachLock) {
+                activeTarget = target
+            }
+        }
+
+        fun acquire(target: HermesTarget) {
+            evictJob?.cancel()
+            evictJob = null
+            refCount.incrementAndGet()
+            synchronized(attachLock) {
+                if (disposed) return
+                activeTarget = target
+            }
+            val binding = registry.getByConversationId(conversationId)
+            if (binding == null) {
+                // 全新未发送会话：不提前向服务端建空会话，保持空闲等待首条消息。
+                _historyState.value = HermesHistoryState(initialLoading = false, hasMoreOlder = false)
+                return
+            }
+            attachBoundSession(target, binding.serverSessionId, forceReloadHistory = !initialHistoryLoaded)
+        }
+
+        fun release() {
+            val remaining = refCount.decrementAndGet().coerceAtLeast(0)
+            if (remaining > 0) return
+            evictJob?.cancel()
+            evictJob = scope.launch {
+                delay(HANDLE_IDLE_EVICT_MS)
+                if (refCount.get() <= 0 && callbacks?.isConversationGenerating(conversationId) != true) {
+                    if (handles.remove(conversationId, this@LiveHandle)) {
+                        dispose()
+                    }
+                }
+            }
+        }
+
+        fun retryConnect() {
+            val target = synchronized(attachLock) { activeTarget } ?: return
+            _error.value = null
+            val binding = registry.getByConversationId(conversationId)
+            if (binding != null) {
+                attachBoundSession(target, binding.serverSessionId, forceReloadHistory = !initialHistoryLoaded, forceReconnect = true)
+            } else {
+                val gw = synchronized(attachLock) { gateway } ?: return
+                startWatchLoop(gw, target, bindingServerId = gw.currentStoredSessionId)
+            }
+        }
+
+        suspend fun interrupt() {
+            val gw = synchronized(attachLock) { gateway } ?: return
+            runCatching { gw.interrupt() }
+        }
+
+        fun ensureGatewayForTurn(target: HermesTarget): HermesGateway {
+            val binding = registry.getByConversationId(conversationId)
+            val key = gatewayKey(target, binding?.serverSessionId, deferHistory = binding != null)
+            synchronized(attachLock) {
+                val existing = gateway
+                if (existing != null && activeGatewayKey == key) {
+                    return existing
+                }
+                closeGatewayLocked()
+                val sessions = sessionsFor(target.provider)
+                val created = if (binding != null) {
+                    sessions.gateway(
+                        id = binding.serverSessionId,
+                        profile = target.profileName,
+                        requestScopeOverride = conversationId.toString(),
+                        deferInitialHistory = true,
+                    )
+                } else {
+                    sessions.gatewayForNewSession(
+                        localKey = conversationId.toString(),
+                        profile = target.profileName,
+                        requestScope = conversationId.toString(),
+                    ) { storedId ->
+                        if (!storedId.isNullOrBlank()) {
+                            registry.bind(
+                                conversationId = conversationId,
+                                providerId = target.provider.id,
+                                profileKey = target.profileKey,
+                                serverSessionId = storedId,
+                                syncedFromServer = true,
+                            )
+                        }
+                    }
+                }
+                bindGatewayLocked(created, key, target, binding?.serverSessionId)
+                return created
+            }
+        }
+
+        fun ensurePersistentWatchAfterTurn(target: HermesTarget) {
+            val gw = synchronized(attachLock) { gateway } ?: return
+            val serverId = gw.currentStoredSessionId ?: registry.getByConversationId(conversationId)?.serverSessionId
+            if (watchJob?.isActive != true) {
+                startWatchLoop(gw, target, serverId)
+            }
+        }
+
+        private fun attachBoundSession(
+            target: HermesTarget,
+            serverSessionId: String,
+            forceReloadHistory: Boolean,
+            forceReconnect: Boolean = false,
+        ) {
+            val key = gatewayKey(target, serverSessionId, deferHistory = true)
+            val gw = synchronized(attachLock) {
+                if (!forceReconnect && gateway != null && activeGatewayKey == key) {
+                    gateway!!
+                } else {
+                    closeGatewayLocked()
+                    val sessions = sessionsFor(target.provider)
+                    val created = sessions.gateway(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        requestScopeOverride = conversationId.toString(),
+                        deferInitialHistory = true,
+                    )
+                    bindGatewayLocked(created, key, target, serverSessionId)
+                    created
+                }
+            }
+            if (watchJob?.isActive != true || forceReconnect) {
+                startWatchLoop(gw, target, serverSessionId)
+            }
+            if (forceReloadHistory && initialFetchJob?.isActive != true) {
+                initialFetchJob = scope.launch {
+                    fetchInitialHistoryPage(target, serverSessionId)
+                }
+            } else if (initialHistoryLoaded && lastDecodedMessages.isNotEmpty()) {
+                val cached = lastDecodedMessages
+                scope.launch {
+                    callbacks?.applyHermesHistory(
+                        conversationId = conversationId,
+                        messages = cached,
+                        modelId = target.model.id,
+                        tailAnchorId = null,
+                        onlyIfEmpty = true,
+                    )
+                }
+            }
+        }
+
+        private suspend fun fetchInitialHistoryPage(target: HermesTarget, serverSessionId: String) {
+            historyMutex.withLock {
+                if (initialHistoryLoaded) return
+                _historyState.update { it.copy(initialLoading = true) }
+                try {
+                    val sessions = sessionsFor(target.provider)
+                    val page = sessions.fetchMessagesPage(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        limit = HERMES_HISTORY_PAGE_SIZE,
+                        offset = 0,
+                    )
+                    val ordered = dedupeAndOrderHermesRows(page.rows)
+                    rawRows = ordered
+                    nextRestOffset = page.returned
+                    wsFallbackFullMessages = null
+                    val decoded = decodeHermesHistoryRows(
+                        rows = ordered,
+                        localAttachment = sessions.localAttachmentResolver(serverSessionId, target.profileName),
+                        sessionKey = serverSessionId,
+                    ).withAssistantModel(target.model.id)
+                    lastDecodedMessages = decoded
+                    lastDecodedCount = decoded.size
+                    lastDecodedTailId = decoded.lastOrNull()?.id
+                    initialHistoryLoaded = true
+                    callbacks?.applyHermesHistory(
+                        conversationId = conversationId,
+                        messages = decoded,
+                        modelId = target.model.id,
+                        tailAnchorId = null,
+                    )
+                    _historyState.update {
+                        it.copy(
+                            initialLoading = false,
+                            hasMoreOlder = page.hasMore,
+                            loadedRawCount = ordered.size,
+                        )
+                    }
+                    _error.value = null
+                } catch (_: HermesRestUnsupportedException) {
+                    // 旧版网关或无 REST 测试桩：回退到 WS 全量恢复并在客户端按 30 条切片懒加载。
+                    Log.i(TAG, "REST /messages unsupported for $serverSessionId, falling back to WS resume")
+                    switchToWsFullResumeFallback(target, serverSessionId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed to load initial Hermes history page for $serverSessionId", e)
+                    _historyState.update { it.copy(initialLoading = false) }
+                    _error.value = e
+                }
+            }
+        }
+
+        private suspend fun refreshLatestRestTail(target: HermesTarget, serverSessionId: String) {
+            historyMutex.withLock {
+                if (wsFallbackFullMessages != null) return
+                runCatching {
+                    val sessions = sessionsFor(target.provider)
+                    val page = sessions.fetchMessagesPage(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        limit = HERMES_HISTORY_PAGE_SIZE,
+                        offset = 0,
+                    )
+                    if (page.rows.isEmpty()) return@runCatching
+                    val merged = dedupeAndOrderHermesRows(rawRows + page.rows)
+                    rawRows = merged
+                    nextRestOffset = maxOf(nextRestOffset, page.returned)
+                    val decoded = decodeHermesHistoryRows(
+                        rows = merged,
+                        localAttachment = sessions.localAttachmentResolver(serverSessionId, target.profileName),
+                        sessionKey = serverSessionId,
+                    ).withAssistantModel(target.model.id)
+                    lastDecodedMessages = decoded
+                    lastDecodedCount = decoded.size
+                    lastDecodedTailId = decoded.lastOrNull()?.id
+                    initialHistoryLoaded = true
+                    callbacks?.applyHermesHistory(
+                        conversationId = conversationId,
+                        messages = decoded,
+                        modelId = target.model.id,
+                        tailAnchorId = null,
+                    )
+                    _historyState.update {
+                        it.copy(
+                            initialLoading = false,
+                            loadedRawCount = merged.size,
+                            hasMoreOlder = it.hasMoreOlder || page.hasMore,
+                        )
+                    }
+                }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "refreshLatestRestTail failed for $serverSessionId", e)
+                }
+            }
+        }
+
+        private fun switchToWsFullResumeFallback(target: HermesTarget, serverSessionId: String) {
+            val key = gatewayKey(target, serverSessionId, deferHistory = false)
+            val gw = synchronized(attachLock) {
+                closeGatewayLocked()
+                val sessions = sessionsFor(target.provider)
+                val created = sessions.gateway(
+                    id = serverSessionId,
+                    profile = target.profileName,
+                    requestScopeOverride = conversationId.toString(),
+                    deferInitialHistory = false,
+                )
+                bindGatewayLocked(created, key, target, serverSessionId)
+                created
+            }
+            startWatchLoop(gw, target, serverSessionId)
+        }
+
+        fun loadOlder() {
+            val target = synchronized(attachLock) { activeTarget } ?: return
+            val binding = registry.getByConversationId(conversationId) ?: return
+            scope.launch {
+                historyMutex.withLock {
+                    val current = _historyState.value
+                    if (current.isLoadingOlder || !current.hasMoreOlder) return@withLock
+                    _historyState.update { it.copy(isLoadingOlder = true) }
+                    try {
+                        val fallback = wsFallbackFullMessages
+                        if (fallback != null) {
+                            val prevVisible = wsFallbackVisibleCount
+                            val nextVisible = minOf(fallback.size, prevVisible + HERMES_HISTORY_PAGE_SIZE)
+                            val slice = fallback.takeLast(nextVisible)
+                            val prevTail = lastDecodedTailId
+                            val added = (slice.size - lastDecodedCount).coerceAtLeast(0)
+                            wsFallbackVisibleCount = nextVisible
+                            lastDecodedMessages = slice
+                            lastDecodedCount = slice.size
+                            lastDecodedTailId = slice.lastOrNull()?.id
+                            callbacks?.applyHermesHistory(
+                                conversationId = conversationId,
+                                messages = slice,
+                                modelId = target.model.id,
+                                tailAnchorId = prevTail,
+                            )
+                            _historyState.update {
+                                it.copy(
+                                    isLoadingOlder = false,
+                                    hasMoreOlder = nextVisible < fallback.size,
+                                    loadedRawCount = nextVisible,
+                                    prependedEvent = if (added > 0) {
+                                        HermesPrependedEvent(prependedTokenSeq.getAndIncrement(), added)
+                                    } else {
+                                        it.prependedEvent
+                                    },
+                                )
+                            }
+                            return@withLock
+                        }
+
+                        val sessions = sessionsFor(target.provider)
+                        val page = sessions.fetchMessagesPage(
+                            id = binding.serverSessionId,
+                            profile = target.profileName,
+                            limit = HERMES_HISTORY_PAGE_SIZE,
+                            offset = nextRestOffset,
+                        )
+                        val mergedRows = dedupeAndOrderHermesRows(page.rows + rawRows)
+                        val prevCount = lastDecodedCount
+                        val prevTail = lastDecodedTailId
+                        rawRows = mergedRows
+                        nextRestOffset += page.returned
+
+                        val decoded = decodeHermesHistoryRows(
+                            rows = mergedRows,
+                            localAttachment = sessions.localAttachmentResolver(
+                                binding.serverSessionId,
+                                target.profileName,
+                            ),
+                            sessionKey = binding.serverSessionId,
+                        ).withAssistantModel(target.model.id)
+                        val added = (decoded.size - prevCount).coerceAtLeast(0)
+                        lastDecodedCount = decoded.size
+                        lastDecodedTailId = decoded.lastOrNull()?.id
+
+                        callbacks?.applyHermesHistory(
+                            conversationId = conversationId,
+                            messages = decoded,
+                            modelId = target.model.id,
+                            tailAnchorId = prevTail,
+                        )
+                        _historyState.update {
+                            it.copy(
+                                isLoadingOlder = false,
+                                hasMoreOlder = page.hasMore,
+                                loadedRawCount = mergedRows.size,
+                                prependedEvent = if (added > 0) {
+                                    HermesPrependedEvent(prependedTokenSeq.getAndIncrement(), added)
+                                } else {
+                                    it.prependedEvent
+                                },
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "loadOlder failed for ${binding.serverSessionId}", e)
+                        _historyState.update { it.copy(isLoadingOlder = false) }
+                        _error.value = e
+                    }
+                }
+            }
+        }
+
+        private fun handleTranscriptSnapshot(
+            snapshot: HermesTranscriptSnapshot,
+            target: HermesTarget,
+            serverSessionId: String?,
+        ) {
+            if (snapshot.deferredHistory) {
+                snapshot.totalMessageCount?.let { total ->
+                    _historyState.update { it.copy(totalMessageCount = total) }
+                }
+                if (snapshot.requiresTailRefresh && serverSessionId != null) {
+                    scope.launch { refreshLatestRestTail(target, serverSessionId) }
+                }
+                return
+            }
+            if (snapshot.uiMessages.isEmpty()) {
+                _historyState.update { it.copy(initialLoading = false) }
+                return
+            }
+            scope.launch {
+                historyMutex.withLock {
+                    val full = snapshot.uiMessages.withAssistantModel(target.model.id)
+                    wsFallbackFullMessages = full
+                    val visibleCount = if (wsFallbackVisibleCount > 0) {
+                        minOf(full.size, wsFallbackVisibleCount)
+                    } else {
+                        minOf(full.size, HERMES_HISTORY_PAGE_SIZE)
+                    }
+                    wsFallbackVisibleCount = visibleCount
+                    val slice = full.takeLast(visibleCount)
+                    lastDecodedMessages = slice
+                    lastDecodedCount = slice.size
+                    lastDecodedTailId = slice.lastOrNull()?.id
+                    initialHistoryLoaded = true
+                    callbacks?.applyHermesHistory(
+                        conversationId = conversationId,
+                        messages = slice,
+                        modelId = target.model.id,
+                        tailAnchorId = null,
+                    )
+                    _historyState.update {
+                        it.copy(
+                            initialLoading = false,
+                            hasMoreOlder = visibleCount < full.size,
+                            loadedRawCount = visibleCount,
+                            totalMessageCount = full.size,
+                        )
+                    }
+                }
+            }
+        }
+
+        private fun bindGatewayLocked(
+            gw: HermesGateway,
+            key: String,
+            target: HermesTarget,
+            serverSessionId: String?,
+        ) {
+            gateway = gw
+            activeGatewayKey = key
+            gatewayForwardJobs = listOf(
+                scope.launch { gw.connectionState.collect { _connectionState.value = it } },
+                scope.launch { gw.sessionMetrics.collect { _sessionMetrics.value = it } },
+                scope.launch { gw.todoState.collect { _todoState.value = it } },
+                scope.launch {
+                    gw.collectResumedTurns(
+                        onTranscriptSnapshot = { snapshot ->
+                            handleTranscriptSnapshot(snapshot, target, serverSessionId ?: gw.currentStoredSessionId)
+                        },
+                    ) { resumed ->
+                        callbacks?.attachResumedHermesTurn(conversationId, resumed)
+                    }
+                },
+            )
+        }
+
+        private fun startWatchLoop(gw: HermesGateway, target: HermesTarget, bindingServerId: String?) {
+            watchJob?.cancel()
+            watchJob = scope.launch {
+                try {
+                    gw.watchConnection()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "watchConnection ended for $conversationId (server=$bindingServerId)", e)
+                    _error.value = e
+                }
+            }
+        }
+
+        private fun closeGatewayLocked() {
+            watchJob?.cancel()
+            watchJob = null
+            gatewayForwardJobs.forEach { it.cancel() }
+            gatewayForwardJobs = emptyList()
+            gateway?.let { runCatching { it.close() } }
+            gateway = null
+            activeGatewayKey = null
+        }
+
+        fun dispose() {
+            synchronized(attachLock) {
+                disposed = true
+                initialFetchJob?.cancel()
+                evictJob?.cancel()
+                closeGatewayLocked()
+            }
+            scope.cancel()
+        }
+
+        private fun gatewayKey(target: HermesTarget, serverSessionId: String?, deferHistory: Boolean): String =
+            "${target.provider.id}|${target.provider.baseUrl.trimEnd('/')}|${target.profileKey}|${serverSessionId ?: "new"}|$deferHistory"
+    }
+}
+
+/**
+ * 将多批 Hermes 原始消息行按服务端行 `id`（无 `id` 时回退 `message_uid`）去重，
+ * 并保持时间正序（SQLite 行 `id` 升序；无数字 `id` 时保持相对顺序）。
+ */
+internal fun dedupeAndOrderHermesRows(rows: List<JsonObject>): List<JsonObject> {
+    if (rows.size <= 1) return rows
+    val deduped = LinkedHashMap<String, JsonObject>(rows.size)
+    rows.forEachIndexed { idx, row ->
+        val numericId = (row["id"] as? JsonPrimitive)?.longOrNull
+        val uid = (row["message_uid"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val key = when {
+            numericId != null -> "id:$numericId"
+            uid != null -> "uid:$uid"
+            else -> "pos:$idx:${row.hashCode()}"
+        }
+        deduped[key] = row
+    }
+    val values = deduped.values.toList()
+    val allHaveNumericId = values.all { (it["id"] as? JsonPrimitive)?.longOrNull != null }
+    return if (allHaveNumericId) {
+        values.sortedBy { (it["id"] as JsonPrimitive).longOrNull ?: Long.MAX_VALUE }
+    } else {
+        values
+    }
+}
+
+private fun List<UIMessage>.withAssistantModel(modelId: Uuid): List<UIMessage> = map { msg ->
+    if (msg.role == MessageRole.ASSISTANT && msg.modelId == null) {
+        msg.copy(modelId = modelId)
+    } else {
+        msg
+    }
+}

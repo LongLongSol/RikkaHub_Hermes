@@ -1,6 +1,11 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,8 +23,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -56,10 +66,14 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.data.hermes.HermesHistoryState
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.withConversation
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
@@ -70,6 +84,8 @@ import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
+private const val HermesOlderHeaderKey = "HermesOlderHistoryHeader"
+private const val HermesInitialLoadingKey = "HermesInitialLoading"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
@@ -112,6 +128,10 @@ fun ChatList(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    isHermes: Boolean = false,
+    hermesHistoryState: HermesHistoryState = HermesHistoryState(),
+    chatListInitialized: Boolean = true,
+    onLoadOlderMessages: (() -> Unit)? = null,
 ) {
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     val scope = rememberCoroutineScope()
@@ -173,6 +193,10 @@ fun ChatList(
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
                 selectionState = selectionState,
+                isHermes = isHermes,
+                hermesHistoryState = hermesHistoryState,
+                chatListInitialized = chatListInitialized,
+                onLoadOlderMessages = onLoadOlderMessages,
             )
         }
 
@@ -202,17 +226,32 @@ fun ChatList(
 
 // 顶部渐隐：消息滚到标题栏下面时逐渐透明，从状态栏一直淡出到标题栏下沿之外，保证标题可读。
 // 让内容自己变透明而不是盖一层背景色，背景图和动态渐变背景才不会被盖住。
-internal fun Modifier.topFadingEdge(height: Dp): Modifier = this
+internal fun Modifier.topFadingEdge(
+    height: Dp,
+    opaqueCoverHeight: Dp = 0.dp,
+): Modifier = this
     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .drawWithCache {
-        val fadeHeight = height.toPx()
-        val brush = Brush.verticalGradient(
-            0f to Color.Transparent,
-            0.6f to Color.Black.copy(alpha = 0.15f),
-            1f to Color.Black,
-            startY = 0f,
-            endY = fadeHeight,
-        )
+        val fadeHeight = height.toPx().coerceAtLeast(1f)
+        val coverPx = opaqueCoverHeight.toPx().coerceIn(0f, fadeHeight)
+        val brush = if (coverPx > 0f) {
+            val coverStop = (coverPx / fadeHeight).coerceIn(0f, 0.98f)
+            Brush.verticalGradient(
+                0f to Color.Transparent,
+                coverStop to Color.Transparent,
+                1f to Color.Black,
+                startY = 0f,
+                endY = fadeHeight,
+            )
+        } else {
+            Brush.verticalGradient(
+                0f to Color.Transparent,
+                0.6f to Color.Black.copy(alpha = 0.15f),
+                1f to Color.Black,
+                startY = 0f,
+                endY = fadeHeight,
+            )
+        }
         onDrawWithContent {
             drawContent()
             drawRect(brush, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstIn)
@@ -246,15 +285,22 @@ private fun ChatListNormal(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     selectionState: ChatSelectionState,
+    isHermes: Boolean = false,
+    hermesHistoryState: HermesHistoryState = HermesHistoryState(),
+    chatListInitialized: Boolean = true,
+    onLoadOlderMessages: (() -> Unit)? = null,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val loadingState by rememberUpdatedState(loading)
+    val currentHermesHistoryState by rememberUpdatedState(hermesHistoryState)
+    val currentOnLoadOlder by rememberUpdatedState(onLoadOlderMessages)
     var isRecentScroll by remember { mutableStateOf(false) }
     var stickyFollowBottom by remember(state, conversation.id, scrollAnchor) { mutableStateOf(true) }
     val conversationUpdated by rememberUpdatedState(conversation)
     val density = LocalDensity.current
     val inputBarHeight by rememberUpdatedState(with(density) { innerPadding.calculateBottomPadding().roundToPx() })
-    val activity = LocalContext.current as? me.rerere.rikkahub.RouteActivity
+    val activity = context as? me.rerere.rikkahub.RouteActivity
 
     DisposableEffect(Unit) {
         val listener: (Boolean) -> Boolean = { isVolumeUp ->
@@ -312,7 +358,39 @@ private fun ChatListNormal(
             .flatMap { it.models }
             .associateBy { it.id }
     }
+    val fallbackHermesModel = remember(settings, conversation, isHermes) {
+        if (isHermes) settings.getChatModelOf(conversation) else null
+    }
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    val showOlderHistoryHeader = isHermes && (hermesHistoryState.hasMoreOlder || hermesHistoryState.isLoadingOlder)
+    var hadOlderHeaderBeforePrepend by remember(conversation.id) { mutableStateOf(showOlderHistoryHeader) }
+    var lastHandledPrependToken by remember(conversation.id) { mutableStateOf(0L) }
+
+    // 仅在列表已完成初始滚底且用户主动向上滑动到顶部附近时自动触发懒加载，避免刚打开就误拉全量历史。
+    LaunchedEffect(state, conversation.id, isHermes, chatListInitialized) {
+        if (!isHermes || !chatListInitialized) return@LaunchedEffect
+        snapshotFlow { state.isScrollInProgress to state.firstVisibleItemIndex }
+            .collect { (scrolling, firstVisible) ->
+                val history = currentHermesHistoryState
+                if (scrolling && firstVisible <= 1 && history.hasMoreOlder && !history.isLoadingOlder) {
+                    hadOlderHeaderBeforePrepend = true
+                    currentOnLoadOlder?.invoke()
+                }
+            }
+    }
+
+    // 顶部 prepend 更早一批消息后保持当前阅读位置不跳动。
+    LaunchedEffect(hermesHistoryState.prependedEvent?.token) {
+        val event = hermesHistoryState.prependedEvent ?: return@LaunchedEffect
+        if (event.token == lastHandledPrependToken) return@LaunchedEffect
+        lastHandledPrependToken = event.token
+        if (event.addedNodeCount > 0) {
+            val headerShift = if (hadOlderHeaderBeforePrepend && !showOlderHistoryHeader) -1 else 0
+            val targetIndex = (state.firstVisibleItemIndex + event.addedNodeCount + headerShift).coerceAtLeast(0)
+            state.scrollToItem(targetIndex, state.firstVisibleItemScrollOffset)
+        }
+        hadOlderHeaderBeforePrepend = showOlderHistoryHeader
+    }
 
     Box(
         modifier = Modifier
@@ -378,9 +456,55 @@ private fun ChatListNormal(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
+                    .topFadingEdge(
+                        height = innerPadding.calculateTopPadding() + if (isHermes) 14.dp else 24.dp,
+                        opaqueCoverHeight = if (isHermes) {
+                            (innerPadding.calculateTopPadding() - 2.dp).coerceAtLeast(0.dp)
+                        } else {
+                            0.dp
+                        },
+                    )
                     .hazeSource(state = hazeState),
             ) {
+            if (showOlderHistoryHeader) {
+                item(key = HermesOlderHeaderKey) {
+                    Surface(
+                        onClick = {
+                            if (!hermesHistoryState.isLoadingOlder) {
+                                hadOlderHeaderBeforePrepend = true
+                                onLoadOlderMessages?.invoke()
+                            }
+                        },
+                        enabled = !hermesHistoryState.isLoadingOlder,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (hermesHistoryState.isLoadingOlder) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text("正在加载更早消息…", style = MaterialTheme.typography.labelMedium)
+                            } else {
+                                Text("加载更早消息", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isHermes && hermesHistoryState.initialLoading && conversation.messageNodes.isEmpty()) {
+                item(key = HermesInitialLoadingKey) {
+                    ChatLoadingIndicator(processingStatus = "正在加载最近消息…")
+                }
+            }
+
             itemsIndexed(
                 items = conversation.messageNodes,
                 key = { index, item -> item.id },
@@ -410,9 +534,11 @@ private fun ChatListNormal(
                         ChatMessage(
                             node = node,
                             model = node.currentMessage.modelId?.let(modelById::get)
-                                ?: node.currentMessage.snapshotModel(),
+                                ?: node.currentMessage.snapshotModel()
+                                ?: fallbackHermesModel,
                             assistant = assistant,
                             loading = loading && !compressing && index == lastMessageIndex,
+                            hermesTranscript = isHermes,
                             onRegenerate = {
                                 onRegenerate(node.currentMessage)
                             },
@@ -426,11 +552,22 @@ private fun ChatListNormal(
                                 onDelete(node.currentMessage)
                             },
                             onShare = {
-                                // 默认选中从第一条到这一条
-                                selectionState.start(
-                                    conversation.messageNodes.map { it.id }
-                                        .subList(0, conversation.messageNodes.indexOf(node) + 1)
-                                )
+                                if (isHermes) {
+                                    val shareText = node.currentMessage.toText().trim()
+                                    if (shareText.isNotEmpty()) {
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, shareText)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "分享消息"))
+                                    }
+                                } else {
+                                    // 默认选中从第一条到这一条
+                                    selectionState.start(
+                                        conversation.messageNodes.map { it.id }
+                                            .subList(0, conversation.messageNodes.indexOf(node) + 1)
+                                    )
+                                }
                             },
                             onUpdate = {
                                 onUpdateMessage(it)
@@ -534,6 +671,36 @@ private fun ChatListNormal(
                 scope = scope,
                 state = state
             )
+
+            // 回到底部 FAB（Hermes 长历史/流式输出时便捷回到最新位置）
+            AnimatedVisibility(
+                visible = isHermes &&
+                    !stickyFollowBottom &&
+                    state.canScrollForward &&
+                    conversation.messageNodes.isNotEmpty() &&
+                    !captureProgress,
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 12.dp),
+            ) {
+                SmallFloatingActionButton(
+                    onClick = {
+                        stickyFollowBottom = true
+                        scope.launch {
+                            state.animateScrollToItem(conversation.messageNodes.size + 5)
+                        }
+                    },
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.ArrowDown01,
+                        contentDescription = "回到底部",
+                    )
+                }
+            }
 
             // Suggestion
             if (conversation.chatSuggestions.isNotEmpty() && !captureProgress) {

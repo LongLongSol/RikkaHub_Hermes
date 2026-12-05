@@ -3,15 +3,19 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
@@ -46,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -67,6 +72,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
@@ -79,6 +85,9 @@ import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
+import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
+import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -90,8 +99,9 @@ import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
-import me.rerere.rikkahub.ui.pages.hermes.HermesSessionsPage
+import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
+import me.rerere.rikkahub.ui.components.ai.HermesSessionHeaderStrips
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
@@ -126,13 +136,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
 
-    val isNewChat = conversation.messageNodes.isEmpty() && text == null && files.isEmpty() && nodeId == null
-    val hermes = currentChatModel?.findProvider(setting.providers) as? ProviderSetting.Hermes
-    if (hermes != null && isNewChat) {
-        HermesSessionsPage(hermes)
-        return
-    }
-
     // 新会话发出第一条消息前，跟随抽屉当前选中的文件夹（#2133）
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
@@ -151,11 +154,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
     }
 
-    // Clear input focus so popup transitions cannot reopen the keyboard.
+    // Clear input focus so popup transitions cannot reopen the keyboard; refresh Hermes drawer sessions on open.
     LaunchedEffect(drawerState.isOpen) {
         if (drawerState.isOpen) {
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
+            drawerVm.refreshHermes()
         }
     }
 
@@ -286,22 +290,45 @@ private fun ChatPageContent(
     onClearAllErrors: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val toaster = LocalToaster.current
+    val filesManager: FilesManager = koinInject()
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
+    val hermesTarget by vm.hermesTarget.collectAsStateWithLifecycle()
+    val hermesConnectionState by vm.hermesConnectionState.collectAsStateWithLifecycle()
+    val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
+    val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
+    val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
+    val hermesError by vm.hermesError.collectAsStateWithLifecycle()
+
+    val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
+    val isHermes = currentProvider is ProviderSetting.Hermes
+    val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
+    var attachmentError by remember { mutableStateOf<String?>(null) }
+    var importingAttachments by remember { mutableStateOf(false) }
+    var dictationStatus by remember { mutableStateOf<String?>(null) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
         setting = setting,
-        onAttachmentAdded = { showFilesSheet = false },
+        onAttachmentAdded = {
+            attachmentError = null
+            showFilesSheet = false
+        },
+        importAttachment = if (isHermes) {
+            { uri, image -> importHermesAttachment(context, filesManager, uri, image) }
+        } else {
+            null
+        },
+        onAttachmentError = { err -> attachmentError = err.hermesAttachmentMessage() },
+        onImporting = { importingAttachments = it },
     )
-    val currentProvider = currentChatModel?.findProvider(setting.providers)
-    val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
     val completionProviders = remember(assistant.workspaceId, conversation.workspaceCwd, workspaceRepository) {
         assistant.workspaceId?.let { workspaceId ->
@@ -340,38 +367,44 @@ private fun ChatPageContent(
         AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
         Scaffold(
             topBar = {
-                TopBar(
-                    settings = setting,
-                    assistant = assistant,
-                    chatModel = currentChatModel,
-                    conversation = conversation,
-                    bigScreen = bigScreen,
-                    drawerState = drawerState,
-                    hazeState = hazeState,
-                    showCapsuleBackground = listScrolledUnderTopBar,
-                    onNewChat = {
-                        if (currentProvider is ProviderSetting.Hermes) {
-                            navController.navigate(Screen.HermesSessions(currentProvider.id.toString()))
-                        } else {
+                Column {
+                    TopBar(
+                        settings = setting,
+                        assistant = assistant,
+                        chatModel = currentChatModel,
+                        conversation = conversation,
+                        bigScreen = bigScreen,
+                        drawerState = drawerState,
+                        hazeState = hazeState,
+                        showCapsuleBackground = listScrolledUnderTopBar,
+                        onNewChat = {
                             navigateToChatPage(navController)
+                        },
+                        onShowOverview = {
+                            selectionState.selecting = false
+                            previewMode = true
+                        },
+                        onExport = {
+                            // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
+                            previewMode = false
+                            selectionState.start(conversation.messageNodes.map { it.id })
+                        },
+                        onDelete = {
+                            showDeleteConfirm = true
+                        },
+                        onUpdateTitle = {
+                            vm.updateTitle(it)
                         }
-                    },
-                    onShowOverview = {
-                        selectionState.selecting = false
-                        previewMode = true
-                    },
-                    onExport = {
-                        // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                        previewMode = false
-                        selectionState.start(conversation.messageNodes.map { it.id })
-                    },
-                    onDelete = {
-                        showDeleteConfirm = true
-                    },
-                    onUpdateTitle = {
-                        vm.updateTitle(it)
+                    )
+                    if (isHermes) {
+                        HermesSessionHeaderStrips(
+                            connectionState = hermesConnectionState,
+                            metrics = hermesSessionMetrics,
+                            todoState = hermesTodoState,
+                            onRetryConnect = vm::retryHermesConnect,
+                        )
                     }
-                )
+                }
             },
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
@@ -387,10 +420,65 @@ private fun ChatPageContent(
                 }
                 ChatInput(
                     aboveInput = {
-                        if (currentProvider is ProviderSetting.Hermes) {
-                            HermesRequestPanel(currentProvider, conversation.id.toString())
+                        if (isHermes) {
+                            val hermesProvider = currentProvider
+                            dictationStatus?.let { status ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = status,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(
+                                            onClick = { dictationStatus = null },
+                                            modifier = Modifier.size(24.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = HugeIcons.Cancel01,
+                                                contentDescription = "关闭语音提示",
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val bannerError = attachmentError ?: hermesError?.message
+                            if (!bannerError.isNullOrBlank()) {
+                                HermesErrorBanner(
+                                    rawMessage = bannerError,
+                                    onRetry = if (attachmentError == null) vm::retryHermesConnect else null,
+                                    onOpenSettings = {
+                                        navController.navigate(
+                                            Screen.SettingProviderDetail(hermesProvider.id.toString()),
+                                        )
+                                    },
+                                    onDismiss = {
+                                        if (attachmentError != null) {
+                                            attachmentError = null
+                                        } else {
+                                            vm.clearHermesError()
+                                        }
+                                    },
+                                )
+                            }
+                            HermesRequestPanel(hermesProvider, conversation.id.toString())
                         }
                     },
+                    hermesDictationEnabled = isHermes,
+                    sendBlocked = importingAttachments,
+                    onHermesDictationStatus = { dictationStatus = it },
                     onStartVoiceMode = onStartVoiceMode,
                     voiceState = voiceState,
                     onStopVoiceMode = vm.voiceSession::stop,
@@ -517,6 +605,10 @@ private fun ChatPageContent(
                 onConversationSystemPromptChange = { newPrompt ->
                     vm.updateConversationSystemPrompt(newPrompt)
                 },
+                isHermes = isHermes,
+                hermesHistoryState = hermesHistoryState,
+                chatListInitialized = vm.chatListInitialized,
+                onLoadOlderMessages = vm::loadOlderHermesMessages,
             )
         }
 
@@ -528,8 +620,10 @@ private fun ChatPageContent(
             onConfirm = {
                 showDeleteConfirm = false
                 scope.launch {
-                    vm.deleteConversation(conversation).join()
-                    navigateToChatPage(navController)
+                    val deleted = vm.deleteConversationAndCheck(conversation)
+                    if (deleted) {
+                        navigateToChatPage(navController)
+                    }
                 }
             },
             onDismiss = { showDeleteConfirm = false },
@@ -670,7 +764,7 @@ private fun TopBar(
             val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
             Surface(
                 onClick = {
-                    if (conversation.messageNodes.isNotEmpty()) {
+                    if (conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank()) {
                         titleState.open(conversation.title)
                     } else {
                         toaster.show(editTitleWarning, type = ToastType.Warning)
@@ -715,7 +809,7 @@ private fun TopBar(
                     Icon(HugeIcons.MessageAdd01, "New Message")
                 }
                 ChatPageMenu(
-                    enabled = conversation.messageNodes.isNotEmpty(),
+                    enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
                     onShowOverview = onShowOverview,
                     onExport = onExport,
                     onDelete = onDelete,

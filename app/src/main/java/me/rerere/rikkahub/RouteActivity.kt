@@ -134,8 +134,6 @@ import me.rerere.rikkahub.ui.pages.setting.SettingSearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingMediaPage
 import me.rerere.rikkahub.ui.pages.setting.SettingMediaProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
-import me.rerere.ai.provider.ProviderSetting
-import me.rerere.rikkahub.ui.pages.hermes.HermesSessionsPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.quickstart.QuickStartPage
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
@@ -370,15 +368,8 @@ class RouteActivity : ComponentActivity() {
                                 metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
                                     + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
                             ) { key ->
-                                val hermesHome = if (key.home && !settings.init) {
-                                    settings.getCurrentChatModel()?.findProvider(settings.providers) as? ProviderSetting.Hermes
-                                } else {
-                                    null
-                                }
-                                when {
-                                    key.home && settings.init -> Unit
-                                    hermesHome != null -> HermesSessionsPage(hermesHome)
-                                    else -> ChatPage(
+                                if (!(key.home && settings.init)) {
+                                    ChatPage(
                                         id = Uuid.parse(key.id),
                                         text = key.text,
                                         files = key.files.map { it.toUri() },
@@ -563,14 +554,6 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingWeb> {
                                 SettingWebPage()
-                            }
-
-                            entry<Screen.HermesSessions> { key ->
-                                val provider = settings.providers.filterIsInstance<ProviderSetting.Hermes>()
-                                    .firstOrNull { it.id.toString() == key.providerId }
-                                if (provider != null) {
-                                    HermesSessionsPage(provider, onExit = { backStack.removeLastOrNull() })
-                                }
                             }
 
                             entry<Screen.Debug> {
@@ -822,9 +805,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingWeb : Screen
-
-    @Serializable
-    data class HermesSessions(val providerId: String) : Screen
 
     @Serializable
     data object Debug : Screen

@@ -1,4 +1,4 @@
-package me.rerere.rikkahub.ui.pages.hermes
+package me.rerere.rikkahub.data.hermes
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -68,7 +68,7 @@ private data class ResolvedImageFormat(
     val needsJpegTranscode: Boolean,
 )
 
-internal suspend fun importHermesAttachment(
+suspend fun importHermesAttachment(
     context: Context,
     files: FilesManager,
     uri: Uri,
@@ -106,7 +106,7 @@ internal suspend fun importHermesAttachment(
     }
 }
 
-internal fun UIMessagePart.hermesAttachment(): HermesAttachment = when (this) {
+fun UIMessagePart.hermesAttachment(): HermesAttachment = when (this) {
     is UIMessagePart.Image -> {
         val file = url.toUri().toFile()
         val ext = file.name.fileExtensionOrNull()
@@ -302,7 +302,7 @@ private fun InputStream.readAttachmentInto(output: ByteArrayOutputStream, label:
     return output.toByteArray()
 }
 
-internal fun Exception.hermesAttachmentMessage(): String = when ((this as? HermesRpcException)?.code) {
+fun Exception.hermesAttachmentMessage(): String = when ((this as? HermesRpcException)?.code) {
     4015L -> "附件内容或文件名缺失，请重新选择。"
     4016L -> "此图片格式不受支持，请选择 PNG、JPEG、GIF、WebP 或 BMP。"
     4017L -> "图片内容为空或无法解码，请重新选择。"

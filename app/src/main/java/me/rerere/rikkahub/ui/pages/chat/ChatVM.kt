@@ -32,6 +32,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
+import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
@@ -42,6 +45,10 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.hermes.HermesHistoryState
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesTarget
+import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.ChatDraft
@@ -81,6 +88,7 @@ class ChatVM(
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
     private val appScope: AppScope,
+    private val hermesSessionHub: HermesSessionHub,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
@@ -93,6 +101,22 @@ class ChatVM(
     private val draftRestored = CompletableDeferred<Boolean>()
     private var savedDraft = ChatDraft()
     private var incomingContentHandled = false
+    private var hermesAttached = false
+
+    val hermesConnectionState: StateFlow<HermesConnectionState> =
+        hermesSessionHub.observeConnectionState(_conversationId)
+
+    val hermesSessionMetrics: StateFlow<HermesSessionMetrics?> =
+        hermesSessionHub.observeSessionMetrics(_conversationId)
+
+    val hermesTodoState: StateFlow<HermesTodoState?> =
+        hermesSessionHub.observeTodoState(_conversationId)
+
+    val hermesHistoryState: StateFlow<HermesHistoryState> =
+        hermesSessionHub.observeHistoryState(_conversationId)
+
+    val hermesError: StateFlow<Throwable?> =
+        hermesSessionHub.observeError(_conversationId)
 
     val voiceSession = VoiceSessionController(viewModelScope, context::getString) {
         chatService.enqueueVoiceMessage(_conversationId, it)
@@ -122,6 +146,17 @@ class ChatVM(
         chatService.initializeConversation(_conversationId)
         draftRestored.complete(restoreDraft())
         launch {
+            hermesTarget.collect { target ->
+                if (target != null) {
+                    hermesAttached = true
+                    hermesSessionHub.attach(_conversationId, target)
+                } else if (hermesAttached) {
+                    hermesAttached = false
+                    hermesSessionHub.detach(_conversationId)
+                }
+            }
+        }
+        launch {
             chatService.conversationDeletedFlow.collect { id ->
                 if (id != _conversationId) return@collect
                 // 草稿文件和附件已经随会话删掉了，这里只清内存
@@ -148,6 +183,10 @@ class ChatVM(
     override fun onCleared() {
         voiceSession.stop()
         flushDraft()
+        if (hermesAttached) {
+            hermesAttached = false
+            hermesSessionHub.detach(_conversationId)
+        }
         super.onCleared()
         // 移除对话引用
         chatService.removeConversationReference(_conversationId)
@@ -243,6 +282,18 @@ class ChatVM(
     val currentChatModel: StateFlow<Model?> = combine(settings, configuredConversation) { settings, conversation ->
         settings.getChatModelOf(conversation)
     }.stateIn(viewModelScope, SharingStarted.Lazily, settings.value.getChatModelOf(conversation.value))
+
+    // 当前会话对应的 Hermes 目标（非 Hermes 会话为 null）
+    val hermesTarget: StateFlow<HermesTarget?> = combine(settings, configuredConversation) { settings, conversation ->
+        settings.resolveHermesTarget(conversation)
+    }.distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, settings.value.resolveHermesTarget(conversation.value))
+
+    fun loadOlderHermesMessages() = hermesSessionHub.loadOlderMessages(_conversationId)
+
+    fun retryHermesConnect() = hermesSessionHub.retryConnect(_conversationId)
+
+    fun clearHermesError() = hermesSessionHub.clearError(_conversationId)
 
     // 错误状态
     val errors: StateFlow<List<ChatError>> = chatService.errors
@@ -434,6 +485,9 @@ class ChatVM(
         viewModelScope.launch {
             chatService.deleteConversation(conversation.id)
         }
+
+    suspend fun deleteConversationAndCheck(conversation: Conversation): Boolean =
+        chatService.deleteConversation(conversation.id)
 
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {

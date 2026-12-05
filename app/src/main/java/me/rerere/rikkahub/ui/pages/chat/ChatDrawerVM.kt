@@ -27,6 +27,8 @@ import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -45,6 +47,7 @@ class ChatDrawerVM(
     private val folderRepo: FolderRepository,
     private val chatService: ChatService,
     private val memoryConsolidationScheduler: MemoryConsolidationScheduler,
+    private val hermesSessionHub: HermesSessionHub,
     private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
@@ -116,17 +119,43 @@ class ChatDrawerVM(
             }
             .cachedIn(viewModelScope)
 
+    val hermesSyncing: StateFlow<Boolean> = hermesSessionHub.syncing
+    val hermesSyncError: StateFlow<String?> = hermesSessionHub.syncError
+
+    val isCurrentAssistantHermes: StateFlow<Boolean> = settingsStore.settingsFlow
+        .map { settings -> settings.resolveHermesTarget(settings.getCurrentAssistant()) != null }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     val scrollIndex: Int get() = savedStateHandle["scrollIndex"] ?: 0
     val scrollOffset: Int get() = savedStateHandle["scrollOffset"] ?: 0
 
     init {
-        // 助手切换时重置文件夹筛选，回到「聊天」视图，
-        // 避免继续显示上一个助手文件夹内的会话（文件夹是助手内分组）
         viewModelScope.launch {
-            assistantIdFlow.collect {
+            hermesSessionHub.syncProfilesAndSessions()
+        }
+        // 助手切换时重置文件夹筛选并同步目标 Hermes profile 的会话历史
+        viewModelScope.launch {
+            assistantIdFlow.collect { assistantId ->
                 _selectedFolderId.value = null
+                hermesSessionHub.syncSessionsForAssistant(assistantId)
             }
         }
+    }
+
+    fun refreshHermes(includeProfiles: Boolean = false) {
+        viewModelScope.launch {
+            if (includeProfiles) {
+                hermesSessionHub.syncProfilesAndSessions()
+            } else {
+                val assistantId = assistantIdFlow.first()
+                hermesSessionHub.syncSessionsForAssistant(assistantId)
+            }
+        }
+    }
+
+    fun dismissHermesSyncError() {
+        hermesSessionHub.clearSyncError()
     }
 
     fun saveScrollPosition(index: Int, offset: Int) {

@@ -215,146 +215,149 @@ internal fun FilesPicker(
                     }
                 )
 
-                // 分段列表：各项按显示条件依次占位，首尾项才有大圆角
-                val showWorkspace = workspaces.isNotEmpty()
-                val showMcp = settings.mcpServers.isNotEmpty()
-                // 限制了上下文消息数就是滚动上下文，旧消息会自动移出，不需要压缩
-                val showCompress = assistant.contextMessageLimit <= 0
-                val itemCount = 2 + listOf(showWorkspace, showWorkspace && showCwd, showMcp, showCompress).count { it }
-                var itemIndex = 0
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-                ) {
-                    SearchPickerListItem(
-                        enableSearch = assistant.enableWebSearch,
-                        settings = settings,
-                        model = chatModel,
-                        shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
-                        onClick = { page = FilesPickerPage.SEARCH },
-                    )
-
-                    if (showWorkspace) {
-                        WorkspacePickerListItem(
-                            assistant = assistant,
-                            workspaces = workspaces,
+                // Hermes 的工具、搜索、工作区、记忆与压缩均在服务端运行，客户端只保留附件与语音入口。
+                if (provider !is ProviderSetting.Hermes) {
+                    // 分段列表：各项按显示条件依次占位，首尾项才有大圆角
+                    val showWorkspace = workspaces.isNotEmpty()
+                    val showMcp = settings.mcpServers.isNotEmpty()
+                    // 限制了上下文消息数就是滚动上下文，旧消息会自动移出，不需要压缩
+                    val showCompress = assistant.contextMessageLimit <= 0
+                    val itemCount = 2 + listOf(showWorkspace, showWorkspace && showCwd, showMcp, showCompress).count { it }
+                    var itemIndex = 0
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                    ) {
+                        SearchPickerListItem(
+                            enableSearch = assistant.enableWebSearch,
+                            settings = settings,
+                            model = chatModel,
                             shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
-                            onUpdateAssistant = onUpdateAssistant,
-                            onNavigateToDetail = { id ->
-                                onDismiss()
-                                navController.navigate(Screen.WorkspaceDetail(id))
-                            },
-                            onNavigateToTerminal = { id ->
-                                onDismiss()
-                                navController.navigate(Screen.WorkspaceTerminal(id))
-                            },
-                            onNavigateToManage = {
-                                onDismiss()
-                                navController.navigate(Screen.Workspaces)
-                            },
+                            onClick = { page = FilesPickerPage.SEARCH },
                         )
 
-                        // Workspace CWD
-                        if (showCwd) {
-                            SegmentedListItem(
-                                onClick = { showCwdSheet = true },
+                        if (showWorkspace) {
+                            WorkspacePickerListItem(
+                                assistant = assistant,
+                                workspaces = workspaces,
                                 shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
-                                leadingContent = {
-                                    Icon(
-                                        imageVector = HugeIcons.Folder01,
-                                        contentDescription = stringResource(R.string.workspace_cwd_select_directory),
+                                onUpdateAssistant = onUpdateAssistant,
+                                onNavigateToDetail = { id ->
+                                    onDismiss()
+                                    navController.navigate(Screen.WorkspaceDetail(id))
+                                },
+                                onNavigateToTerminal = { id ->
+                                    onDismiss()
+                                    navController.navigate(Screen.WorkspaceTerminal(id))
+                                },
+                                onNavigateToManage = {
+                                    onDismiss()
+                                    navController.navigate(Screen.Workspaces)
+                                },
+                            )
+
+                            // Workspace CWD
+                            if (showCwd) {
+                                SegmentedListItem(
+                                    onClick = { showCwdSheet = true },
+                                    shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                                    leadingContent = {
+                                        Icon(
+                                            imageVector = HugeIcons.Folder01,
+                                            contentDescription = stringResource(R.string.workspace_cwd_select_directory),
+                                        )
+                                    },
+                                    trailingContent = {
+                                        Icon(HugeIcons.ArrowRight01, contentDescription = null)
+                                    },
+                                ) {
+                                    Text(
+                                        text = conversation.workspaceCwd ?: boundWorkspace?.workspaceDir().orEmpty(),
+                                        // 路径的末尾更有辨识度，放不下时省略开头
+                                        maxLines = 1,
+                                        overflow = TextOverflow.StartEllipsis,
                                     )
-                                },
-                                trailingContent = {
-                                    Icon(HugeIcons.ArrowRight01, contentDescription = null)
-                                },
-                            ) {
-                                Text(
-                                    text = conversation.workspaceCwd ?: boundWorkspace?.workspaceDir().orEmpty(),
-                                    // 路径的末尾更有辨识度，放不下时省略开头
-                                    maxLines = 1,
-                                    overflow = TextOverflow.StartEllipsis,
-                                )
+                                }
                             }
                         }
-                    }
 
-                    if (showMcp) {
-                        McpPickerListItem(
-                            assistant = assistant,
-                            servers = settings.mcpServers,
-                            mcpManager = mcpManager,
-                            shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
-                            onClick = { page = FilesPickerPage.MCP },
-                        )
-                    }
-
-                    // Extensions (Quick Messages + Prompt Injections + Skills)
-                    val activeCount =
-                        assistant.quickMessageIds.size +
-                            assistant.modeInjectionIds.size +
-                            assistant.lorebookIds.size +
-                            assistant.enabledSkills.size
-                    SegmentedListItem(
-                        onClick = { page = FilesPickerPage.EXTENSIONS },
-                        shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
-                        leadingContent = {
-                            Icon(
-                                imageVector = HugeIcons.Package,
-                                contentDescription = null,
+                        if (showMcp) {
+                            McpPickerListItem(
+                                assistant = assistant,
+                                servers = settings.mcpServers,
+                                mcpManager = mcpManager,
+                                shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                                onClick = { page = FilesPickerPage.MCP },
                             )
-                        },
-                        trailingContent = {
-                            if (activeCount > 0) {
-                                CountBadge(count = activeCount)
-                            }
-                        },
-                    ) {
-                        Text(stringResource(R.string.assistant_page_tab_extensions))
-                    }
+                        }
 
-                    // Compress History Button
-                    if (showCompress) {
+                        // Extensions (Quick Messages + Prompt Injections + Skills)
+                        val activeCount =
+                            assistant.quickMessageIds.size +
+                                assistant.modeInjectionIds.size +
+                                assistant.lorebookIds.size +
+                                assistant.enabledSkills.size
                         SegmentedListItem(
-                            onClick = { onShowCompressDialogChange(true) },
+                            onClick = { page = FilesPickerPage.EXTENSIONS },
                             shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
                             leadingContent = {
                                 Icon(
-                                    imageVector = HugeIcons.Package01,
+                                    imageVector = HugeIcons.Package,
                                     contentDescription = null,
                                 )
                             },
                             trailingContent = {
-                                val contextTokens = remember(conversation.messageNodes) {
-                                    conversation.lastContextTokens()
-                                }
-                                val contextLength = chatModel?.contextLength?.takeIf { it > 0 }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        if (conversation.messageNodes.isNotEmpty()) {
-                                            Text(
-                                                text = stringResource(R.string.chat_page_message_count, conversation.messageNodes.size),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                        if (contextTokens != null && contextLength != null) {
-                                            Text(
-                                                text = "${contextTokens.formatNumber()} / ${contextLength.formatNumber()}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                    if (contextTokens != null && contextLength != null) {
-                                        ContextUsageRing(fraction = contextTokens.toFloat() / contextLength)
-                                    }
+                                if (activeCount > 0) {
+                                    CountBadge(count = activeCount)
                                 }
                             },
                         ) {
-                            Text(stringResource(R.string.chat_page_compress_context))
+                            Text(stringResource(R.string.assistant_page_tab_extensions))
+                        }
+
+                        // Compress History Button
+                        if (showCompress) {
+                            SegmentedListItem(
+                                onClick = { onShowCompressDialogChange(true) },
+                                shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                                leadingContent = {
+                                    Icon(
+                                        imageVector = HugeIcons.Package01,
+                                        contentDescription = null,
+                                    )
+                                },
+                                trailingContent = {
+                                    val contextTokens = remember(conversation.messageNodes) {
+                                        conversation.lastContextTokens()
+                                    }
+                                    val contextLength = chatModel?.contextLength?.takeIf { it > 0 }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            if (conversation.messageNodes.isNotEmpty()) {
+                                                Text(
+                                                    text = stringResource(R.string.chat_page_message_count, conversation.messageNodes.size),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (contextTokens != null && contextLength != null) {
+                                                Text(
+                                                    text = "${contextTokens.formatNumber()} / ${contextLength.formatNumber()}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        if (contextTokens != null && contextLength != null) {
+                                            ContextUsageRing(fraction = contextTokens.toFloat() / contextLength)
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text(stringResource(R.string.chat_page_compress_context))
+                            }
                         }
                     }
                 }

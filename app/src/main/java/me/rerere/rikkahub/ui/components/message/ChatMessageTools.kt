@@ -47,26 +47,18 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import me.rerere.ai.provider.providers.hermes.HermesToolKind
-import me.rerere.ai.provider.providers.hermes.HermesToolMeta
-import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.ComputerTerminal01
-import me.rerere.hugeicons.stroke.File02
-import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.Notification01
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
-import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.message.tools.DefaultToolPreview
+import me.rerere.rikkahub.ui.components.message.tools.ServerToolUIRegistry
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIRegistry
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
@@ -82,94 +74,10 @@ import kotlin.time.DurationUnit
 
 @Composable
 fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool) {
-    if (HermesToolMeta.isSubagent(tool)) {
-        HermesSubagentStep(tool)
-        return
+    val renderer = remember(tool.toolName, tool.metadata) { ServerToolUIRegistry.resolve(tool) }
+    with(renderer) {
+        Render(tool)
     }
-    val loading = !tool.isFinished
-    val failed = tool.status == ServerToolStatus.FAILED
-    val kind = remember(tool.toolName, tool.metadata) { HermesToolMeta.classifyToolKind(tool.toolName, tool.metadata) }
-    val color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
-    var expanded by remember(tool.toolCallId, failed) { mutableStateOf(failed) }
-    val (headline, detail) = remember(tool) { HermesToolMeta.extractHeadline(tool) }
-    val progressText = remember(tool.metadata) {
-        (tool.metadata?.get(HermesToolMeta.KEY_PROGRESS_TEXT) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-    }
-    val durationText = remember(tool.metadata) { HermesToolMeta.formatDuration(tool.metadata) }
-    val inlineDiff = remember(tool.metadata) {
-        (tool.metadata?.get(HermesToolMeta.KEY_INLINE_DIFF) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-    }
-    val badgeText = when {
-        loading && progressText != null -> progressText
-        !loading && durationText != null -> durationText
-        else -> null
-    }
-    val stepIcon = when {
-        failed -> HugeIcons.Cancel01
-        kind == HermesToolKind.TERMINAL -> HugeIcons.ComputerTerminal01
-        kind == HermesToolKind.SEARCH -> HugeIcons.GlobalSearch
-        kind == HermesToolKind.FILE -> HugeIcons.File02
-        kind == HermesToolKind.SKILL -> HugeIcons.Sparkles
-        kind == HermesToolKind.MEMORY -> HugeIcons.Brain02
-        kind == HermesToolKind.APPROVAL -> HugeIcons.Tick01
-        else -> HugeIcons.Tools
-    }
-    ControlledChainOfThoughtStep(
-        expanded = expanded,
-        onExpandedChange = { expanded = it },
-        icon = {
-            if (loading) {
-                DotLoading(size = 10.dp)
-            } else {
-                Icon(
-                    imageVector = stepIcon,
-                    contentDescription = if (failed) "Failed" else "Succeeded",
-                    modifier = Modifier.size(16.dp),
-                    tint = color,
-                )
-            }
-        },
-        label = {
-            Text(
-                text = if (detail.isNullOrBlank()) headline else "$headline · $detail",
-                style = MaterialTheme.typography.titleSmall,
-                color = color,
-                modifier = Modifier.shimmer(isLoading = loading),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
-        extra = badgeText?.let { badge ->
-            {
-                HermesToolBadge(text = badge, isError = failed)
-            }
-        },
-        content = if (tool.input == null && tool.output == null && inlineDiff == null) null else {
-            {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    tool.input?.let { input ->
-                        HermesToolCodeBlock(
-                            label = stringResource(R.string.chat_message_usage_input),
-                            text = remember(input) { formatServerToolValue(input) },
-                        )
-                    }
-                    inlineDiff?.let { diff ->
-                        HermesToolCodeBlock(
-                            label = "变更预览",
-                            text = diff,
-                        )
-                    }
-                    tool.output?.let { output ->
-                        HermesToolCodeBlock(
-                            label = stringResource(R.string.chat_message_tool_call_result),
-                            text = remember(output) { formatServerToolValue(output) },
-                            isError = failed,
-                        )
-                    }
-                }
-            }
-        },
-    )
 }
 
 /** 发给模型的运行时通知，例如后台命令结束；展开后显示发给模型的原文 */

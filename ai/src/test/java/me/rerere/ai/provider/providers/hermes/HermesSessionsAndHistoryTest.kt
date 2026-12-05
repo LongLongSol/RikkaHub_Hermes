@@ -1,0 +1,337 @@
+package me.rerere.ai.provider.providers.hermes
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ServerToolStatus
+import me.rerere.ai.ui.UIMessagePart
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+class HermesSessionsAndHistoryTest {
+
+    @Test
+    fun `isExcludedHermesSession filters cron and automated sources while keeping interactive chats`() {
+        val cronRow = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "20261205_220700_abc123")
+                put("title", "rikkahub-hermes-nightly · Dec 05 22:07")
+                put("source", "cron")
+                put("started_at", 1_764_943_620.0)
+                put("message_count", 4)
+            },
+        )!!
+        assertTrue(isExcludedHermesSession(cronRow))
+
+        val oneshot = HermesSessionSummary("s1", "tmp", "", 1.0, 2, source = "oneshot")
+        val subagent = HermesSessionSummary("s2", "sub", "", 1.0, 2, source = "subagent")
+        val webhook = HermesSessionSummary("s3", "hook", "", 1.0, 2, source = "webhook")
+        val byCronJobId = HermesSessionSummary("s4", "job", "", 1.0, 2, source = "", cronJobId = "job-99")
+        val legacyPrefix = HermesSessionSummary("cron_nightly_1", "nightly", "", 1.0, 2, source = "")
+        assertTrue(isExcludedHermesSession(oneshot))
+        assertTrue(isExcludedHermesSession(subagent))
+        assertTrue(isExcludedHermesSession(webhook))
+        assertTrue(isExcludedHermesSession(byCronJobId))
+        assertTrue(isExcludedHermesSession(legacyPrefix))
+
+        val desktop = HermesSessionSummary("s10", "RikkaHub", "ok", 10.0, 530, lastActive = 20.0, source = "desktop")
+        val gui = HermesSessionSummary("s11", "Mobile", "hi", 10.0, 4, source = "gui")
+        val tui = HermesSessionSummary("s12", "Terminal", "hi", 10.0, 6, source = "tui")
+        val cli = HermesSessionSummary("s13", "CLI", "hi", 10.0, 3, source = "cli")
+        assertFalse(isExcludedHermesSession(desktop))
+        assertFalse(isExcludedHermesSession(gui))
+        assertFalse(isExcludedHermesSession(tui))
+        assertFalse(isExcludedHermesSession(cli))
+        assertEquals(20.0, desktop.effectiveUpdatedAt, 0.001)
+    }
+
+    @Test
+    fun `parseHermesMessagesPage respects order=latest echo guard and computes hasMore`() {
+        val latestFull = parseHermesMessagesPage(
+            fallbackSessionId = "s-1",
+            requestedLimit = 2,
+            requestedOffset = 0,
+            payload = buildJsonObject {
+                put("session_id", "s-1")
+                put("messages", buildJsonArray {
+                    add(buildJsonObject { put("id", 10); put("role", "user"); put("content", "a") })
+                    add(buildJsonObject { put("id", 11); put("role", "assistant"); put("content", "b") })
+                })
+                put("pagination", buildJsonObject {
+                    put("limit", 2)
+                    put("offset", 0)
+                    put("order", "latest")
+                    put("returned", 2)
+                })
+            },
+        )
+        assertTrue(latestFull.orderHonored)
+        assertTrue(latestFull.hasMore)
+
+        val latestTail = parseHermesMessagesPage(
+            fallbackSessionId = "s-1",
+            requestedLimit = 30,
+            requestedOffset = 30,
+            payload = buildJsonObject {
+                put("session_id", "s-1")
+                put("messages", buildJsonArray {
+                    add(buildJsonObject { put("id", 1); put("role", "user"); put("content", "first") })
+                })
+                put("pagination", buildJsonObject {
+                    put("limit", 30)
+                    put("offset", 30)
+                    put("order", "latest")
+                    put("returned", 1)
+                })
+            },
+        )
+        assertTrue(latestTail.orderHonored)
+        assertFalse(latestTail.hasMore)
+
+        val unhonoredOrder = parseHermesMessagesPage(
+            fallbackSessionId = "s-1",
+            requestedLimit = 2,
+            requestedOffset = 0,
+            payload = buildJsonObject {
+                put("session_id", "s-1")
+                put("messages", buildJsonArray {
+                    add(buildJsonObject { put("id", 1); put("role", "user"); put("content", "a") })
+                    add(buildJsonObject { put("id", 2); put("role", "assistant"); put("content", "b") })
+                })
+                put("pagination", buildJsonObject {
+                    put("limit", 2)
+                    put("offset", 0)
+                    put("order", "oldest")
+                    put("returned", 2)
+                })
+            },
+        )
+        assertFalse(unhonoredOrder.orderHonored)
+        assertFalse(unhonoredOrder.hasMore)
+    }
+
+    @Test
+    fun `decodeHermesHistoryRows skips hidden rows, prefers display_content, merges tools, and keeps stable IDs across page prepend`() {
+        val olderRows = listOf(
+            buildJsonObject {
+                put("id", 100)
+                put("role", "user")
+                put("content", "scaffold hidden")
+                put("display_kind", "hidden")
+            },
+            buildJsonObject {
+                put("id", 101)
+                put("role", "user")
+                put("content", "raw carrier")
+                put("display_content", "用户原文")
+                put("timestamp", 1_700_000_001.0)
+            },
+            buildJsonObject {
+                put("id", 102)
+                put("role", "assistant")
+                put("content", "开始检查")
+                put("tool_calls", """[{"id":"tc-1","function":{"name":"terminal","arguments":"{\"command\":\"pwd\"}"}}]""")
+                put("timestamp", 1_700_000_002.0)
+            },
+        )
+        val recentRows = listOf(
+            buildJsonObject {
+                put("id", 103)
+                put("role", "tool")
+                put("tool_call_id", "tc-1")
+                put("tool_name", "terminal")
+                put("content", """{"exit_code":1,"error":"boom"}""")
+                put("display_metadata", buildJsonObject {
+                    put("duration_s", 1.25)
+                    put("inline_diff", "--- a\n+++ b\n+fix")
+                })
+                put("timestamp", 1_700_000_003.0)
+            },
+            buildJsonObject {
+                put("id", 104)
+                put("role", "user")
+                put("content", "最新消息")
+                put("timestamp", 1_700_000_004.0)
+            },
+            buildJsonObject {
+                put("id", 105)
+                put("role", "assistant")
+                put("content", "最新回复")
+                put("timestamp", 1_700_000_005.0)
+            },
+        )
+
+        val page1 = decodeHermesHistoryRows(recentRows, sessionKey = "sess-xyz")
+        val combined = decodeHermesHistoryRows(olderRows + recentRows, sessionKey = "sess-xyz")
+
+        // Hidden row 100 skipped; combined has [user(101), assistant(102+103), user(104), assistant(105)]
+        assertEquals(4, combined.size)
+        assertEquals(MessageRole.USER, combined[0].role)
+        assertEquals("用户原文", combined[0].toText())
+
+        val mergedTool = combined[1].parts.filterIsInstance<UIMessagePart.ServerTool>().single()
+        assertEquals("tc-1", mergedTool.toolCallId)
+        assertEquals(ServerToolStatus.FAILED, mergedTool.status)
+        assertEquals("--- a\n+++ b\n+fix", (mergedTool.metadata?.get(HermesToolMeta.KEY_INLINE_DIFF) as? JsonPrimitive)?.content)
+
+        // Trailing messages keep identical deterministic IDs after older page prepend!
+        assertEquals(page1[1].id, combined[2].id)
+        assertEquals(page1[2].id, combined[3].id)
+    }
+
+    @Test
+    fun `HermesGateway deferInitialHistory omits bulk messages on resume and signals REST tail refresh on truncated`() = runBlocking {
+        val sentFrames = CopyOnWriteArrayList<JsonObject>()
+        val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "fake-ws").apply { isDaemon = true } }
+        var capturedListener: WebSocketListener? = null
+        val fakeSocket = object : WebSocket {
+            override fun request(): Request = Request.Builder().url("http://localhost/api/ws").build()
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean {
+                val frame = Json.parseToJsonElement(text) as JsonObject
+                sentFrames.add(frame)
+                val id = (frame["id"] as? JsonPrimitive)?.content?.toLongOrNull() ?: return true
+                val method = (frame["method"] as? JsonPrimitive)?.content ?: return true
+                val reply = when (method) {
+                    "session.resume" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject {
+                            put("session_id", "rt-1")
+                            put("stored_session_id", "stored-big")
+                            put("message_count", 892)
+                            put("messages", buildJsonArray {})
+                            put("hydrating", true)
+                            put("running", false)
+                            put("info", buildJsonObject {
+                                put("model", "claude-opus-4-6")
+                                put("context_used", 40_000)
+                                put("context_max", 200_000)
+                            })
+                            put("todo_state", buildJsonObject {
+                                put("revision", 2)
+                                put("todos", buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("id", "t1")
+                                        put("content", "重构原生入口")
+                                        put("status", "in_progress")
+                                    })
+                                })
+                            })
+                        })
+                    }
+                    "session.events.since" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject {
+                            put("events", buildJsonArray {})
+                            put("latest_seq", 500)
+                            put("truncated", true)
+                        })
+                    }
+                    "approval.pending" -> buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", id)
+                        put("result", buildJsonObject { put("approvals", buildJsonArray {}) })
+                    }
+                    else -> null
+                }
+                if (reply != null) {
+                    val ws = this
+                    executor.execute { capturedListener?.onMessage(ws, reply.toString()) }
+                }
+                return true
+            }
+            override fun send(bytes: ByteString): Boolean = true
+            override fun close(code: Int, reason: String?): Boolean = true
+            override fun cancel() = Unit
+        }
+        val fakeTicketFactory: Call.Factory = OkHttpClient.Builder()
+            .addInterceptor { chain -> ticketResponse(chain.request()) }
+            .build()
+        val fakeWsFactory = WebSocket.Factory { _, listener ->
+            capturedListener = listener
+            val ready = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "event")
+                put("params", buildJsonObject {
+                    put("type", "gateway.ready")
+                    put("payload", buildJsonObject { put("session_authority", true) })
+                })
+            }
+            executor.execute { listener.onMessage(fakeSocket, ready.toString()) }
+            fakeSocket
+        }
+
+        val snapshots = CopyOnWriteArrayList<HermesTranscriptSnapshot>()
+        val gateway = HermesGateway(
+            baseUrl = "http://localhost:9119",
+            token = "tok",
+            conversationId = "conv-uuid-1",
+            initialStoredId = "stored-big",
+            ticketCallFactory = fakeTicketFactory,
+            webSocketFactory = fakeWsFactory,
+            deferInitialHistory = true,
+            saveSessionId = {},
+        )
+        val collector = launch {
+            gateway.collectResumedTurns(onTranscriptSnapshot = { snapshots.add(it) }) {}
+        }
+        try {
+            withTimeout(5_000L) {
+                gateway.ensureConnected()
+                while (snapshots.isEmpty()) delay(20)
+            }
+            val resumeFrames = sentFrames.filter { (it["method"] as? JsonPrimitive)?.content == "session.resume" }
+            assertEquals("deferInitialHistory must NOT send a second full session.resume on truncated", 1, resumeFrames.size)
+            val resumeParams = resumeFrames.single()["params"] as JsonObject
+            assertEquals("true", resumeParams["omit_messages"].toString())
+            assertEquals("true", resumeParams["defer_history"].toString())
+
+            val snap = snapshots.first()
+            assertTrue(snap.deferredHistory)
+            assertEquals(892, snap.totalMessageCount)
+            assertTrue(snap.requiresTailRefresh)
+
+            assertEquals("claude-opus-4-6", gateway.sessionMetrics.value?.model)
+            assertNotNull(gateway.todoState.value)
+            assertEquals(1, gateway.todoState.value?.items?.size)
+        } finally {
+            collector.cancel()
+            gateway.close()
+            executor.shutdownNow()
+        }
+    }
+
+    private fun ticketResponse(req: Request): Response = Response.Builder()
+        .request(req)
+        .protocol(Protocol.HTTP_1_1)
+        .code(200)
+        .message("OK")
+        .body("""{"ticket":"t-1"}""".toResponseBody("application/json".toMediaType()))
+        .build()
+}
