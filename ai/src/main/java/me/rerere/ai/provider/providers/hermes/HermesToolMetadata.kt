@@ -96,7 +96,7 @@ object HermesToolMeta {
         HermesToolKind.fromWire(metadata?.string(KEY_KIND))?.let { return it }
         val normalized = toolName.trim().lowercase()
         return when {
-            normalized == "审批" || normalized == "澄清" -> HermesToolKind.APPROVAL
+            normalized == "审批" || normalized == "澄清" || normalized == "提问" -> HermesToolKind.APPROVAL
             normalized == "delegate_task" || normalized == "subagent" || normalized == "子 agent" ||
                 normalized.startsWith("subagent") -> HermesToolKind.SUBAGENT
             normalized == "skill_view" || normalized == "skills_list" || normalized == "skill_manage" ||

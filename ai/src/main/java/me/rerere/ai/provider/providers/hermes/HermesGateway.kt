@@ -87,8 +87,23 @@ class HermesAsk internal constructor(
     val conversationId: String,
     val connectionKey: String,
     private val respond: suspend (HermesAsk, JsonObject) -> HermesAnswerResult,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val expiresAtEpochMs: Long? = null,
+    val expired: Boolean = false,
+    val expiredAnswers: JsonObject? = null,
+    private val onDismissExpired: (() -> Unit)? = null,
 ) {
     val isApproval: Boolean get() = method == "approval"
+
+    fun isExpiredAt(nowEpochMs: Long = System.currentTimeMillis()): Boolean =
+        expired || (expiresAtEpochMs != null && nowEpochMs >= expiresAtEpochMs)
+
+    fun remainingMsAt(nowEpochMs: Long = System.currentTimeMillis()): Long? =
+        expiresAtEpochMs?.let { (it - nowEpochMs).coerceAtLeast(0L) }
+
+    fun dismissExpired() {
+        onDismissExpired?.invoke()
+    }
 
     val description: String
         get() {
@@ -112,6 +127,23 @@ class HermesAsk internal constructor(
         }
 
     suspend fun answer(result: JsonObject): HermesAnswerResult = respond(this, result)
+
+    internal fun asExpired(
+        answers: JsonObject?,
+        onDismiss: () -> Unit,
+    ): HermesAsk = HermesAsk(
+        id = id,
+        method = method,
+        params = params,
+        conversationId = conversationId,
+        connectionKey = connectionKey,
+        respond = { _, _ -> HermesAnswerResult.Cancelled("提问已过期，已标记为未回答") },
+        createdAtEpochMs = createdAtEpochMs,
+        expiresAtEpochMs = expiresAtEpochMs,
+        expired = true,
+        expiredAnswers = answers,
+        onDismissExpired = onDismiss,
+    )
 }
 
 internal fun JsonObject.string(key: String): String? =
@@ -130,6 +162,7 @@ class HermesGateway internal constructor(
     private val connectTimeoutMs: Long = DEFAULT_CONNECT_TIMEOUT_MS,
     private val interruptTimeoutMs: Long = DEFAULT_INTERRUPT_TIMEOUT_MS,
     private val answerAckTimeoutMs: Long = DEFAULT_ANSWER_ACK_TIMEOUT_MS,
+    private val clarifyTimeoutMs: Long = DEFAULT_CLARIFY_TIMEOUT_MS,
     private val retryBaseDelayMs: Long = DEFAULT_RETRY_BASE_DELAY_MS,
     initialReplayState: HermesReplayState = HermesReplayState(),
     private val saveReplayState: (HermesReplayState) -> Unit = {},
@@ -184,6 +217,7 @@ class HermesGateway internal constructor(
         internal const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
         private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
         private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
+        const val DEFAULT_CLARIFY_TIMEOUT_MS = 3 * 60 * 1000L
         private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
         private const val DEFAULT_WS_PING_INTERVAL_MS = 25_000L
         private const val MAX_RETRY_BACKOFF_MS = 15_000L
@@ -768,11 +802,34 @@ class HermesGateway internal constructor(
                 existing.turn?.startRequest(existing)
                 return
             }
-            val ask = HermesAsk(id, method, params, conversationId, connectionKey, ::answer)
+            val now = System.currentTimeMillis()
+            val expiresAt = if (method == "clarify") {
+                val effectiveTimeoutMs = resolveClarifyTimeoutMs(params, clarifyTimeoutMs)
+                now + effectiveTimeoutMs
+            } else {
+                null
+            }
+            val ask = HermesAsk(
+                id = id,
+                method = method,
+                params = params,
+                conversationId = conversationId,
+                connectionKey = connectionKey,
+                respond = ::answer,
+                createdAtEpochMs = now,
+                expiresAtEpochMs = expiresAt,
+            )
             val request = RequestState(ask, viaRpc, turn, candidateIds)
             requests[id] = request
             request.turn?.startRequest(request)
             pendingRequests.update { it + (ask.key to ask) }
+            if (expiresAt != null) {
+                val delayMs = (expiresAt - now).coerceAtLeast(0L) + 250L
+                request.expiryJob = watcherScope.launch {
+                    delay(delayMs)
+                    expireClarifyRequest(request, null)
+                }
+            }
         }
 
         private fun findRequest(candidateIds: List<JsonPrimitive>): RequestState? =
@@ -835,12 +892,15 @@ class HermesGateway internal constructor(
                 if (request.ask !== ask) {
                     return@synchronized AnswerStart.Immediate(HermesAnswerResult.Unconfirmed("发送失败"))
                 }
+                if (!ask.isApproval && result.string("outcome") == "timed_out") {
+                    return@synchronized AnswerStart.Immediate(expireClarifyLocked(request, result))
+                }
                 request.attempt?.let { inFlight ->
                     return@synchronized AnswerStart.InFlight(request, inFlight, owner = false)
                 }
                 val choice = result.string("choice")
                 val rpcId = if (request.viaRpc) nextId++ else null
-                val pending = AnswerAttempt(choice, rpcId)
+                val pending = AnswerAttempt(choice, rpcId, result)
                 request.attempt = pending
                 try {
                     if (rpcId == null) {
@@ -947,9 +1007,14 @@ class HermesGateway internal constructor(
                 settlement = settlement,
                 isViaRpc = request.viaRpc,
                 hadLocalAttempt = attempt != null,
+                ask = request.ask,
+                attemptPayload = attempt?.payload,
             )
             recordSettledOutcome(request, display.outcome)
             request.turn?.recordRequest(request, display.summary, failed = display.failed)
+            if (!request.ask.isApproval && settlement.reason == "timeout") {
+                publishExpiredClarifyCard(request.ask, attempt?.payload?.get("answers") as? JsonObject)
+            }
             attempt?.outcome?.complete(display.outcome)
             return display.outcome
         }
@@ -1017,11 +1082,60 @@ class HermesGateway internal constructor(
         }
 
         private fun removeRequest(request: RequestState) {
+            request.expiryJob?.cancel()
+            request.expiryJob = null
             val ask = request.ask
             if (!requests.remove(ask.id, request)) return
             pendingRequests.update { pending ->
                 if (pending[ask.key] === ask) pending - ask.key else pending
             }
+        }
+
+        private fun publishExpiredClarifyCard(ask: HermesAsk, partialAnswers: JsonObject?) {
+            lateinit var expiredAsk: HermesAsk
+            expiredAsk = ask.asExpired(answers = partialAnswers) {
+                pendingRequests.update { pending ->
+                    if (pending[expiredAsk.key] === expiredAsk) pending - expiredAsk.key else pending
+                }
+            }
+            pendingRequests.update { it + (expiredAsk.key to expiredAsk) }
+        }
+
+        private fun clearExpiredCardsForConversation() {
+            pendingRequests.update { pending ->
+                pending.filterValues { !(it.expired && it.connectionKey == connectionKey && it.conversationId == conversationId) }
+            }
+        }
+
+        private fun expireClarifyRequest(request: RequestState, payload: JsonObject?): HermesAnswerResult =
+            synchronized(stateLock) {
+                if (connection !== this) {
+                    return@synchronized HermesAnswerResult.Cancelled("提问已过期，已标记为未回答")
+                }
+                expireClarifyLocked(request, payload)
+            }
+
+        private fun expireClarifyLocked(request: RequestState, payload: JsonObject?): HermesAnswerResult {
+            val ask = request.ask
+            if (requests[ask.id] !== request) {
+                return settledOutcomes[ask.id] ?: HermesAnswerResult.Cancelled("提问已过期，已标记为未回答")
+            }
+            val attempt = request.attempt
+            request.attempt = null
+            request.pendingServerSettlement = null
+            attempt?.rpcId?.let { approvalReplies.remove(it) }
+            removeRequest(request)
+            val timeoutPayload = payload ?: buildJsonObject {
+                put("answers", buildJsonObject {})
+                put("outcome", "timed_out")
+            }
+            runCatching { replyToRequest(ask.id, "result", timeoutPayload) }
+            val outcome = HermesAnswerResult.Cancelled("提问已过期，已标记为未回答")
+            recordSettledOutcome(request, outcome)
+            request.turn?.recordRequest(request, "已过期（未回答）", failed = true)
+            publishExpiredClarifyCard(ask, timeoutPayload["answers"] as? JsonObject)
+            attempt?.outcome?.complete(outcome)
+            return outcome
         }
 
         private fun settleRequest(id: JsonPrimitive, reason: String?, payload: JsonObject? = null) {
@@ -1044,9 +1158,14 @@ class HermesGateway internal constructor(
                 settlement = settlement,
                 isViaRpc = request.viaRpc,
                 hadLocalAttempt = false,
+                ask = request.ask,
+                attemptPayload = null,
             )
             recordSettledOutcome(request, display.outcome)
             request.turn?.recordRequest(request, display.summary, failed = display.failed)
+            if (!request.ask.isApproval && settlement.reason == "timeout") {
+                publishExpiredClarifyCard(request.ask, null)
+            }
         }
 
         private fun handleReply(obj: JsonObject) {
@@ -1726,6 +1845,14 @@ class HermesGateway internal constructor(
                     } ?: return
                     sawLiveEventDuringResume = true
                     active.toolComplete(it)
+                    val completedName = (it.string("name") ?: it.string("tool_name"))?.lowercase()
+                    if (completedName == "clarify") {
+                        val resultObj = it["result"] as? JsonObject
+                        val reason = if (resultObj?.string("outcome") == "timed_out") "timeout" else "resolved"
+                        requests.values.filter { req -> !req.ask.isApproval }.map { req -> req.ask.id }.forEach { reqId ->
+                            settleRequest(reqId, reason, it)
+                        }
+                    }
                 }
 
                 "subagent.spawn_requested", "subagent.start", "subagent.progress", "subagent.tool" -> payload?.let {
@@ -1885,6 +2012,7 @@ class HermesGateway internal constructor(
             if (sessionId == null) throw IOException("会话尚未连接")
             checkAttachmentQueue()
             check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
+            clearExpiredCardsForConversation()
             justFinishedTurn = false
             lastTurnEnded = false
             val current = Turn(requestId = nextId++, submitConnection = this, promptText = text, submitAck = ack)
@@ -1979,6 +2107,7 @@ class HermesGateway internal constructor(
     ) {
         var attempt: AnswerAttempt? = null
         var pendingServerSettlement: ServerSettlement? = null
+        var expiryJob: Job? = null
         private val aliasIds = LinkedHashSet<JsonPrimitive>(initialIds)
 
         fun addAliases(ids: Collection<JsonPrimitive>) {
@@ -1988,7 +2117,7 @@ class HermesGateway internal constructor(
         fun allIds(): List<JsonPrimitive> = aliasIds.toList()
     }
 
-    private class AnswerAttempt(val choice: String?, val rpcId: Long?) {
+    private class AnswerAttempt(val choice: String?, val rpcId: Long?, val payload: JsonObject? = null) {
         val outcome = CompletableDeferred<HermesAnswerResult>()
     }
 
@@ -2196,7 +2325,7 @@ class HermesGateway internal constructor(
             endReasoning()
             events.trySend(StreamChunk.ServerToolStart(
                 id = toolCallId,
-                toolName = if (ask.isApproval) "审批" else "澄清",
+                toolName = if (ask.isApproval) "审批" else "提问",
                 input = ask.description.takeIf { it.isNotBlank() }?.let(::JsonPrimitive),
             ))
             return toolCallId
@@ -2342,18 +2471,48 @@ class HermesGateway internal constructor(
         }
     }
 
+    private fun resolveClarifyTimeoutMs(params: JsonObject, capMs: Long): Long {
+        val fromMs = (params["timeout_ms"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+        val fromSec = (params["timeout_s"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { (it * 1000.0).toLong() }
+        val serverTimeout = fromMs ?: fromSec ?: capMs
+        return minOf(serverTimeout, capMs).coerceAtLeast(1L)
+    }
+
+    private fun clarifyAnswerSummary(payload: JsonObject?): String {
+        val answers = payload?.get("answers") as? JsonObject ?: return "已回答"
+        if (answers.isEmpty()) return "已跳过"
+        val skippedCount = answers.values.count { it == JsonNull }
+        return when {
+            skippedCount == answers.size -> "已跳过"
+            skippedCount > 0 -> "已回答（含跳过）"
+            else -> "已回答"
+        }
+    }
+
     private fun serverSettlementDisplay(
         settlement: ServerSettlement,
         isViaRpc: Boolean,
         hadLocalAttempt: Boolean,
+        ask: HermesAsk? = null,
+        attemptPayload: JsonObject? = null,
     ): SettlementDisplay = when (settlement.reason) {
-        "timeout" -> SettlementDisplay("等待超时", failed = true, HermesAnswerResult.Cancelled("等待超时"))
+        "timeout" -> if (ask != null && !ask.isApproval) {
+            SettlementDisplay("已过期（未回答）", failed = true, HermesAnswerResult.Cancelled("提问已过期，已标记为未回答"))
+        } else {
+            SettlementDisplay("等待超时", failed = true, HermesAnswerResult.Cancelled("等待超时"))
+        }
         "interrupted" -> SettlementDisplay("已中断", failed = true, HermesAnswerResult.Cancelled("已中断"))
         "resolved" -> when {
             !hadLocalAttempt || settlement.handledByOther -> SettlementDisplay(
                 summary = "已在其他客户端处理",
                 failed = false,
                 outcome = HermesAnswerResult.HandledElsewhere,
+            )
+            ask != null && !ask.isApproval -> SettlementDisplay(
+                summary = clarifyAnswerSummary(attemptPayload),
+                failed = false,
+                outcome = HermesAnswerResult.Confirmed,
             )
             !isViaRpc -> SettlementDisplay(
                 summary = "服务器已处理",
@@ -2708,6 +2867,9 @@ class HermesGateway internal constructor(
         }
         jobToCancel?.cancel()
         watcherScope.cancel()
+        pendingRequests.update { pending ->
+            pending.filterValues { !(it.expired && it.connectionKey == connectionKey && it.conversationId == conversationId) }
+        }
     }
 
     private fun finishTurn(text: String?) {

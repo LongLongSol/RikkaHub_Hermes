@@ -13,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -1858,6 +1859,181 @@ class HermesGatewayTest {
         Unit
     }
 
+    @Test
+    fun `clarify request expires after timeout, sends timed_out unanswered payload, and keeps expired card until dismissed`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway(clarifyTimeoutMs = 120L)
+        try {
+            val connecting = async { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("client.capabilities").id, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("session.create").id, buildJsonObject {
+                put("session_id", "rt-clarify-exp")
+                put("stored_session_id", "st-clarify-exp")
+            })
+            connecting.await()
+
+            val chunks = async { gateway.submit("ask me").toList() }
+            val submit = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submit.id, buildJsonObject { put("status", "started") })
+            ws.emitServerRequest("srq-clarify-exp", "clarify", buildJsonObject {
+                put("session_id", "rt-clarify-exp")
+                put("questions", JsonArray(listOf(
+                    buildJsonObject {
+                        put("qid", "q0")
+                        put("question", "请选择部署环境")
+                        put("choices", JsonArray(listOf(JsonPrimitive("开发"), JsonPrimitive("生产"))))
+                    },
+                )))
+            })
+
+            val initialAsk = withTimeout(2_000) {
+                while (true) {
+                    val found = HermesGateway.pending.value.values.firstOrNull { it.id == JsonPrimitive("srq-clarify-exp") }
+                    if (found != null) return@withTimeout found
+                    delay(10)
+                }
+                error("unreachable")
+            }
+            assertFalse(initialAsk.isApproval)
+            assertFalse(initialAsk.expired)
+            assertNotNull(initialAsk.expiresAtEpochMs)
+
+            // Wait for gateway's automatic expiry to fire
+            val expiredAsk = withTimeout(3_000) {
+                while (true) {
+                    val found = HermesGateway.pending.value.values.firstOrNull {
+                        it.id == JsonPrimitive("srq-clarify-exp") && it.expired
+                    }
+                    if (found != null) return@withTimeout found
+                    delay(20)
+                }
+                error("unreachable")
+            }
+            assertTrue(expiredAsk.expired)
+
+            // Verify client sent real timed_out JSON-RPC result with unanswered q0 omitted
+            val replyFrame = withTimeout(2_000) {
+                while (true) {
+                    val found = ws.rawFrames.firstOrNull {
+                        it["id"] == JsonPrimitive("srq-clarify-exp") && it["result"] is JsonObject
+                    }
+                    if (found != null) return@withTimeout found
+                    delay(10)
+                }
+                error("unreachable")
+            }
+            val resultObj = replyFrame["result"] as JsonObject
+            assertEquals("timed_out", resultObj.string("outcome"))
+            assertTrue((resultObj["answers"] as JsonObject).isEmpty())
+
+            // Dismissing the expired card clears it from pending
+            expiredAsk.dismissExpired()
+            assertTrue(HermesGateway.pending.value.values.none { it.id == JsonPrimitive("srq-clarify-exp") })
+
+            ws.emitEvent("message.complete", "rt-clarify-exp", buildJsonObject { put("text", "超时未回答") })
+            val collected = chunks.await()
+            val startChunk = collected.filterIsInstance<StreamChunk.ServerToolStart>()
+                .first { it.id.contains("srq-clarify-exp") }
+            assertEquals("提问", startChunk.toolName)
+            val endChunk = collected.filterIsInstance<StreamChunk.ServerToolEnd>()
+                .first { it.id.contains("srq-clarify-exp") }
+            assertEquals(ServerToolStatus.FAILED, endChunk.status)
+            assertEquals("已过期（未回答）", endChunk.metadata?.string("summary"))
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `clarify response settles cleanly on tool complete with skip summary`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("client.capabilities").id, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("session.create").id, buildJsonObject {
+                put("session_id", "rt-clarify-ok")
+                put("stored_session_id", "st-clarify-ok")
+            })
+            connecting.await()
+
+            val chunks = async { gateway.submit("ask batch").toList() }
+            val submit = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submit.id, buildJsonObject { put("status", "started") })
+            ws.emitServerRequest("srq-clarify-ok", "clarify", buildJsonObject {
+                put("session_id", "rt-clarify-ok")
+                put("questions", JsonArray(listOf(
+                    buildJsonObject {
+                        put("qid", "q0")
+                        put("question", "问题一")
+                    },
+                    buildJsonObject {
+                        put("qid", "q1")
+                        put("question", "问题二")
+                    },
+                )))
+            })
+
+            val ask = withTimeout(2_000) {
+                while (true) {
+                    val found = HermesGateway.pending.value.values.firstOrNull { it.id == JsonPrimitive("srq-clarify-ok") }
+                    if (found != null) return@withTimeout found
+                    delay(10)
+                }
+                error("unreachable")
+            }
+
+            val answerJob = async {
+                ask.answer(buildJsonObject {
+                    put("answers", buildJsonObject {
+                        put("q0", "选 A")
+                        put("q1", JsonNull)
+                    })
+                    put("outcome", "submitted")
+                })
+            }
+
+            // Wait for client's JSON-RPC result frame, then emit real Hermes tool.complete("clarify")
+            val replyFrame = withTimeout(2_000) {
+                while (true) {
+                    val found = ws.rawFrames.firstOrNull {
+                        it["id"] == JsonPrimitive("srq-clarify-ok") && it["result"] is JsonObject
+                    }
+                    if (found != null) return@withTimeout found
+                    delay(10)
+                }
+                error("unreachable")
+            }
+            val answersObj = (replyFrame["result"] as JsonObject)["answers"] as JsonObject
+            assertEquals("选 A", answersObj.string("q0"))
+            assertEquals(JsonNull, answersObj["q1"])
+
+            ws.emitEvent("tool.complete", "rt-clarify-ok", buildJsonObject {
+                put("tool_id", "tc-clarify-1")
+                put("name", "clarify")
+                put("result", buildJsonObject { put("outcome", "submitted") })
+            })
+
+            assertEquals(HermesAnswerResult.Confirmed, answerJob.await())
+            assertTrue(HermesGateway.pending.value.values.none { it.id == JsonPrimitive("srq-clarify-ok") })
+
+            ws.emitEvent("message.complete", "rt-clarify-ok", buildJsonObject { put("text", "收到") })
+            val collected = chunks.await()
+            val endChunk = collected.filterIsInstance<StreamChunk.ServerToolEnd>()
+                .first { it.id.contains("srq-clarify-ok") }
+            assertEquals(ServerToolStatus.COMPLETED, endChunk.status)
+            assertEquals("已回答（含跳过）", endChunk.metadata?.string("summary"))
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =
@@ -1893,6 +2069,7 @@ class HermesGatewayTest {
             initialStoredId: String? = null,
             ephemeral: Boolean = false,
             answerAckTimeoutMs: Long = 2_000L,
+            clarifyTimeoutMs: Long = HermesGateway.DEFAULT_CLARIFY_TIMEOUT_MS,
             initialReplayState: HermesReplayState = HermesReplayState(),
             saveReplayState: (HermesReplayState) -> Unit = {},
             saveSessionId: (String?) -> Unit = {},
@@ -1910,6 +2087,7 @@ class HermesGatewayTest {
             connectTimeoutMs = 2_000L,
             interruptTimeoutMs = 2_000L,
             answerAckTimeoutMs = answerAckTimeoutMs,
+            clarifyTimeoutMs = clarifyTimeoutMs,
             retryBaseDelayMs = 30L,
             initialReplayState = initialReplayState,
             saveReplayState = saveReplayState,
@@ -1929,6 +2107,7 @@ class HermesGatewayTest {
         private val listener: WebSocketListener,
     ) : WebSocket {
         private val incoming = Channel<ClientFrame>(Channel.UNLIMITED)
+        val rawFrames = CopyOnWriteArrayList<JsonObject>()
         @Volatile
         var closed = false
 
@@ -1938,6 +2117,7 @@ class HermesGatewayTest {
         override fun send(text: String): Boolean {
             if (closed) return false
             val obj = json.parseToJsonElement(text) as JsonObject
+            rawFrames.add(obj)
             val id = (obj["id"] as? JsonPrimitive)?.longOrNull ?: -1L
             val method = obj.string("method") ?: ""
             val params = obj["params"] as? JsonObject ?: buildJsonObject {}
