@@ -47,6 +47,7 @@ sealed interface HermesLoginUiState {
 
 data class HermesConnectionDisplay(
     val connected: Boolean,
+    val needsReauth: Boolean = false,
     val statusLabel: String,
     val accountLabel: String?,
     val detail: String,
@@ -263,6 +264,7 @@ object HermesAuthManager {
             if (legacyApiKey.isNotBlank()) {
                 return HermesConnectionDisplay(
                     connected = true,
+                    needsReauth = false,
                     statusLabel = "已连接",
                     accountLabel = null,
                     detail = "正在使用已保存的访问令牌，建议重新登录以启用加密自动续期",
@@ -270,12 +272,24 @@ object HermesAuthManager {
             }
             return HermesConnectionDisplay(
                 connected = false,
+                needsReauth = false,
                 statusLabel = "未连接",
                 accountLabel = null,
                 detail = "填写服务器地址后点击「连接 / 登录」",
             )
         }
         val account = credential.userId.trim().takeIf { it.isNotBlank() }
+        if (credential.requiresReauth) {
+            val reason = credential.reauthReason.trim().ifBlank { HermesAuthClient.DEFAULT_REAUTH_MESSAGE }
+            val detail = if (account != null) "账号 $account：$reason" else reason
+            return HermesConnectionDisplay(
+                connected = false,
+                needsReauth = true,
+                statusLabel = "未连接（需重新登录）",
+                accountLabel = account,
+                detail = detail,
+            )
+        }
         val detail = if (account != null) {
             "当前账号：$account"
         } else {
@@ -283,6 +297,7 @@ object HermesAuthManager {
         }
         return HermesConnectionDisplay(
             connected = true,
+            needsReauth = false,
             statusLabel = "已连接",
             accountLabel = account,
             detail = detail,

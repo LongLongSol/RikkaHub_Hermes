@@ -173,9 +173,24 @@ internal class HermesSessionSocket(
     private var closed = false
 
     suspend fun connect(): Wire = connectMutex.withLock {
-        synchronized(lock) {
+        val active = synchronized(lock) {
             if (closed) throw IOException("Hermes 连接已关闭")
-            current?.let { if (!it.closed) return@withLock it }
+            current?.takeIf { !it.closed }
+        }
+        if (active != null) {
+            // 复用长连接前顺带静默检查临期 token，避免等到断线或 401 才续期
+            tokenResolver?.let { resolve ->
+                try {
+                    resolve(null)
+                } catch (e: HermesAuthExpiredException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: IOException) {
+                    // 临时网络波动不打断已有长连接
+                }
+            }
+            return@withLock active
         }
         val request = socketRequest(base, token, calls, ticketTimeoutMs, tokenResolver)
         val wire = synchronized(lock) {

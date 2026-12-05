@@ -53,6 +53,13 @@ internal fun classifyHermesError(rawMessage: String?): HermesErrorInfo {
             raw = null,
             action = HermesErrorAction.RETRY,
         )
+        "登录凭据已失效" in raw || "invalid_grant" in lower || "session_expired" in lower ||
+            "需要重新登录" in raw || "请重新点击「连接 / 登录」" in raw -> HermesErrorInfo(
+            title = "需要重新登录",
+            detail = "登录凭据已失效或已被服务端撤销，请前往提供商设置重新点击「连接 / 登录」完成网页登录。",
+            raw = raw,
+            action = HermesErrorAction.OPEN_SETTINGS,
+        )
         "http 401" in lower || "unauthorized" in lower || "invalid_or_expired_session" in lower || "认证" in raw -> {
             if ("代理" in raw || "407" in lower) {
                 HermesErrorInfo(
@@ -64,7 +71,7 @@ internal fun classifyHermesError(rawMessage: String?): HermesErrorInfo {
             } else {
                 HermesErrorInfo(
                     title = "认证已失效",
-                    detail = "Access Token 无效或已过期，请前往设置重新填写或登录 Hermes。",
+                    detail = "登录凭据无效或已被撤销，请前往提供商设置重新点击「连接 / 登录」。",
                     raw = raw,
                     action = HermesErrorAction.OPEN_SETTINGS,
                 )
@@ -217,7 +224,7 @@ internal fun HermesErrorBanner(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (info.action == HermesErrorAction.OPEN_SETTINGS && onOpenSettings != null) {
-                        val settingsLabel = if (info.title == "认证已失效" || info.title == "无访问权限") "去登录" else "去设置"
+                        val settingsLabel = if (info.title == "认证已失效" || info.title == "无访问权限" || info.title == "需要重新登录") "去登录" else "去设置"
                         FilledTonalButton(onClick = onOpenSettings) {
                             Text(settingsLabel)
                         }

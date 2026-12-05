@@ -420,20 +420,30 @@ private fun ProviderConfigureHermes(
             leadingContent = {
                 CardGroupIcon(
                     icon = HugeIcons.UserCircle,
-                    containerColor = if (connection.connected) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    containerColor = when {
+                        connection.connected -> MaterialTheme.colorScheme.primaryContainer
+                        connection.needsReauth -> MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.colorScheme.surfaceContainerHighest
                     },
-                    contentColor = if (connection.connected) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    contentColor = when {
+                        connection.connected -> MaterialTheme.colorScheme.onPrimaryContainer
+                        connection.needsReauth -> MaterialTheme.colorScheme.onErrorContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
             },
-            headlineContent = { Text(connection.statusLabel) },
-            supportingContent = { Text(connection.detail) },
+            headlineContent = {
+                Text(
+                    text = connection.statusLabel,
+                    color = if (connection.needsReauth) MaterialTheme.colorScheme.error else Color.Unspecified,
+                )
+            },
+            supportingContent = {
+                Text(
+                    text = connection.detail,
+                    color = if (connection.needsReauth) MaterialTheme.colorScheme.error else Color.Unspecified,
+                )
+            },
         )
 
         if (uiState !is HermesLoginUiState.Idle) {

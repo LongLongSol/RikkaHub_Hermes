@@ -16,7 +16,11 @@ class RequestLoggingInterceptor : Interceptor {
         val startTime = System.currentTimeMillis()
 
         val requestHeaders = request.headers.toMap()
-        val sensitiveAuthPath = request.url.encodedPath.contains("/auth/")
+        val encodedPath = request.url.encodedPath.lowercase()
+        val sensitiveAuthPath = encodedPath.contains("/auth/") ||
+            encodedPath.contains("/api/auth/") ||
+            encodedPath.contains("/openid-connect/token") ||
+            encodedPath.contains("/oauth/token")
         val requestBody = if (sensitiveAuthPath) {
             "[REDACTED]"
         } else {
@@ -73,7 +77,8 @@ class RequestLoggingInterceptor : Interceptor {
                 name.equals("Authorization", ignoreCase = true) ||
                 name.equals("Cookie", ignoreCase = true) ||
                 name.equals("Set-Cookie", ignoreCase = true) ||
-                name.equals("Proxy-Authorization", ignoreCase = true)
+                name.equals("Proxy-Authorization", ignoreCase = true) ||
+                name.equals("Sec-WebSocket-Protocol", ignoreCase = true)
             ) {
                 "██"
             } else {

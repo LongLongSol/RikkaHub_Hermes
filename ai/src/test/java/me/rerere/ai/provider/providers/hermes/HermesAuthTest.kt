@@ -460,4 +460,264 @@ class HermesAuthTest {
         }.exceptionOrNull()
         assertTrue(socketInvalidUrlErr is java.io.IOException)
     }
+
+    @Test
+    fun `proactive refresh triggers at 20 percent remaining lifetime without hitting 401 and keeps session version stable`() = runBlocking {
+        val (store, _) = testStore()
+        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        val initialCred = HermesAuthCredential(
+            accessToken = "at-initial-secret-value",
+            refreshToken = "rt-1-secret-value",
+            issuedAtSeconds = 1_000L,
+            expiresAtSeconds = 2_000L,
+            expiresInSeconds = 1_000L,
+            authMethod = HermesAuthMethod.NATIVE_BROKER,
+            providerName = "basic",
+            userId = "long",
+        )
+        store.save(provider.id.toString(), initialCred)
+
+        // > 20% remaining (201s left of 1000s) -> must NOT refresh yet
+        assertFalse(initialCred.needsRefresh(nowSeconds = 1_799L))
+        // <= 20% remaining (200s left of 1000s) -> MUST proactively refresh
+        assertTrue(initialCred.needsRefresh(nowSeconds = 1_800L))
+        // toString() must never expose raw tokens
+        val dumped = initialCred.toString()
+        assertFalse(dumped.contains("at-initial-secret-value"))
+        assertFalse(dumped.contains("rt-1-secret-value"))
+
+        val refreshCalls = AtomicInteger(0)
+        val ticketCalls = AtomicInteger(0)
+        val client = fakeClient { req ->
+            when (req.url.encodedPath) {
+                "/hermes/auth/native/refresh" -> {
+                    refreshCalls.incrementAndGet()
+                    val buf = okio.Buffer()
+                    req.body!!.writeTo(buf)
+                    val body = Json.parseToJsonElement(buf.readUtf8()) as JsonObject
+                    assertEquals("rt-1-secret-value", body.string("refresh_token"))
+                    jsonResponse(
+                        req,
+                        200,
+                        """{"access_token":"at-refreshed-2","refresh_token":"rt-rotated-2","expires_at":2800,"expires_in":1000,"provider":"basic","user_id":"long"}""",
+                    )
+                }
+
+                "/hermes/api/auth/ws-ticket" -> {
+                    ticketCalls.incrementAndGet()
+                    // Because proactive refresh happened first, ws-ticket immediately sees the fresh token (no 401!)
+                    assertEquals("Bearer at-refreshed-2", req.header("Authorization"))
+                    jsonResponse(req, 200, """{"ticket":"ticket-proactive-ok"}""")
+                }
+
+                else -> error("Unexpected path: ${req.url}")
+            }
+        }
+
+        val sessionVersionBefore = HermesCredentialStore.version.value
+        val refreshVersionBefore = HermesCredentialStore.refreshVersion.value
+
+        val wsReq = socketRequest(
+            base = "https://ai.ants.ink/hermes",
+            token = "",
+            calls = client,
+            timeoutMs = 5_000L,
+            tokenResolver = { rejected ->
+                HermesAuthClient.resolveAccessToken(
+                    store = store,
+                    provider = provider,
+                    client = client,
+                    rejectedToken = rejected,
+                    nowSeconds = { 1_800L },
+                )
+            },
+        )
+
+        assertEquals(1, refreshCalls.get())
+        assertEquals(1, ticketCalls.get())
+        assertEquals("hermes-gateway-v1, hermes-gateway-ticket.ticket-proactive-ok", wsReq.header("Sec-WebSocket-Protocol"))
+        // Silent refresh must NOT bump session-reset version, only refreshVersion
+        assertEquals(sessionVersionBefore, HermesCredentialStore.version.value)
+        assertTrue(HermesCredentialStore.refreshVersion.value > refreshVersionBefore)
+
+        val stored = store.load(provider.id.toString())
+        assertNotNull(stored)
+        assertEquals("at-refreshed-2", stored?.accessToken)
+        assertEquals("rt-rotated-2", stored?.refreshToken)
+        assertEquals(1_800L, stored?.issuedAtSeconds)
+        assertEquals(2_800L, stored?.expiresAtSeconds)
+        assertEquals(1_000L, stored?.expiresInSeconds)
+        assertFalse(stored?.requiresReauth == true)
+    }
+
+    @Test
+    fun `refresh failure with invalid_grant enters explicit requiresReauth state and bumps UI version`() = runBlocking {
+        val (store, _) = testStore()
+        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        store.save(
+            provider.id.toString(),
+            HermesAuthCredential(
+                accessToken = "old-oidc-at",
+                refreshToken = "revoked-oidc-rt",
+                issuedAtSeconds = 1_000L,
+                expiresAtSeconds = 1_300L,
+                expiresInSeconds = 300L,
+                authMethod = HermesAuthMethod.OIDC_KEYCLOAK,
+                providerName = "self-hosted",
+                userId = "long",
+                issuer = "https://login.ants.ink/realms/longstation",
+                clientId = "longstation-hermes-client",
+                scope = "openid offline_access",
+            ),
+        )
+
+        val refreshAttempts = AtomicInteger(0)
+        val client = fakeClient { req ->
+            when {
+                req.url.encodedPath.endsWith("/.well-known/openid-configuration") -> jsonResponse(
+                    req,
+                    200,
+                    """{"token_endpoint":"https://login.ants.ink/realms/longstation/protocol/openid-connect/token"}""",
+                )
+
+                req.url.encodedPath.endsWith("/protocol/openid-connect/token") -> {
+                    refreshAttempts.incrementAndGet()
+                    jsonResponse(
+                        req,
+                        400,
+                        """{"error":"invalid_grant","error_description":"Token is not active"}""",
+                    )
+                }
+
+                else -> error("Unexpected URL: ${req.url}")
+            }
+        }
+
+        val versionBefore = HermesCredentialStore.version.value
+        val err = runCatching {
+            HermesAuthClient.resolveAccessToken(
+                store = store,
+                provider = provider,
+                client = client,
+                rejectedToken = null,
+                nowSeconds = { 1_250L },
+            )
+        }.exceptionOrNull()
+
+        assertTrue(err is HermesAuthExpiredException)
+        assertEquals(1, refreshAttempts.get())
+        assertTrue(HermesCredentialStore.version.value > versionBefore)
+
+        val marked = store.load(provider.id.toString())
+        assertNotNull(marked)
+        assertTrue(marked!!.requiresReauth)
+        assertFalse(marked.isConnected)
+        assertFalse(marked.canAutoRefresh)
+        assertEquals("", marked.refreshToken)
+        assertEquals("long", marked.userId)
+        assertTrue(marked.reauthReason.isNotBlank())
+
+        // Subsequent calls fail fast with HermesAuthExpiredException without calling server again
+        val secondErr = runCatching {
+            HermesAuthClient.resolveAccessToken(
+                store = store,
+                provider = provider,
+                client = client,
+                rejectedToken = null,
+                nowSeconds = { 1_260L },
+            )
+        }.exceptionOrNull()
+        assertTrue(secondErr is HermesAuthExpiredException)
+        assertEquals(1, refreshAttempts.get())
+    }
+
+    @Test
+    fun `transient 503 during proactive refresh keeps user logged in without marking requiresReauth`() = runBlocking {
+        val (store, _) = testStore()
+        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+        store.save(
+            provider.id.toString(),
+            HermesAuthCredential(
+                accessToken = "still-valid-at",
+                refreshToken = "good-rt",
+                issuedAtSeconds = 1_000L,
+                expiresAtSeconds = 2_000L,
+                expiresInSeconds = 1_000L,
+                authMethod = HermesAuthMethod.NATIVE_BROKER,
+                providerName = "basic",
+                userId = "long",
+            ),
+        )
+        val client = fakeClient { req ->
+            assertEquals("/hermes/auth/native/refresh", req.url.encodedPath)
+            jsonResponse(req, 503, """{"detail":"temporarily unavailable"}""")
+        }
+
+        // At 1850s (15% remaining, not yet expired): transient 503 falls back to current token and does NOT mark requiresReauth
+        val token = HermesAuthClient.resolveAccessToken(
+            store = store,
+            provider = provider,
+            client = client,
+            rejectedToken = null,
+            nowSeconds = { 1_850L },
+        )
+        assertEquals("still-valid-at", token)
+        val stored = store.load(provider.id.toString())
+        assertNotNull(stored)
+        assertFalse(stored!!.requiresReauth)
+        assertTrue(stored.isConnected)
+        assertEquals("good-rt", stored.refreshToken)
+    }
+
+    @Test
+    fun `credential and rotated refresh token survive simulated process restart`() = runBlocking {
+        val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
+        val persistentKey = keyGen.generateKey()
+        val persistentBackingStorage = InMemoryStorage()
+        val storeBeforeKill = HermesCredentialStore(persistentBackingStorage, AesGcmSecretKeyCipher({ persistentKey }))
+        val provider = ProviderSetting.Hermes(baseUrl = "https://ai.ants.ink/hermes", apiKey = "")
+
+        storeBeforeKill.save(
+            provider.id.toString(),
+            HermesAuthCredential(
+                accessToken = "at-before-kill",
+                refreshToken = "rt-before-kill",
+                issuedAtSeconds = 1_000L,
+                expiresAtSeconds = 2_000L,
+                expiresInSeconds = 1_000L,
+                authMethod = HermesAuthMethod.NATIVE_BROKER,
+                providerName = "basic",
+                userId = "long",
+            ),
+        )
+
+        val client = fakeClient { req ->
+            assertEquals("/hermes/auth/native/refresh", req.url.encodedPath)
+            jsonResponse(
+                req,
+                200,
+                """{"access_token":"at-rotated-before-kill","refresh_token":"rt-rotated-before-kill","expires_at":3000,"expires_in":1000,"provider":"basic","user_id":"long"}""",
+            )
+        }
+        val refreshedToken = HermesAuthClient.resolveAccessToken(
+            store = storeBeforeKill,
+            provider = provider,
+            client = client,
+            rejectedToken = null,
+            nowSeconds = { 1_900L },
+        )
+        assertEquals("at-rotated-before-kill", refreshedToken)
+
+        // Simulate cold process restart: brand-new HermesCredentialStore reading same encrypted backing storage
+        val storeAfterRestart = HermesCredentialStore(persistentBackingStorage, AesGcmSecretKeyCipher({ persistentKey }))
+        val recovered = storeAfterRestart.load(provider.id.toString())
+        assertNotNull(recovered)
+        assertTrue(recovered!!.isConnected)
+        assertTrue(recovered.canAutoRefresh)
+        assertEquals("at-rotated-before-kill", recovered.accessToken)
+        assertEquals("rt-rotated-before-kill", recovered.refreshToken)
+        assertEquals(3_000L, recovered.expiresAtSeconds)
+        assertEquals(1_000L, recovered.expiresInSeconds)
+        assertEquals("long", recovered.userId)
+    }
 }

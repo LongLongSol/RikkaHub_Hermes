@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.hermes
 
+import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
 import me.rerere.ai.provider.providers.hermes.HermesAuthMethod
 import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
@@ -7,6 +8,7 @@ import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.rikkahub.ui.components.message.foldLongToolText
+import me.rerere.rikkahub.utils.CrashHandler
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -131,5 +133,33 @@ class HermesUxHelpersTest {
         assertTrue("域名" in dnsMsg)
         val connMsg = HermesAuthManager.formatFriendlyError(java.net.ConnectException("refused"))
         assertTrue("无法连接" in connMsg)
+
+        val reauth = HermesAuthManager.describeConnection(
+            HermesAuthCredential(
+                accessToken = "old-at",
+                refreshToken = "",
+                authMethod = HermesAuthMethod.NATIVE_BROKER,
+                userId = "long",
+                requiresReauth = true,
+                reauthReason = HermesAuthClient.DEFAULT_REAUTH_MESSAGE,
+            ),
+            "",
+        )
+        assertFalse(reauth.connected)
+        assertTrue(reauth.needsReauth)
+        assertTrue("重新登录" in reauth.statusLabel)
+        assertTrue("long" in reauth.detail)
+
+        val reauthBanner = classifyHermesError(HermesAuthClient.DEFAULT_REAUTH_MESSAGE)
+        assertEquals("需要重新登录", reauthBanner.title)
+        assertEquals(HermesErrorAction.OPEN_SETTINGS, reauthBanner.action)
+
+        val scrubbed = CrashHandler.scrubSensitiveTokens(
+            "Failed Authorization: Bearer eyJhbGciOi.secret.sig refresh_token=rt_secret_999 hermes-gateway-ticket.tkt12345",
+        )
+        assertFalse(scrubbed.contains("eyJhbGciOi.secret.sig"))
+        assertFalse(scrubbed.contains("rt_secret_999"))
+        assertFalse(scrubbed.contains("tkt12345"))
+        assertTrue(scrubbed.contains("[REDACTED]"))
     }
 }

@@ -83,6 +83,11 @@ class HermesAuthDebugProvider : ContentProvider() {
         val loggedIn: Boolean,
         val authMethod: String,
         val canAutoRefresh: Boolean,
+        val requiresReauth: Boolean = false,
+        val issuedAtSeconds: Long = 0L,
+        val expiresAtSeconds: Long = 0L,
+        val expiresInSeconds: Long = 0L,
+        val tokenFingerprint: String = "",
         val statusTitle: String,
         val statusSubtitle: String,
     )
@@ -164,6 +169,13 @@ class HermesAuthDebugProvider : ContentProvider() {
         return when (method) {
             "clear" -> {
                 val result = clearCredential(appContext, arg.orEmpty())
+                Bundle().apply {
+                    putBoolean("ok", result.first)
+                    putString("message", result.second)
+                }
+            }
+            "expire_access_token" -> {
+                val result = expireAccessTokenForTest(appContext, arg.orEmpty())
                 Bundle().apply {
                     putBoolean("ok", result.first)
                     putString("message", result.second)
@@ -305,10 +317,16 @@ class HermesAuthDebugProvider : ContentProvider() {
             ?: jwtClaims?.exp
             ?: 0L
 
+        val now = System.currentTimeMillis() / 1000L
+        val resolvedIssuedAt = basicClaims?.iat ?: jwtClaims?.iat ?: now
+        val resolvedExpiresIn = if (resolvedExpiresAt > resolvedIssuedAt) resolvedExpiresAt - resolvedIssuedAt else 0L
+
         val credential = HermesAuthCredential(
             accessToken = accessToken,
             refreshToken = refreshToken,
+            issuedAtSeconds = resolvedIssuedAt,
             expiresAtSeconds = resolvedExpiresAt,
+            expiresInSeconds = resolvedExpiresIn,
             authMethod = method,
             providerName = resolvedProviderName,
             userId = resolvedUserId,
@@ -371,9 +389,14 @@ class HermesAuthDebugProvider : ContentProvider() {
                 enabled = p.enabled,
                 baseUrl = p.baseUrl,
                 username = cred?.userId.orEmpty(),
-                loggedIn = cred != null,
+                loggedIn = cred != null && !cred.requiresReauth,
                 authMethod = cred?.authMethod?.name.orEmpty(),
                 canAutoRefresh = cred?.canAutoRefresh == true,
+                requiresReauth = cred?.requiresReauth == true,
+                issuedAtSeconds = cred?.issuedAtSeconds ?: 0L,
+                expiresAtSeconds = cred?.expiresAtSeconds ?: 0L,
+                expiresInSeconds = cred?.expiresInSeconds ?: 0L,
+                tokenFingerprint = cred?.accessToken?.takeIf { it.isNotBlank() }?.let(::sha256Short).orEmpty(),
                 statusTitle = title,
                 statusSubtitle = subtitle,
             )
@@ -441,6 +464,39 @@ class HermesAuthDebugProvider : ContentProvider() {
         true to "已清除本地加密凭据（$resolvedId）"
     }.getOrElse { e ->
         false to sanitizeError(e.message ?: "清除凭据失败", emptyList())
+    }
+
+    /** Debug-only helper: expire ONLY the stored access token while keeping the real refresh token intact. */
+    private fun expireAccessTokenForTest(appContext: Context, providerId: String): Pair<Boolean, String> = runCatching {
+        val settings = runBlocking { settingsStore().awaitLoaded() }
+        val target = resolveHermesProvider(settings.providers, providerId)
+            ?: return false to "未找到 Hermes 提供商"
+        val resolvedId = target.id.toString()
+        val store = HermesCredentialStore.forContext(appContext)
+        val current = store.load(resolvedId)
+            ?: return false to "当前提供商未保存加密凭据"
+        if (!current.canAutoRefresh) {
+            return false to "当前凭据没有可用的 refreshToken，无法测试自动续期"
+        }
+        val now = System.currentTimeMillis() / 1000L
+        val expired = current.copy(
+            accessToken = "expired-debug-access-token-$now",
+            issuedAtSeconds = now - 3600L,
+            expiresAtSeconds = now - 60L,
+            expiresInSeconds = 3540L,
+            requiresReauth = false,
+            reauthReason = "",
+        )
+        store.save(resolvedId, expired, silent = true)
+        val fp = sha256Short(expired.accessToken)
+        true to "已将 accessToken 设为过期（expiresAt=${expired.expiresAtSeconds}, fp=$fp），refreshToken 保持不变"
+    }.getOrElse { e ->
+        false to sanitizeError(e.message ?: "设置过期令牌失败", emptyList())
+    }
+
+    private fun sha256Short(value: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.take(4).joinToString("") { "%02x".format(it) }
     }
 
     private fun resolveHermesProvider(providers: List<ProviderSetting>, requestedId: String): ProviderSetting.Hermes? {

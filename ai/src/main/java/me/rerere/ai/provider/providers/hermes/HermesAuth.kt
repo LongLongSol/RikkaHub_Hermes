@@ -60,28 +60,68 @@ enum class HermesAuthMethod {
 data class HermesAuthCredential(
     val accessToken: String,
     val refreshToken: String = "",
+    val issuedAtSeconds: Long = 0L,
     val expiresAtSeconds: Long = 0L,
+    val expiresInSeconds: Long = 0L,
     val authMethod: HermesAuthMethod,
     val providerName: String = "",
     val userId: String = "",
     val issuer: String = "",
     val clientId: String = "",
     val scope: String = "",
+    val requiresReauth: Boolean = false,
+    val reauthReason: String = "",
 ) {
     val canAutoRefresh: Boolean
-        get() = refreshToken.isNotBlank() && authMethod != HermesAuthMethod.MANUAL_TOKEN
+        get() = refreshToken.isNotBlank() && authMethod != HermesAuthMethod.MANUAL_TOKEN && !requiresReauth
 
-    fun needsRefresh(nowSeconds: Long = System.currentTimeMillis() / 1000L, leewaySeconds: Long = 60L): Boolean =
-        canAutoRefresh && expiresAtSeconds > 0L && nowSeconds >= expiresAtSeconds - leewaySeconds
+    val isConnected: Boolean
+        get() = accessToken.isNotBlank() && !requiresReauth
+
+    fun effectiveLifetimeSeconds(): Long = when {
+        expiresInSeconds > 0L -> expiresInSeconds
+        expiresAtSeconds > 0L && issuedAtSeconds > 0L && expiresAtSeconds > issuedAtSeconds ->
+            expiresAtSeconds - issuedAtSeconds
+        else -> 0L
+    }
+
+    /**
+     * 计算主动刷新提前量：已知签发时间/有效期时在剩余 20% 有效期前主动续期；
+     * 兼容旧凭据（仅存 expiresAtSeconds）时回落到 60 秒提前量。
+     */
+    fun refreshLeadSeconds(
+        remainingRatio: Double = DEFAULT_PROACTIVE_REFRESH_RATIO,
+        fallbackLeewaySeconds: Long = FALLBACK_REFRESH_LEEWAY_SECONDS,
+    ): Long {
+        val lifetime = effectiveLifetimeSeconds()
+        if (lifetime <= 0L) return fallbackLeewaySeconds
+        return kotlin.math.ceil(lifetime * remainingRatio)
+            .toLong()
+            .coerceIn(1L, lifetime)
+    }
+
+    fun needsRefresh(
+        nowSeconds: Long = System.currentTimeMillis() / 1000L,
+        remainingRatio: Double = DEFAULT_PROACTIVE_REFRESH_RATIO,
+    ): Boolean {
+        if (!canAutoRefresh || expiresAtSeconds <= 0L) return false
+        return nowSeconds >= expiresAtSeconds - refreshLeadSeconds(remainingRatio)
+    }
 
     override fun toString(): String =
         "HermesAuthCredential(accessToken=${accessToken.masked()}, refreshToken=${refreshToken.masked()}, " +
-            "expiresAtSeconds=$expiresAtSeconds, authMethod=$authMethod, providerName=$providerName, userId=$userId)"
+            "issuedAtSeconds=$issuedAtSeconds, expiresAtSeconds=$expiresAtSeconds, expiresInSeconds=$expiresInSeconds, " +
+            "authMethod=$authMethod, providerName=$providerName, userId=$userId, requiresReauth=$requiresReauth)"
 
     private fun String.masked(): String = when {
         isEmpty() -> "<empty>"
         length <= 8 -> "***"
         else -> "${take(4)}***${takeLast(4)}"
+    }
+
+    companion object {
+        const val DEFAULT_PROACTIVE_REFRESH_RATIO = 0.20
+        const val FALLBACK_REFRESH_LEEWAY_SECONDS = 60L
     }
 }
 
@@ -191,11 +231,11 @@ private class SharedPreferencesStorage(private val prefs: SharedPreferences) : H
     override fun getString(key: String): String? = prefs.getString(key, null)
 
     override fun putString(key: String, value: String) {
-        prefs.edit().putString(key, value).apply()
+        prefs.edit().putString(key, value).commit()
     }
 
     override fun remove(key: String) {
-        prefs.edit().remove(key).apply()
+        prefs.edit().remove(key).commit()
     }
 }
 
@@ -217,17 +257,36 @@ class HermesCredentialStore internal constructor(
         }.getOrNull()
     }
 
-    fun save(providerId: String, credential: HermesAuthCredential) {
-        synchronized(lock) {
+    /**
+     * 加密保存凭据。
+     *
+     * @param silent 为 true 表示同一账号的后台静默续期：仍会同步加密落盘并递增 [refreshVersion]，
+     *               但只要登录态与账号归属未变化就不递增 [version]，避免触发聊天页重建连接。
+     */
+    fun save(providerId: String, credential: HermesAuthCredential, silent: Boolean = false) {
+        val shouldBumpSessionVersion = synchronized(lock) {
+            val previous = if (silent) {
+                storage.getString(credentialKey(providerId))?.let { decryptJson<HermesAuthCredential>(it).getOrNull() }
+            } else {
+                null
+            }
             storage.putString(credentialKey(providerId), encryptJson(credential))
+            !silent ||
+                previous == null ||
+                previous.requiresReauth != credential.requiresReauth ||
+                previous.userId != credential.userId
         }
-        _version.update { it + 1L }
+        _refreshVersion.update { it + 1L }
+        if (shouldBumpSessionVersion) {
+            _version.update { it + 1L }
+        }
     }
 
     fun clear(providerId: String) {
         synchronized(lock) {
             storage.remove(credentialKey(providerId))
         }
+        _refreshVersion.update { it + 1L }
         _version.update { it + 1L }
     }
 
@@ -275,6 +334,8 @@ class HermesCredentialStore internal constructor(
         private val json = Json { ignoreUnknownKeys = true }
         private val _version = MutableStateFlow(0L)
         val version: StateFlow<Long> = _version.asStateFlow()
+        private val _refreshVersion = MutableStateFlow(0L)
+        val refreshVersion: StateFlow<Long> = _refreshVersion.asStateFlow()
 
         @Volatile
         private var instance: HermesCredentialStore? = null
@@ -320,11 +381,19 @@ object HermesAuthClient {
     const val OIDC_REDIRECT_URI = "hermesclient://callback"
     const val DEFAULT_OIDC_SCOPE = "openid offline_access"
     const val FALLBACK_OIDC_SCOPE = "openid"
+    const val DEFAULT_REAUTH_MESSAGE = "登录凭据已失效（如服务端撤销或密码已修改），请重新点击「连接 / 登录」完成网页登录"
 
     private const val LOOPBACK_NATIVE_REDIRECT = "http://127.0.0.1:1/callback"
     private const val AUTH_CONNECT_TIMEOUT_MS = 8_000L
     private const val AUTH_READ_TIMEOUT_MS = 12_000L
     private const val AUTH_CALL_TIMEOUT_MS = 15_000L
+    private val PERMANENT_REFRESH_ERROR_CODES = setOf(
+        "invalid_grant",
+        "session_expired",
+        "invalid_token",
+        "unauthorized_client",
+        "access_denied",
+    )
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val formMediaType = "application/x-www-form-urlencoded".toMediaType()
@@ -409,6 +478,7 @@ object HermesAuthClient {
         code: String,
         codeVerifier: String,
         client: OkHttpClient,
+        nowSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
     ): HermesAuthCredential = withContext(Dispatchers.IO) {
         val base = requireValidBaseUrl(baseUrl)
         val cleanCode = code.trim()
@@ -438,19 +508,15 @@ object HermesAuthClient {
                     ?: throw IOException("网关令牌响应格式无效")
                 val accessToken = obj.string("access_token") ?: throw IOException("网关响应缺少 access_token")
                 val refreshToken = obj.string("refresh_token").orEmpty()
-                val now = System.currentTimeMillis() / 1000L
                 val jwt = parseJwtClaims(accessToken)
                 val basic = parseBasicTokenClaims(accessToken)
-                val expiresIn = (obj["expires_in"] as? JsonPrimitive)?.longOrNull ?: 0L
-                val expiresAt = (obj["expires_at"] as? JsonPrimitive)?.longOrNull
-                    ?: jwt?.exp
-                    ?: basic?.exp
-                    ?: expiresIn.takeIf { it > 0L }?.let { now + it }
-                    ?: 0L
+                val timing = resolveTokenTiming(nowSeconds(), obj, jwt, basic)
                 HermesAuthCredential(
                     accessToken = accessToken,
                     refreshToken = refreshToken,
-                    expiresAtSeconds = expiresAt,
+                    issuedAtSeconds = timing.issuedAtSeconds,
+                    expiresAtSeconds = timing.expiresAtSeconds,
+                    expiresInSeconds = timing.expiresInSeconds,
                     authMethod = HermesAuthMethod.NATIVE_BROKER,
                     providerName = obj.string("provider").orEmpty(),
                     userId = obj.string("user_id")
@@ -650,13 +716,14 @@ object HermesAuthClient {
                 ?: throw IOException("网关令牌响应格式无效")
             val accessToken = obj.string("access_token") ?: throw IOException("网关响应缺少 access_token")
             val refreshToken = obj.string("refresh_token").orEmpty()
-            val expiresAt = (obj["expires_at"] as? JsonPrimitive)?.longOrNull
-                ?: extractBasicTokenExp(accessToken)
-                ?: 0L
+            val basic = parseBasicTokenClaims(accessToken)
+            val timing = resolveTokenTiming(System.currentTimeMillis() / 1000L, obj, null, basic)
             return HermesAuthCredential(
                 accessToken = accessToken,
                 refreshToken = refreshToken,
-                expiresAtSeconds = expiresAt,
+                issuedAtSeconds = timing.issuedAtSeconds,
+                expiresAtSeconds = timing.expiresAtSeconds,
+                expiresInSeconds = timing.expiresInSeconds,
                 authMethod = HermesAuthMethod.PASSWORD,
                 providerName = obj.string("provider") ?: providerName,
                 userId = obj.string("user_id") ?: username,
@@ -720,10 +787,13 @@ object HermesAuthClient {
             val refreshToken = extractCookieValue(cookies, "hermes_session_rt").orEmpty()
             val provider = extractCookieValue(cookies, "hermes_session_provider") ?: providerName
             val claims = parseBasicTokenClaims(accessToken)
+            val timing = resolveTokenTiming(System.currentTimeMillis() / 1000L, null, null, claims)
             return HermesAuthCredential(
                 accessToken = accessToken,
                 refreshToken = refreshToken,
-                expiresAtSeconds = claims?.exp ?: 0L,
+                issuedAtSeconds = timing.issuedAtSeconds,
+                expiresAtSeconds = timing.expiresAtSeconds,
+                expiresInSeconds = timing.expiresInSeconds,
                 authMethod = HermesAuthMethod.PASSWORD,
                 providerName = provider,
                 userId = claims?.sub ?: username,
@@ -834,12 +904,13 @@ object HermesAuthClient {
                 ?: throw IOException("Keycloak 响应缺少 id_token")
             val refreshToken = obj.string("refresh_token").orEmpty()
             val jwt = parseJwtClaims(bearerToken)
-            val expiresIn = (obj["expires_in"] as? JsonPrimitive)?.longOrNull
-            val expiresAt = jwt?.exp ?: expiresIn?.let { System.currentTimeMillis() / 1000L + it } ?: 0L
+            val timing = resolveTokenTiming(System.currentTimeMillis() / 1000L, obj, jwt, null)
             val credential = HermesAuthCredential(
                 accessToken = bearerToken,
                 refreshToken = refreshToken,
-                expiresAtSeconds = expiresAt,
+                issuedAtSeconds = timing.issuedAtSeconds,
+                expiresAtSeconds = timing.expiresAtSeconds,
+                expiresInSeconds = timing.expiresInSeconds,
                 authMethod = HermesAuthMethod.OIDC_KEYCLOAK,
                 providerName = "self-hosted",
                 userId = jwt?.displayUser.orEmpty(),
@@ -856,16 +927,17 @@ object HermesAuthClient {
         baseUrl: String,
         credential: HermesAuthCredential,
         client: OkHttpClient,
+        nowSeconds: () -> Long = { System.currentTimeMillis() / 1000L },
     ): HermesAuthCredential = withContext(Dispatchers.IO) {
         if (!credential.canAutoRefresh) {
-            throw HermesAuthExpiredException("当前凭据不支持自动续期，请重新登录")
+            throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
         }
         when (credential.authMethod) {
             HermesAuthMethod.NATIVE_BROKER,
             HermesAuthMethod.PASSWORD,
-            -> refreshViaGateway(requireValidBaseUrl(baseUrl), credential, authHttpClient(client))
-            HermesAuthMethod.OIDC_KEYCLOAK -> refreshViaKeycloak(credential, authHttpClient(client))
-            HermesAuthMethod.MANUAL_TOKEN -> throw HermesAuthExpiredException("手动令牌无法自动续期")
+            -> refreshViaGateway(requireValidBaseUrl(baseUrl), credential, authHttpClient(client), nowSeconds)
+            HermesAuthMethod.OIDC_KEYCLOAK -> refreshViaKeycloak(credential, authHttpClient(client), nowSeconds)
+            HermesAuthMethod.MANUAL_TOKEN -> throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
         }
     }
 
@@ -873,50 +945,60 @@ object HermesAuthClient {
         base: String,
         credential: HermesAuthCredential,
         client: OkHttpClient,
+        nowSeconds: () -> Long,
     ): HermesAuthCredential {
         val body = buildJsonObject {
             put("refresh_token", credential.refreshToken)
             if (credential.providerName.isNotBlank()) put("provider", credential.providerName)
         }.toString().toRequestBody(jsonMediaType)
 
-        client.newCall(
-            Request.Builder()
-                .url("$base/auth/native/refresh")
-                .post(body)
-                .build(),
-        ).execute().use { res ->
-            val text = res.body.string()
-            if (res.code == 400 || res.code == 401 || res.code == 403) {
-                throw HermesAuthExpiredException("登录已过期，请重新登录（HTTP ${res.code}）")
+        try {
+            client.newCall(
+                Request.Builder()
+                    .url("$base/auth/native/refresh")
+                    .post(body)
+                    .build(),
+            ).execute().use { res ->
+                val text = res.body.string()
+                if (!res.isSuccessful) {
+                    if (isPermanentRefreshFailure(res.code, text)) {
+                        throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
+                    }
+                    throw IOException("刷新登录凭据暂时失败（HTTP ${res.code}）")
+                }
+                val obj = json.parseToJsonElement(text) as? JsonObject
+                    ?: throw IOException("刷新响应格式无效")
+                val newAccess = obj.string("access_token") ?: throw IOException("刷新响应缺少 access_token")
+                val newRefresh = obj.string("refresh_token")?.takeIf { it.isNotBlank() } ?: credential.refreshToken
+                val jwt = parseJwtClaims(newAccess)
+                val basic = parseBasicTokenClaims(newAccess)
+                val timing = resolveTokenTiming(nowSeconds(), obj, jwt, basic)
+                return credential.copy(
+                    accessToken = newAccess,
+                    refreshToken = newRefresh,
+                    issuedAtSeconds = timing.issuedAtSeconds,
+                    expiresAtSeconds = timing.expiresAtSeconds,
+                    expiresInSeconds = timing.expiresInSeconds,
+                    providerName = obj.string("provider") ?: credential.providerName,
+                    userId = obj.string("user_id") ?: jwt?.displayUser ?: basic?.sub ?: credential.userId,
+                    requiresReauth = false,
+                    reauthReason = "",
+                )
             }
-            if (!res.isSuccessful) {
-                throw IOException("刷新 Hermes 令牌失败：HTTP ${res.code}")
-            }
-            val obj = json.parseToJsonElement(text) as? JsonObject
-                ?: throw IOException("刷新响应格式无效")
-            val newAccess = obj.string("access_token") ?: throw IOException("刷新响应缺少 access_token")
-            val newRefresh = obj.string("refresh_token")?.takeIf { it.isNotBlank() } ?: credential.refreshToken
-            val expiresAt = (obj["expires_at"] as? JsonPrimitive)?.longOrNull
-                ?: extractBasicTokenExp(newAccess)
-                ?: 0L
-            return credential.copy(
-                accessToken = newAccess,
-                refreshToken = newRefresh,
-                expiresAtSeconds = expiresAt,
-                providerName = obj.string("provider") ?: credential.providerName,
-                userId = obj.string("user_id") ?: credential.userId,
-            )
+        } catch (e: IOException) {
+            throw wrapNetworkError("刷新登录凭据失败", e)
         }
     }
 
     private fun refreshViaKeycloak(
         credential: HermesAuthCredential,
         client: OkHttpClient,
+        nowSeconds: () -> Long,
     ): HermesAuthCredential {
         val issuer = credential.issuer.trim().trimEnd('/')
         val clientId = credential.clientId.trim()
         if (issuer.isBlank() || clientId.isBlank()) {
-            throw HermesAuthExpiredException("缺少 OIDC 配置，请重新登录")
+            throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
         }
         val tokenEndpoint = resolveOidcTokenEndpoint(issuer, client)
         val fields = mutableListOf(
@@ -929,34 +1011,41 @@ object HermesAuthClient {
         }
         val body = fields.joinToString("&") { (k, v) -> "$k=${urlEncode(v)}" }
 
-        client.newCall(
-            Request.Builder()
-                .url(tokenEndpoint)
-                .post(body.toRequestBody(formMediaType))
-                .build(),
-        ).execute().use { res ->
-            val text = res.body.string()
-            if (res.code == 400 || res.code == 401 || res.code == 403) {
-                throw HermesAuthExpiredException("Keycloak 会话已过期，请重新登录（HTTP ${res.code}）")
+        try {
+            client.newCall(
+                Request.Builder()
+                    .url(tokenEndpoint)
+                    .post(body.toRequestBody(formMediaType))
+                    .build(),
+            ).execute().use { res ->
+                val text = res.body.string()
+                if (!res.isSuccessful) {
+                    if (isPermanentRefreshFailure(res.code, text)) {
+                        throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
+                    }
+                    throw IOException("刷新登录凭据暂时失败（HTTP ${res.code}）")
+                }
+                val obj = json.parseToJsonElement(text) as? JsonObject
+                    ?: throw IOException("Keycloak 刷新响应格式无效")
+                val newAccess = obj.string("id_token")
+                    ?: obj.string("access_token")
+                    ?: throw IOException("Keycloak 刷新响应缺少 id_token")
+                val newRefresh = obj.string("refresh_token")?.takeIf { it.isNotBlank() } ?: credential.refreshToken
+                val jwt = parseJwtClaims(newAccess)
+                val timing = resolveTokenTiming(nowSeconds(), obj, jwt, null)
+                return credential.copy(
+                    accessToken = newAccess,
+                    refreshToken = newRefresh,
+                    issuedAtSeconds = timing.issuedAtSeconds,
+                    expiresAtSeconds = timing.expiresAtSeconds,
+                    expiresInSeconds = timing.expiresInSeconds,
+                    userId = jwt?.displayUser ?: credential.userId,
+                    requiresReauth = false,
+                    reauthReason = "",
+                )
             }
-            if (!res.isSuccessful) {
-                throw IOException("刷新 Keycloak 令牌失败：HTTP ${res.code}")
-            }
-            val obj = json.parseToJsonElement(text) as? JsonObject
-                ?: throw IOException("Keycloak 刷新响应格式无效")
-            val newAccess = obj.string("id_token")
-                ?: obj.string("access_token")
-                ?: throw IOException("Keycloak 刷新响应缺少 id_token")
-            val newRefresh = obj.string("refresh_token")?.takeIf { it.isNotBlank() } ?: credential.refreshToken
-            val jwt = parseJwtClaims(newAccess)
-            val expiresIn = (obj["expires_in"] as? JsonPrimitive)?.longOrNull
-            val expiresAt = jwt?.exp ?: expiresIn?.let { System.currentTimeMillis() / 1000L + it } ?: 0L
-            return credential.copy(
-                accessToken = newAccess,
-                refreshToken = newRefresh,
-                expiresAtSeconds = expiresAt,
-                userId = jwt?.displayUser ?: credential.userId,
-            )
+        } catch (e: IOException) {
+            throw wrapNetworkError("刷新登录凭据失败", e)
         }
     }
 
@@ -1011,7 +1100,12 @@ object HermesAuthClient {
     }
 
     /**
-     * 解析当前可用 Access Token；临近过期或遇到 401（传入 [rejectedToken]）时按 provider 单飞自动续期。
+     * 解析当前可用 Access Token：
+     * - 剩余有效期 <= 20%（或已过期）时主动按 provider 单飞刷新并静默落盘，用户无感；
+     * - 收到服务端 401（传入 [rejectedToken]）时兜底刷新一次；
+     * - 仅当 refresh token 真正失效（如 `invalid_grant` / `session_expired`）时标记 `requiresReauth = true`
+     *   并抛出 [HermesAuthExpiredException]，由界面给出明确的重新登录引导；
+     * - 临时网络抖动/5xx 不清除登录态，不弹出「登录已过期」。
      */
     suspend fun resolveAccessToken(
         store: HermesCredentialStore,
@@ -1025,39 +1119,78 @@ object HermesAuthClient {
         if (cached == null) {
             return if (rejectedToken == null) provider.apiKey.trim().takeIf { it.isNotBlank() } else null
         }
+        if (cached.requiresReauth) {
+            throw HermesAuthExpiredException(cached.reauthReason.ifBlank { DEFAULT_REAUTH_MESSAGE })
+        }
+        val now = nowSeconds()
         val forceRefresh = rejectedToken != null && cached.accessToken == rejectedToken
-        if (!forceRefresh && !cached.needsRefresh(nowSeconds())) {
+        if (!forceRefresh && !cached.needsRefresh(now)) {
             return cached.accessToken
         }
         if (!cached.canAutoRefresh) {
-            return if (forceRefresh) null else cached.accessToken
+            if (forceRefresh) {
+                store.save(
+                    providerId,
+                    cached.copy(requiresReauth = true, reauthReason = DEFAULT_REAUTH_MESSAGE),
+                    silent = false,
+                )
+                throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
+            }
+            return cached.accessToken
         }
 
         val lock = refreshLocks.computeIfAbsent(providerId) { Mutex() }
         return lock.withLock {
             val latest = store.load(providerId) ?: return@withLock null
+            if (latest.requiresReauth) {
+                throw HermesAuthExpiredException(latest.reauthReason.ifBlank { DEFAULT_REAUTH_MESSAGE })
+            }
+            val currentNow = nowSeconds()
             val stillNeedsRefresh = (rejectedToken != null && latest.accessToken == rejectedToken) ||
-                latest.needsRefresh(nowSeconds())
+                latest.needsRefresh(currentNow)
             if (!stillNeedsRefresh) return@withLock latest.accessToken
-            if (!latest.canAutoRefresh) return@withLock if (rejectedToken != null) null else latest.accessToken
+            if (!latest.canAutoRefresh) {
+                if (rejectedToken != null) {
+                    store.save(
+                        providerId,
+                        latest.copy(requiresReauth = true, reauthReason = DEFAULT_REAUTH_MESSAGE),
+                        silent = false,
+                    )
+                    throw HermesAuthExpiredException(DEFAULT_REAUTH_MESSAGE)
+                }
+                return@withLock latest.accessToken
+            }
             val refreshed = try {
-                refreshCredential(provider.baseUrl, latest, client)
+                refreshCredential(provider.baseUrl, latest, client, nowSeconds)
             } catch (e: HermesAuthExpiredException) {
-                if (rejectedToken != null) return@withLock null
-                // 预刷新失败但本地 token 还没被服务端拒过时，仍允许试一次当前 token
-                return@withLock latest.accessToken.takeIf { it.isNotBlank() }
-            } catch (_: IOException) {
-                if (rejectedToken != null) return@withLock null
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: DEFAULT_REAUTH_MESSAGE
+                store.save(
+                    providerId,
+                    latest.copy(
+                        refreshToken = "",
+                        requiresReauth = true,
+                        reauthReason = reason,
+                    ),
+                    silent = false,
+                )
+                throw e
+            } catch (e: IOException) {
+                val alreadyExpired = latest.expiresAtSeconds > 0L && currentNow >= latest.expiresAtSeconds
+                if (rejectedToken != null || alreadyExpired) {
+                    throw e
+                }
+                // 临期预刷新遇临时网络波动且旧 access token 尚未过期，继续使用旧 token 不打扰用户
                 return@withLock latest.accessToken.takeIf { it.isNotBlank() }
             }
-            store.save(providerId, refreshed)
+            store.save(providerId, refreshed, silent = true)
             refreshed.accessToken
         }
     }
 
-    fun hasStoredCredential(context: Context, provider: ProviderSetting.Hermes): Boolean =
-        HermesCredentialStore.forContext(context).load(provider.id.toString()) != null ||
-            provider.apiKey.isNotBlank()
+    fun hasStoredCredential(context: Context, provider: ProviderSetting.Hermes): Boolean {
+        val cred = HermesCredentialStore.forContext(context).load(provider.id.toString())
+        return (cred != null && cred.isConnected) || provider.apiKey.isNotBlank()
+    }
 
     internal fun extractCookieValue(setCookieHeaders: List<String>, bareName: String): String? =
         extractCookiePair(setCookieHeaders, bareName)?.second
@@ -1084,7 +1217,7 @@ object HermesAuthClient {
         return null
     }
 
-    data class BasicTokenClaims(val sub: String?, val exp: Long?)
+    data class BasicTokenClaims(val sub: String?, val exp: Long?, val iat: Long? = null)
 
     fun parseBasicTokenClaims(token: String): BasicTokenClaims? = runCatching {
         val padded = token + "=".repeat((4 - token.length % 4) % 4)
@@ -1095,12 +1228,11 @@ object HermesAuthClient {
         BasicTokenClaims(
             sub = obj.string("sub"),
             exp = (obj["exp"] as? JsonPrimitive)?.longOrNull,
+            iat = (obj["iat"] as? JsonPrimitive)?.longOrNull,
         )
     }.getOrNull()
 
-    private fun extractBasicTokenExp(token: String): Long? = parseBasicTokenClaims(token)?.exp
-
-    data class JwtClaims(val exp: Long?, val displayUser: String?)
+    data class JwtClaims(val exp: Long?, val displayUser: String?, val iat: Long? = null)
 
     fun parseJwtClaims(jwt: String): JwtClaims? = runCatching {
         val parts = jwt.split('.')
@@ -1116,8 +1248,67 @@ object HermesAuthClient {
         JwtClaims(
             exp = (obj["exp"] as? JsonPrimitive)?.longOrNull,
             displayUser = user,
+            iat = (obj["iat"] as? JsonPrimitive)?.longOrNull,
         )
     }.getOrNull()
+
+    private data class TokenTiming(
+        val issuedAtSeconds: Long,
+        val expiresAtSeconds: Long,
+        val expiresInSeconds: Long,
+    )
+
+    private fun resolveTokenTiming(
+        nowSeconds: Long,
+        obj: JsonObject?,
+        jwt: JwtClaims?,
+        basic: BasicTokenClaims?,
+    ): TokenTiming {
+        val expiresInFromBody = (obj?.get("expires_in") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L } ?: 0L
+        val expiresAtFromBody = (obj?.get("expires_at") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+        val issuedAtFromBody = (obj?.get("issued_at") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+
+        val expiresAt = expiresAtFromBody
+            ?: jwt?.exp?.takeIf { it > 0L }
+            ?: basic?.exp?.takeIf { it > 0L }
+            ?: expiresInFromBody.takeIf { it > 0L }?.let { nowSeconds + it }
+            ?: 0L
+        val issuedAt = issuedAtFromBody
+            ?: jwt?.iat?.takeIf { it > 0L }
+            ?: basic?.iat?.takeIf { it > 0L }
+            ?: if (expiresAt > 0L && expiresInFromBody > 0L && expiresAt > expiresInFromBody) {
+                expiresAt - expiresInFromBody
+            } else {
+                nowSeconds
+            }
+        val expiresIn = when {
+            expiresInFromBody > 0L -> expiresInFromBody
+            expiresAt > issuedAt -> expiresAt - issuedAt
+            else -> 0L
+        }
+        return TokenTiming(
+            issuedAtSeconds = issuedAt,
+            expiresAtSeconds = expiresAt,
+            expiresInSeconds = expiresIn,
+        )
+    }
+
+    private fun isPermanentRefreshFailure(httpCode: Int, body: String): Boolean {
+        val errorCode = runCatching {
+            (json.parseToJsonElement(body) as? JsonObject)?.string("error")?.lowercase()
+        }.getOrNull().orEmpty()
+        if (errorCode in PERMANENT_REFRESH_ERROR_CODES) return true
+        val detail = extractErrorDetail(body)?.lowercase().orEmpty()
+        if (
+            "invalid_grant" in detail ||
+            "session_expired" in detail ||
+            "revoked" in detail ||
+            "refresh token expired" in detail
+        ) {
+            return true
+        }
+        return httpCode == 400 || httpCode == 401 || httpCode == 403
+    }
 
     private fun resolveOidcTokenEndpoint(issuer: String, client: OkHttpClient): String {
         val clean = issuer.trim().trimEnd('/')
