@@ -67,6 +67,7 @@ import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.service.MediaCreationForegroundService
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
@@ -153,6 +154,8 @@ private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
 private const val EXTRA_CONVERSATION_ID = "conversationId"
 private const val EXTRA_DEBUG_PROVIDER_ID = "debug_provider_id"
+private const val EXTRA_DEBUG_HERMES_PROJECT = "hermes_project"
+private const val EXTRA_DEBUG_NEW_CHAT = "new_chat"
 
 /** 打开指定会话的聊天页 */
 fun conversationIntent(context: Context, conversationId: String): Intent =
@@ -165,6 +168,7 @@ class RouteActivity : ComponentActivity() {
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
     private val mediaCreationRepository by inject<MediaCreationRepository>()
+    private val hermesSessionHub by inject<HermesSessionHub>()
     private var navStack: MutableList<NavKey>? = null
     private val pendingIntents = ArrayDeque<Intent>()
 
@@ -235,10 +239,31 @@ class RouteActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent) {
+        val debugProjectRequested = BuildConfig.DEBUG && intent.hasExtra(EXTRA_DEBUG_HERMES_PROJECT)
+        if (debugProjectRequested) {
+            // 在导航栈和首屏会话初始化前同步写入目标项目覆盖，避免首屏草稿先落到默认项目
+            hermesSessionHub.setTargetProjectOverrideSync(intent.getStringExtra(EXTRA_DEBUG_HERMES_PROJECT))
+        }
         val backStack = navStack ?: run {
             // Compose 尚未创建导航栈，待就绪后处理。
             pendingIntents.addLast(intent)
             return
+        }
+        if (debugProjectRequested) {
+            val rawProject = intent.getStringExtra(EXTRA_DEBUG_HERMES_PROJECT)
+            val openNewChat = intent.getBooleanExtra(EXTRA_DEBUG_NEW_CHAT, false)
+            lifecycleScope.launch {
+                hermesSessionHub.selectOrCreateProject(
+                    projectName = rawProject,
+                    pinForNewSessions = true,
+                )
+                if (openNewChat) {
+                    val destination = Screen.Chat(id = Uuid.random().toString())
+                    if (backStack.lastOrNull() != destination) {
+                        backStack.add(destination)
+                    }
+                }
+            }
         }
         val destination = when (intent.action) {
             ACTION_TRANSLATE -> Screen.Translator

@@ -14,6 +14,12 @@ interface FolderDAO {
     @Query("SELECT * FROM conversation_folder WHERE assistant_id = :assistantId ORDER BY sort_index ASC, create_at ASC")
     fun getFoldersOfAssistant(assistantId: String): Flow<List<FolderEntity>>
 
+    @Query("SELECT * FROM conversation_folder WHERE assistant_id = :assistantId ORDER BY sort_index ASC, create_at ASC")
+    suspend fun getFoldersOfAssistantOnce(assistantId: String): List<FolderEntity>
+
+    @Query("SELECT * FROM conversation_folder WHERE assistant_id = :assistantId AND name = :name LIMIT 1")
+    suspend fun getFolderByName(assistantId: String, name: String): FolderEntity?
+
     @Query("SELECT * FROM conversation_folder WHERE id = :id")
     suspend fun getFolderById(id: String): FolderEntity?
 

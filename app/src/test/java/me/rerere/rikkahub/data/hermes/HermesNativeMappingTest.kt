@@ -12,6 +12,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -187,5 +188,60 @@ class HermesNativeMappingTest {
 
         val merged = dedupeAndOrderHermesRows(page2Older + page1Recent)
         assertEquals(listOf("443", "471", "472", "500"), merged.map { it["id"].toString() })
+    }
+
+    @Test
+    fun `hermesWorkspaceFolderId is deterministic per assistant and workspace name`() {
+        val otherAssistant = Uuid.random()
+        val id1 = hermesWorkspaceFolderId(DEFAULT_ASSISTANT_ID, "testproject")
+        val id2 = hermesWorkspaceFolderId(DEFAULT_ASSISTANT_ID, " testproject ")
+        val idDifferentName = hermesWorkspaceFolderId(DEFAULT_ASSISTANT_ID, "other")
+        val idDifferentAssistant = hermesWorkspaceFolderId(otherAssistant, "testproject")
+
+        assertEquals(id1, id2)
+        assertNotEquals(id1, idDifferentName)
+        assertNotEquals(id1, idDifferentAssistant)
+    }
+
+    @Test
+    fun `toNativeConversationStub propagates workspace folderId and registry tracks syncedWorkspace`() {
+        val storage = InMemoryRegistryStorage()
+        val registry = HermesSessionRegistry(storage)
+        val providerId = Uuid.random()
+        val modelId = Uuid.random()
+        val folderId = hermesWorkspaceFolderId(DEFAULT_ASSISTANT_ID, "testproject")
+
+        val convId = registry.resolveOrRegisterSynced(
+            providerId = providerId,
+            profileKey = "default",
+            serverSessionId = "server-ws-1",
+            syncedWorkspace = "testproject",
+        )
+        assertEquals("testproject", registry.getByRemoteKey(providerId, "default", "server-ws-1")?.syncedWorkspace)
+
+        val stub = HermesSessionSummary(
+            id = "server-ws-1",
+            title = "Workspace Chat",
+            preview = "",
+            startedAt = 1_700_000_000.0,
+            messageCount = 2,
+            workspace = "testproject",
+        ).toNativeConversationStub(
+            conversationId = convId,
+            assistantId = DEFAULT_ASSISTANT_ID,
+            modelId = modelId,
+            folderId = folderId,
+        )
+        assertEquals(folderId, stub.folderId)
+
+        // When server later clears workspace, registry reflects null after reload
+        registry.resolveOrRegisterSynced(
+            providerId = providerId,
+            profileKey = "default",
+            serverSessionId = "server-ws-1",
+            syncedWorkspace = null,
+        )
+        val reloaded = HermesSessionRegistry(storage)
+        assertNull(reloaded.getByRemoteKey(providerId, "default", "server-ws-1")?.syncedWorkspace)
     }
 }
