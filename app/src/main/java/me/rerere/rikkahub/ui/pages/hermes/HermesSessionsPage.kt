@@ -292,12 +292,13 @@ fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? =
         },
     ) { padding ->
         val current = selected
-        if (current != null) {
+        val currentRoom = current?.let { rooms[it.id] }
+        if (current != null && currentRoom != null) {
             key(current.id) {
                 HermesSessionChat(
                     provider = provider,
                     requestScope = sessions.requestScope(current.id),
-                    room = rooms.getValue(current.id),
+                    room = currentRoom,
                     onOpenSettings = openHermesLoginSettings,
                     modifier = Modifier.padding(padding),
                 )

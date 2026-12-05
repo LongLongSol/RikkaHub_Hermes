@@ -48,12 +48,24 @@ internal class HermesSessionState(
 
     suspend fun open() {
         subscription = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            gateway.collectResumedTurns(onTranscriptSnapshot = { snapshot ->
-                messages = snapshot.uiMessages
-                running = snapshot.running
-                snapshotReady.complete(Unit)
-            }) { resumed ->
-                collectTurn(resumed.chunks)
+            try {
+                gateway.collectResumedTurns(onTranscriptSnapshot = { snapshot ->
+                    messages = snapshot.uiMessages
+                    running = snapshot.running
+                    snapshotReady.complete(Unit)
+                }) { resumed ->
+                    collectTurn(resumed.chunks)
+                }
+                if (!snapshotReady.isCompleted) {
+                    snapshotReady.completeExceptionally(java.io.IOException("Hermes 会话连接已关闭"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!snapshotReady.isCompleted) {
+                    snapshotReady.completeExceptionally(e)
+                }
+                error = e.message ?: "Hermes 连接失败"
             }
         }
         gateway.ensureConnected()
@@ -63,7 +75,7 @@ internal class HermesSessionState(
                 gateway.watchConnection()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 error = e.message ?: "Hermes 连接失败"
             }
         }
@@ -119,7 +131,15 @@ internal class HermesSessionState(
     }
 
     fun interrupt() {
-        scope.launch { gateway.interrupt() }
+        scope.launch {
+            try {
+                gateway.interrupt()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                error = e.message ?: "中断请求失败"
+            }
+        }
     }
 
     fun clearError() {

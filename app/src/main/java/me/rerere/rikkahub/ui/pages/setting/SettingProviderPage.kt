@@ -67,7 +67,10 @@ import androidx.compose.ui.util.fastForEachIndexed
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.toast.ToastType
 import kotlin.uuid.Uuid
+import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -618,7 +621,15 @@ private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
                         Surface(
                             onClick = {
                                 showSheet = false
-                                onAdd(template.copyProvider(Uuid.random()))
+                                val created = if (template is ProviderSetting.Hermes) {
+                                    template.copyProvider(
+                                        id = Uuid.random(),
+                                        models = listOf(Model(modelId = "hermes", displayName = "Hermes")),
+                                    )
+                                } else {
+                                    template.copyProvider(Uuid.random())
+                                }
+                                onAdd(created)
                             },
                             shape = cardGroupItemShape(index, templates.size),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -684,6 +695,16 @@ private fun ProviderItem(
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val hermesConnection = remember(provider, credVersion) {
+        if (provider is ProviderSetting.Hermes) {
+            val cred = HermesCredentialStore.forContext(context).load(provider.id.toString())
+            HermesAuthManager.describeConnection(cred, provider.apiKey)
+        } else {
+            null
+        }
+    }
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),
@@ -701,10 +722,18 @@ private fun ProviderItem(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AutoAIIcon(
-                name = provider.name,
-                modifier = Modifier.size(40.dp)
-            )
+            if (provider is ProviderSetting.Hermes) {
+                Icon(
+                    imageVector = HugeIcons.ServerStack01,
+                    contentDescription = null,
+                    modifier = Modifier.size(40.dp),
+                )
+            } else {
+                AutoAIIcon(
+                    name = provider.name,
+                    modifier = Modifier.size(40.dp)
+                )
+            }
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -717,7 +746,11 @@ private fun ProviderItem(
                 )
                 ProvideTextStyle(MaterialTheme.typography.labelSmall) {
                     CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
-                        provider.shortDescription()
+                        if (provider is ProviderSetting.Hermes) {
+                            Text(stringResource(R.string.setting_provider_hermes_desc))
+                        } else {
+                            provider.shortDescription()
+                        }
                     }
                 }
                 FlowRow(
@@ -727,13 +760,21 @@ private fun ProviderItem(
                     Tag(type = if (provider.enabled) TagType.SUCCESS else TagType.WARNING) {
                         Text(stringResource(if (provider.enabled) R.string.setting_provider_page_enabled else R.string.setting_provider_page_disabled))
                     }
-                    Tag(type = TagType.INFO) {
-                        Text(
-                            stringResource(
-                                R.string.setting_provider_page_model_count,
-                                provider.models.size
+                    if (hermesConnection != null) {
+                        Tag(type = if (hermesConnection.connected) TagType.SUCCESS else TagType.WARNING) {
+                            val label = hermesConnection.accountLabel?.let { "${hermesConnection.statusLabel} · $it" }
+                                ?: hermesConnection.statusLabel
+                            Text(label)
+                        }
+                    } else {
+                        Tag(type = TagType.INFO) {
+                            Text(
+                                stringResource(
+                                    R.string.setting_provider_page_model_count,
+                                    provider.models.size
+                                )
                             )
-                        )
+                        }
                     }
                     if (provider.name == "AiHubMix") {
                         Tag(type = TagType.INFO) {

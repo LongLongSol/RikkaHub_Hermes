@@ -13,6 +13,7 @@ import io.ktor.websocket.RawWebSocket
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,7 +71,8 @@ internal class HermesAttachmentSocket(
         baseClient.pingIntervalMillis.takeIf { it > 0 }?.toLong() ?: DEFAULT_PING_INTERVAL_MS
 
     private val socketJobs = SupervisorJob()
-    private val scope = CoroutineScope(socketJobs + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(socketJobs + Dispatchers.IO + exceptionHandler)
     private val random = SecureRandom()
 
     override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
@@ -317,8 +319,10 @@ internal class HermesAttachmentSocket(
             sendQueue.trySend(Outgoing.Close(code, reason.orEmpty()))
             sendQueue.close()
             scope.launch {
-                val finished = withTimeoutOrNull(CLOSE_TIMEOUT_MS) { job.join() }
-                if (finished == null) this@Socket.cancel()
+                runCatching {
+                    val finished = withTimeoutOrNull(CLOSE_TIMEOUT_MS) { job.join() }
+                    if (finished == null) this@Socket.cancel()
+                }
             }
             return true
         }

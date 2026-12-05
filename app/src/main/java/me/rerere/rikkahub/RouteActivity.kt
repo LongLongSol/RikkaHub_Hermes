@@ -136,7 +136,6 @@ import me.rerere.rikkahub.ui.pages.setting.SettingMediaProviderDetailPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSpeechPage
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.ui.pages.hermes.HermesSessionsPage
-import me.rerere.rikkahub.ui.pages.setting.SettingHermesPage
 import me.rerere.rikkahub.ui.pages.setting.SettingWebPage
 import me.rerere.rikkahub.ui.pages.quickstart.QuickStartPage
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
@@ -238,20 +237,6 @@ class RouteActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: Intent) {
-        // Hermes 的 OIDC 回调：hermesclient://callback?code=…
-        if (intent.data?.scheme == "hermesclient") {
-            val rawUri = intent.dataString.orEmpty()
-            val handled = me.rerere.rikkahub.data.hermes.HermesAuthManager.handleCallback(
-                context = this,
-                uri = rawUri,
-                client = okHttpClient,
-                settingsStore = settingsStore,
-            )
-            if (!handled) {
-                me.rerere.rikkahub.data.hermes.HermesManager.handleCallback(rawUri, okHttpClient)
-            }
-            return
-        }
         val backStack = navStack ?: run {
             // Compose 尚未创建导航栈，待就绪后处理。
             pendingIntents.addLast(intent)
@@ -580,10 +565,6 @@ class RouteActivity : ComponentActivity() {
                                 SettingWebPage()
                             }
 
-                            entry<Screen.SettingHermes> {
-                                SettingHermesPage()
-                            }
-
                             entry<Screen.HermesSessions> { key ->
                                 val provider = settings.providers.filterIsInstance<ProviderSetting.Hermes>()
                                     .firstOrNull { it.id.toString() == key.providerId }
@@ -841,9 +822,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingWeb : Screen
-
-    @Serializable
-    data object SettingHermes : Screen
 
     @Serializable
     data class HermesSessions(val providerId: String) : Screen

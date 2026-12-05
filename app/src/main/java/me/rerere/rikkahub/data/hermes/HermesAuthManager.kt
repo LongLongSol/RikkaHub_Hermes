@@ -1,10 +1,16 @@
 package me.rerere.rikkahub.data.hermes
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,249 +21,177 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
-import me.rerere.ai.provider.providers.hermes.HermesAuthDiscovery
-import me.rerere.ai.provider.providers.hermes.HermesAuthMethod
+import me.rerere.ai.provider.providers.hermes.HermesAuthExpiredException
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
+import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import okhttp3.OkHttpClient
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLException
+import kotlin.time.Duration.Companion.minutes
+
+private const val TAG = "HermesAuthManager"
 
 sealed interface HermesLoginUiState {
     data object Idle : HermesLoginUiState
     data class Working(val message: String) : HermesLoginUiState
-    data class WaitingBrowser(val message: String = "请在浏览器中完成 Keycloak 登录…") : HermesLoginUiState
+    data class WaitingBrowser(val message: String = "请在浏览器中完成登录，完成后返回应用…") : HermesLoginUiState
     data class Success(val message: String) : HermesLoginUiState
     data class Error(val message: String) : HermesLoginUiState
 }
 
+data class HermesConnectionDisplay(
+    val connected: Boolean,
+    val statusLabel: String,
+    val accountLabel: String?,
+    val detail: String,
+)
+
 /**
- * 协调 `ProviderSetting.Hermes` 的密码登录、Keycloak OIDC PKCE 回调（`hermesclient://callback`）、
- * 手动粘贴长期令牌的本地加密存储，以及网关认证方式探测。
+ * 协调 `ProviderSetting.Hermes` 的统一连接/登录流程：
+ * - 只需填写服务器地址，点击「连接 / 登录」后先检查网关可达性与认证方式；
+ * - 通过本地回环回调（RFC 8252 `http://127.0.0.1:<port>/callback`）打开服务端 `/auth/native/authorize` 登录页，
+ *   回调换取 token 后存入 Android Keystore AES-256-GCM 加密库并验证连通性；
+ * - 所有网络与系统异常一律收敛为可重试错误态，绝不崩溃进程。
  */
 object HermesAuthManager {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.w(TAG, "Unhandled Hermes auth coroutine error", throwable)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
+    private val callbackServer = OAuthLoopbackCallbackServer(
+        port = 0,
+        callbackPath = "/callback",
+        redirectHost = "127.0.0.1",
+    )
+    private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val authorizationTimeout = 5.minutes
 
     private val _uiState = MutableStateFlow<Map<String, HermesLoginUiState>>(emptyMap())
     val uiState: StateFlow<Map<String, HermesLoginUiState>> = _uiState.asStateFlow()
-
-    private val _discovery = MutableStateFlow<Map<String, HermesAuthDiscovery>>(emptyMap())
-    val discovery: StateFlow<Map<String, HermesAuthDiscovery>> = _discovery.asStateFlow()
-
-    private val expiryFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
     fun clearMessage(providerId: String) {
         setState(providerId, HermesLoginUiState.Idle)
     }
 
-    fun probeGateway(providerId: String, baseUrl: String, client: OkHttpClient) {
-        val cleanUrl = baseUrl.trim()
-        if (cleanUrl.isBlank()) {
-            setState(providerId, HermesLoginUiState.Error("请先填写 Hermes 服务器地址"))
-            return
-        }
-        setState(providerId, HermesLoginUiState.Working("正在检测网关认证方式…"))
-        scope.launch {
-            runCatching { HermesAuthClient.discover(cleanUrl, client) }
-                .onSuccess { info ->
-                    _discovery.update { it + (providerId to info) }
-                    val summary = if (!info.authRequired) {
-                        "网关未开启鉴权"
-                    } else if (info.providers.isEmpty()) {
-                        "网关需要认证（未公布登录方式，可粘贴令牌）"
-                    } else {
-                        "支持认证：" + info.providers.joinToString(" · ") { it.displayName }
-                    }
-                    setState(providerId, HermesLoginUiState.Success(summary))
-                }
-                .onFailure { e ->
-                    setState(providerId, HermesLoginUiState.Error(e.message ?: "无法连接 Hermes 网关"))
-                }
-        }
+    fun cancelLogin(providerId: String) {
+        activeJobs.remove(providerId)?.cancel()
+        setState(providerId, HermesLoginUiState.Idle)
     }
 
-    fun loginWithPassword(
+    /**
+     * 统一入口：检查服务器地址 → 打开服务端登录页（PKCE + loopback 回调）→ 换取并加密保存 token → 验证连通。
+     */
+    fun startConnectLogin(
         context: Context,
         provider: ProviderSetting.Hermes,
-        username: String,
-        password: String,
         client: OkHttpClient,
         settingsStore: SettingsStore? = null,
         onSyncedProvider: ((ProviderSetting.Hermes) -> Unit)? = null,
     ) {
         val providerId = provider.id.toString()
-        val baseUrl = provider.baseUrl.trim()
-        val user = username.trim()
+        val baseUrl = provider.baseUrl.trim().trimEnd('/')
         if (baseUrl.isBlank()) {
             setState(providerId, HermesLoginUiState.Error("请先填写 Hermes 服务器地址"))
             return
         }
-        if (user.isBlank() || password.isEmpty()) {
-            setState(providerId, HermesLoginUiState.Error("请输入用户名和密码"))
+        if (!HermesAuthClient.isValidServerUrl(baseUrl)) {
+            setState(providerId, HermesLoginUiState.Error("服务器地址格式无效，请以 http:// 或 https:// 开头"))
             return
         }
-        setState(providerId, HermesLoginUiState.Working("正在使用账号密码登录…"))
-        val appContext = context.applicationContext
-        scope.launch {
-            runCatching {
-                val discoveredProvider = _discovery.value[providerId]?.passwordProviderName ?: "basic"
-                val credential = HermesAuthClient.loginWithPassword(
-                    baseUrl = baseUrl,
-                    username = user,
-                    password = password,
-                    client = client,
-                    providerName = discoveredProvider,
-                )
-                val verification = HermesAuthClient.verifyToken(baseUrl, credential.accessToken, client)
-                val finalCred = credential.copy(
-                    userId = credential.userId.ifBlank { verification.userId.orEmpty() }.ifBlank { user },
-                    providerName = credential.providerName.ifBlank { verification.provider.orEmpty() },
-                )
-                HermesCredentialStore.forContext(appContext).save(providerId, finalCred)
-                val updated = provider.copy(baseUrl = baseUrl, username = user, apiKey = "")
-                persistProviderFields(settingsStore, updated)
-                updated to finalCred
-            }.onSuccess { (updated, cred) ->
-                withContext(Dispatchers.Main) { onSyncedProvider?.invoke(updated) }
-                val renewHint = if (cred.canAutoRefresh) "，已启用 30 天自动续期" else ""
-                setState(providerId, HermesLoginUiState.Success("已登录（${cred.userId.ifBlank { user }}）$renewHint"))
-            }.onFailure { e ->
-                setState(providerId, HermesLoginUiState.Error(e.message ?: "账号密码登录失败"))
-            }
-        }
-    }
 
-    fun startKeycloakLogin(
-        context: Context,
-        provider: ProviderSetting.Hermes,
-        scopeStr: String = HermesAuthClient.DEFAULT_OIDC_SCOPE,
-        settingsStore: SettingsStore? = null,
-    ) {
-        val providerId = provider.id.toString()
+        activeJobs.remove(providerId)?.cancel()
         val appContext = context.applicationContext
-        val cleanProvider = provider.copy(
-            baseUrl = provider.baseUrl.trim(),
-            issuer = provider.issuer.trim(),
-            clientId = provider.clientId.trim(),
-        )
-        runCatching {
-            val store = HermesCredentialStore.forContext(appContext)
-            val url = HermesAuthClient.startKeycloakLogin(
-                providerId = providerId,
-                baseUrl = cleanProvider.baseUrl,
-                issuer = cleanProvider.issuer,
-                clientId = cleanProvider.clientId,
-                store = store,
-                scope = scopeStr,
-            )
-            scope.launch { persistProviderFields(settingsStore, cleanProvider) }
+        val job = scope.launch {
             try {
-                CustomTabsOAuthAuthorizationLauncher.launch(context, url)
-            } catch (_: Exception) {
-                val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(fallback)
-            }
-        }.onSuccess {
-            setState(providerId, HermesLoginUiState.WaitingBrowser())
-        }.onFailure { e ->
-            setState(providerId, HermesLoginUiState.Error(e.message ?: "无法拉起 Keycloak 登录"))
-        }
-    }
+                setState(providerId, HermesLoginUiState.Working("正在连接服务器…"))
+                val cleanedProvider = provider.copy(baseUrl = baseUrl)
+                persistProviderFields(settingsStore, cleanedProvider)
+                notifySynced(onSyncedProvider, cleanedProvider)
 
-    /**
-     * Activity 收到 `hermesclient://callback` 时调用；返回 true 表示由新版 Provider 认证流程接管。
-     */
-    fun handleCallback(
-        context: Context,
-        uri: String,
-        client: OkHttpClient,
-        settingsStore: SettingsStore? = null,
-    ): Boolean {
-        val appContext = context.applicationContext
-        val store = HermesCredentialStore.forContext(appContext)
-        val pending = store.loadPendingOidc() ?: return false
-        val providerId = pending.providerId
-        setState(providerId, HermesLoginUiState.Working("正在完成 Keycloak 登录并验证网关…"))
-        scope.launch {
-            runCatching {
-                val (pid, credential) = HermesAuthClient.completeKeycloakCallback(uri, store, client)
-                val verification = runCatching {
-                    HermesAuthClient.verifyToken(pending.baseUrl, credential.accessToken, client)
-                }.getOrNull()
-                if (verification != null && credential.userId.isBlank() && !verification.userId.isNullOrBlank()) {
-                    store.save(pid, credential.copy(userId = verification.userId.orEmpty()))
+                val discovery = HermesAuthClient.discover(baseUrl, client)
+                if (!discovery.authRequired) {
+                    setState(providerId, HermesLoginUiState.Success("服务器已连通（免登录模式）"))
+                    return@launch
                 }
-                clearPlaintextApiKey(settingsStore, pid)
-                Triple(pid, credential, verification != null)
-            }.onSuccess { (pid, cred, verified) ->
-                val userLabel = cred.userId.ifBlank { "Keycloak" }
-                val statusSuffix = if (verified) {
-                    if (cred.canAutoRefresh) "，已验证且支持自动续期" else "，已验证可用"
-                } else {
-                    "，令牌已加密保存"
+                if (!discovery.supportsNativePkce) {
+                    setState(
+                        providerId,
+                        HermesLoginUiState.Error("该 Hermes 服务器未启用浏览器原生登录（native_pkce），请升级或检查服务端配置"),
+                    )
+                    return@launch
                 }
-                setState(pid, HermesLoginUiState.Success("Keycloak 登录成功（$userLabel）$statusSuffix"))
-            }.onFailure { e ->
-                setState(providerId, HermesLoginUiState.Error(e.message ?: "Keycloak 登录失败"))
-            }
-        }
-        return true
-    }
 
-    fun saveManualToken(
-        context: Context,
-        provider: ProviderSetting.Hermes,
-        rawToken: String,
-        verifyFirst: Boolean,
-        client: OkHttpClient,
-        settingsStore: SettingsStore? = null,
-        onSyncedProvider: ((ProviderSetting.Hermes) -> Unit)? = null,
-    ) {
-        val providerId = provider.id.toString()
-        val token = rawToken.trim()
-        val baseUrl = provider.baseUrl.trim()
-        if (token.isBlank()) {
-            setState(providerId, HermesLoginUiState.Error("请先粘贴访问令牌"))
-            return
-        }
-        setState(providerId, HermesLoginUiState.Working(if (verifyFirst) "正在验证并加密保存令牌…" else "正在加密保存令牌…"))
-        val appContext = context.applicationContext
-        scope.launch {
-            runCatching {
-                val verification = if (verifyFirst && baseUrl.isNotBlank()) {
-                    HermesAuthClient.verifyToken(baseUrl, token, client)
-                } else {
-                    null
+                // 为回环回调分配临时端口；前台服务不可用时平滑降级为普通回环监听，避免崩进程
+                val state = HermesAuthClient.generateState()
+                val session = try {
+                    callbackServer.openSession(appContext, state)
+                } catch (_: Exception) {
+                    callbackServer.openSession(state)
                 }
-                val jwt = HermesAuthClient.parseJwtClaims(token)
-                val basic = HermesAuthClient.parseBasicTokenClaims(token)
-                val cred = HermesAuthCredential(
-                    accessToken = token,
-                    authMethod = HermesAuthMethod.MANUAL_TOKEN,
-                    providerName = verification?.provider.orEmpty(),
-                    userId = verification?.userId ?: jwt?.displayUser ?: basic?.sub.orEmpty(),
-                    expiresAtSeconds = jwt?.exp ?: basic?.exp ?: 0L,
-                )
-                HermesCredentialStore.forContext(appContext).save(providerId, cred)
-                val updated = provider.copy(baseUrl = baseUrl, apiKey = "")
-                persistProviderFields(settingsStore, updated)
-                updated to (verification != null)
-            }.onSuccess { (updated, verified) ->
-                withContext(Dispatchers.Main) { onSyncedProvider?.invoke(updated) }
-                setState(
-                    providerId,
-                    HermesLoginUiState.Success(
-                        if (verified) "令牌验证通过，已加密保存" else "令牌已本地加密保存",
-                    ),
-                )
-            }.onFailure { e ->
-                setState(providerId, HermesLoginUiState.Error(e.message ?: "令牌保存或验证失败"))
+
+                try {
+                    val loginReq = HermesAuthClient.createNativeLoginRequest(
+                        baseUrl = baseUrl,
+                        redirectUri = session.redirectUri,
+                        state = state,
+                    )
+
+                    withContext(Dispatchers.Main) {
+                        launchBrowser(context, appContext, loginReq.authorizeUrl)
+                    }
+                    setState(providerId, HermesLoginUiState.WaitingBrowser())
+
+                    val callback = session.awaitCallback(authorizationTimeout)
+                        ?: throw IOException("登录等待超时，请重试")
+                    if (!callback.error.isNullOrBlank()) {
+                        val detail = listOfNotNull(callback.error, callback.errorDescription)
+                            .filter { it.isNotBlank() }
+                            .joinToString("：")
+                        throw IOException("登录未完成：$detail")
+                    }
+                    val code = callback.code?.takeIf { it.isNotBlank() }
+                        ?: throw IOException("登录回调缺少授权码，请重试")
+
+                    setState(providerId, HermesLoginUiState.Working("正在保存凭据并验证连通…"))
+                    val rawCredential = HermesAuthClient.exchangeNativeBrokerCode(
+                        baseUrl = baseUrl,
+                        code = code,
+                        codeVerifier = loginReq.codeVerifier,
+                        client = client,
+                    )
+                    val verification = HermesAuthClient.verifyToken(baseUrl, rawCredential.accessToken, client)
+                    val finalCredential = rawCredential.copy(
+                        userId = rawCredential.userId.ifBlank { verification.userId.orEmpty() },
+                        providerName = rawCredential.providerName.ifBlank { verification.provider.orEmpty() },
+                    )
+                    HermesCredentialStore.forContext(appContext).save(providerId, finalCredential)
+                    val synced = cleanedProvider.copy(apiKey = "")
+                    persistProviderFields(settingsStore, synced)
+                    notifySynced(onSyncedProvider, synced)
+
+                    val accountSuffix = finalCredential.userId.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                    setState(providerId, HermesLoginUiState.Success("已连接并验证通过$accountSuffix"))
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { session.close() }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Hermes connect/login failed", e)
+                setState(providerId, HermesLoginUiState.Error(formatFriendlyError(e)))
             }
         }
+        activeJobs[providerId] = job
+        job.invokeOnCompletion { activeJobs.remove(providerId, job) }
     }
 
     fun verifyCurrentCredential(
@@ -266,19 +200,25 @@ object HermesAuthManager {
         client: OkHttpClient,
     ) {
         val providerId = provider.id.toString()
-        val baseUrl = provider.baseUrl.trim()
+        val baseUrl = provider.baseUrl.trim().trimEnd('/')
         if (baseUrl.isBlank()) {
             setState(providerId, HermesLoginUiState.Error("请先填写 Hermes 服务器地址"))
             return
         }
-        setState(providerId, HermesLoginUiState.Working("正在验证当前凭据…"))
+        if (!HermesAuthClient.isValidServerUrl(baseUrl)) {
+            setState(providerId, HermesLoginUiState.Error("服务器地址格式无效，请以 http:// 或 https:// 开头"))
+            return
+        }
+
+        activeJobs.remove(providerId)?.cancel()
         val appContext = context.applicationContext
-        scope.launch {
-            runCatching {
+        val job = scope.launch {
+            try {
+                setState(providerId, HermesLoginUiState.Working("正在验证服务器连通性…"))
                 val store = HermesCredentialStore.forContext(appContext)
                 val token = HermesAuthClient.resolveAccessToken(store, provider, client, rejectedToken = null)
-                    ?: throw IllegalStateException("尚未登录或未配置令牌")
-                try {
+                    ?: throw HermesAuthExpiredException("尚未登录，请点击「连接 / 登录」")
+                val verification = try {
                     HermesAuthClient.verifyToken(baseUrl, token, client)
                 } catch (firstErr: Exception) {
                     val refreshed = HermesAuthClient.resolveAccessToken(store, provider, client, rejectedToken = token)
@@ -288,13 +228,17 @@ object HermesAuthManager {
                         throw firstErr
                     }
                 }
-            }.onSuccess { v ->
-                val who = listOfNotNull(v.userId, v.provider).joinToString(" · ").ifBlank { "有效" }
-                setState(providerId, HermesLoginUiState.Success("验证通过，可正常签发 WS 票据（$who）"))
-            }.onFailure { e ->
-                setState(providerId, HermesLoginUiState.Error(e.message ?: "凭据验证失败"))
+                val who = verification.userId?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                setState(providerId, HermesLoginUiState.Success("连接正常$who"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Hermes verify failed", e)
+                setState(providerId, HermesLoginUiState.Error(formatFriendlyError(e)))
             }
         }
+        activeJobs[providerId] = job
+        job.invokeOnCompletion { activeJobs.remove(providerId, job) }
     }
 
     fun logout(
@@ -304,87 +248,104 @@ object HermesAuthManager {
         onSyncedProvider: ((ProviderSetting.Hermes) -> Unit)? = null,
     ) {
         val providerId = provider.id.toString()
+        activeJobs.remove(providerId)?.cancel()
         HermesCredentialStore.forContext(context.applicationContext).clear(providerId)
         val updated = provider.copy(apiKey = "")
-        scope.launch { persistProviderFields(settingsStore, updated) }
-        onSyncedProvider?.invoke(updated)
-        setState(providerId, HermesLoginUiState.Success("已清除本地凭据"))
+        scope.launch {
+            runCatching { persistProviderFields(settingsStore, updated) }
+            notifySynced(onSyncedProvider, updated)
+        }
+        setState(providerId, HermesLoginUiState.Idle)
+    }
+
+    fun describeConnection(credential: HermesAuthCredential?, legacyApiKey: String): HermesConnectionDisplay {
+        if (credential == null) {
+            if (legacyApiKey.isNotBlank()) {
+                return HermesConnectionDisplay(
+                    connected = true,
+                    statusLabel = "已连接",
+                    accountLabel = null,
+                    detail = "正在使用已保存的访问令牌，建议重新登录以启用加密自动续期",
+                )
+            }
+            return HermesConnectionDisplay(
+                connected = false,
+                statusLabel = "未连接",
+                accountLabel = null,
+                detail = "填写服务器地址后点击「连接 / 登录」",
+            )
+        }
+        val account = credential.userId.trim().takeIf { it.isNotBlank() }
+        val detail = if (account != null) {
+            "当前账号：$account"
+        } else {
+            "已通过本地 Keystore 加密保存"
+        }
+        return HermesConnectionDisplay(
+            connected = true,
+            statusLabel = "已连接",
+            accountLabel = account,
+            detail = detail,
+        )
     }
 
     fun describeCredential(credential: HermesAuthCredential?, legacyApiKey: String): Pair<String, String> {
-        if (credential == null) {
-            return if (legacyApiKey.isNotBlank()) {
-                "已填写明文令牌" to "建议点击下方按钮转存至本地加密库"
-            } else {
-                "未登录" to "请选择账号密码、Keycloak 或长期令牌完成认证"
+        val display = describeConnection(credential, legacyApiKey)
+        return display.statusLabel to display.detail
+    }
+
+    internal fun formatFriendlyError(error: Throwable): String = when (error) {
+        is HermesAuthExpiredException -> error.message?.takeIf { it.isNotBlank() } ?: "登录已失效，请重新点击「连接 / 登录」"
+        is SocketTimeoutException -> "连接服务器超时，请检查服务器地址和网络后重试"
+        is UnknownHostException -> "无法解析服务器域名，请检查服务器地址和网络后重试"
+        is ConnectException -> "无法连接到 Hermes 服务器，请检查服务器地址、网络或代理后重试"
+        is SSLException -> "HTTPS 证书校验失败，请检查服务器地址与证书配置"
+        is ActivityNotFoundException -> "未找到可用的浏览器应用，无法打开登录页面"
+        else -> error.message?.takeIf { it.isNotBlank() } ?: "连接失败，请检查网络后重试"
+    }
+
+    private fun launchBrowser(context: Context, appContext: Context, url: String) {
+        try {
+            CustomTabsOAuthAuthorizationLauncher.launch(context, url)
+        } catch (_: Exception) {
+            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(fallback)
+            } catch (_: Exception) {
+                appContext.startActivity(fallback)
             }
         }
-        val methodLabel = when (credential.authMethod) {
-            HermesAuthMethod.PASSWORD -> "账号密码"
-            HermesAuthMethod.OIDC_KEYCLOAK -> "Keycloak OIDC"
-            HermesAuthMethod.MANUAL_TOKEN -> "长期令牌"
+    }
+
+    private suspend fun notifySynced(
+        callback: ((ProviderSetting.Hermes) -> Unit)?,
+        updated: ProviderSetting.Hermes,
+    ) {
+        if (callback == null) return
+        runCatching {
+            withContext(Dispatchers.Main) { callback(updated) }
         }
-        val title = buildString {
-            append("已登录 · ")
-            append(methodLabel)
-            if (credential.userId.isNotBlank()) {
-                append("（")
-                append(credential.userId)
-                append("）")
-            }
-        }
-        val detailParts = buildList {
-            add("本地 Keystore 加密存储")
-            if (credential.canAutoRefresh) {
-                add("支持自动续期")
-            }
-            if (credential.expiresAtSeconds > 0L) {
-                val formatted = runCatching {
-                    Instant.ofEpochSecond(credential.expiresAtSeconds)
-                        .atZone(ZoneId.systemDefault())
-                        .format(expiryFormatter)
-                }.getOrNull()
-                if (formatted != null) {
-                    add(if (credential.canAutoRefresh) "当前票据至 $formatted" else "有效期至 $formatted")
-                }
-            }
-        }
-        return title to detailParts.joinToString(" · ")
     }
 
     private suspend fun persistProviderFields(settingsStore: SettingsStore?, updated: ProviderSetting.Hermes) {
         if (settingsStore == null) return
-        settingsStore.update { old ->
-            old.copy(
-                providers = old.providers.map { p ->
-                    if (p.id == updated.id && p is ProviderSetting.Hermes) {
-                        p.copy(
-                            baseUrl = updated.baseUrl,
-                            issuer = updated.issuer,
-                            clientId = updated.clientId,
-                            username = updated.username,
-                            apiKey = updated.apiKey,
-                        )
-                    } else {
-                        p
-                    }
-                },
-            )
-        }
-    }
-
-    private suspend fun clearPlaintextApiKey(settingsStore: SettingsStore?, providerId: String) {
-        if (settingsStore == null) return
-        settingsStore.update { old ->
-            old.copy(
-                providers = old.providers.map { p ->
-                    if (p.id.toString() == providerId && p is ProviderSetting.Hermes && p.apiKey.isNotBlank()) {
-                        p.copy(apiKey = "")
-                    } else {
-                        p
-                    }
-                },
-            )
+        runCatching {
+            settingsStore.update { old ->
+                old.copy(
+                    providers = old.providers.map { p ->
+                        if (p.id == updated.id && p is ProviderSetting.Hermes) {
+                            p.copy(
+                                baseUrl = updated.baseUrl,
+                                apiKey = updated.apiKey,
+                            )
+                        } else {
+                            p
+                        }
+                    },
+                )
+            }
         }
     }
 

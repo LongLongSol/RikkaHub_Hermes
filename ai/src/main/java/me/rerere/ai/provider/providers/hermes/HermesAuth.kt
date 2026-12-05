@@ -24,19 +24,25 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -44,6 +50,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 @Serializable
 enum class HermesAuthMethod {
+    NATIVE_BROKER,
     PASSWORD,
     OIDC_KEYCLOAK,
     MANUAL_TOKEN,
@@ -88,6 +95,13 @@ data class HermesPendingOidc(
     val state: String,
     val scope: String,
     val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
+data class HermesNativeLoginRequest(
+    val authorizeUrl: String,
+    val codeVerifier: String,
+    val state: String,
+    val redirectUri: String,
 )
 
 data class HermesAuthProviderInfo(
@@ -308,26 +322,166 @@ object HermesAuthClient {
     const val FALLBACK_OIDC_SCOPE = "openid"
 
     private const val LOOPBACK_NATIVE_REDIRECT = "http://127.0.0.1:1/callback"
+    private const val AUTH_CONNECT_TIMEOUT_MS = 8_000L
+    private const val AUTH_READ_TIMEOUT_MS = 12_000L
+    private const val AUTH_CALL_TIMEOUT_MS = 15_000L
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val formMediaType = "application/x-www-form-urlencoded".toMediaType()
     private val random = SecureRandom()
     private val refreshLocks = ConcurrentHashMap<String, Mutex>()
 
+    internal fun authHttpClient(base: OkHttpClient): OkHttpClient {
+        val connectMs = base.connectTimeoutMillis.takeIf { it > 0 }?.toLong()?.coerceAtMost(AUTH_CONNECT_TIMEOUT_MS)
+            ?: AUTH_CONNECT_TIMEOUT_MS
+        val readMs = base.readTimeoutMillis.takeIf { it > 0 }?.toLong()?.coerceAtMost(AUTH_READ_TIMEOUT_MS)
+            ?: AUTH_READ_TIMEOUT_MS
+        val callMs = base.callTimeoutMillis.takeIf { it > 0 }?.toLong()?.coerceAtMost(AUTH_CALL_TIMEOUT_MS)
+            ?: AUTH_CALL_TIMEOUT_MS
+        return base.newBuilder()
+            .connectTimeout(connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(readMs, TimeUnit.MILLISECONDS)
+            .callTimeout(callMs, TimeUnit.MILLISECONDS)
+            .pingInterval(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    fun isValidServerUrl(raw: String): Boolean {
+        val url = raw.trim().toHttpUrlOrNull() ?: return false
+        return (url.scheme == "http" || url.scheme == "https") && url.host.isNotBlank()
+    }
+
+    fun generateState(): String = randomBase64Url(24)
+
+    fun createNativeLoginRequest(
+        baseUrl: String,
+        redirectUri: String,
+        providerName: String? = null,
+        state: String? = null,
+    ): HermesNativeLoginRequest {
+        val base = requireValidBaseUrl(baseUrl)
+        val cleanRedirect = redirectUri.trim()
+        require(cleanRedirect.startsWith("http://127.0.0.1:") || cleanRedirect.startsWith("http://[::1]:")) {
+            "回调地址必须使用本地回环 IP（127.0.0.1 或 ::1）"
+        }
+        val verifier = randomBase64Url(32)
+        val challenge = sha256Base64Url(verifier)
+        val resolvedState = state?.trim()?.takeIf { it.isNotBlank() } ?: randomBase64Url(24)
+        val authorizeUrl = buildNativeAuthorizeUrl(
+            baseUrl = base,
+            codeChallenge = challenge,
+            state = resolvedState,
+            redirectUri = cleanRedirect,
+            providerName = providerName,
+        )
+        return HermesNativeLoginRequest(
+            authorizeUrl = authorizeUrl,
+            codeVerifier = verifier,
+            state = resolvedState,
+            redirectUri = cleanRedirect,
+        )
+    }
+
+    internal fun buildNativeAuthorizeUrl(
+        baseUrl: String,
+        codeChallenge: String,
+        state: String,
+        redirectUri: String,
+        providerName: String? = null,
+    ): String {
+        val base = requireValidBaseUrl(baseUrl)
+        val params = buildList {
+            if (!providerName.isNullOrBlank()) {
+                add("provider" to providerName.trim())
+            }
+            add("code_challenge" to codeChallenge)
+            add("code_challenge_method" to "S256")
+            add("redirect_uri" to redirectUri)
+            add("state" to state)
+        }
+        return "$base/auth/native/authorize?" +
+            params.joinToString("&") { (k, v) -> "$k=${urlEncode(v)}" }
+    }
+
+    suspend fun exchangeNativeBrokerCode(
+        baseUrl: String,
+        code: String,
+        codeVerifier: String,
+        client: OkHttpClient,
+    ): HermesAuthCredential = withContext(Dispatchers.IO) {
+        val base = requireValidBaseUrl(baseUrl)
+        val cleanCode = code.trim()
+        val cleanVerifier = codeVerifier.trim()
+        if (cleanCode.isBlank()) throw IOException("登录回调缺少授权码")
+        if (cleanVerifier.isBlank()) throw IOException("登录状态已失效，请重新登录")
+
+        val http = authHttpClient(client)
+        val tokenBody = buildJsonObject {
+            put("code", cleanCode)
+            put("code_verifier", cleanVerifier)
+        }.toString().toRequestBody(jsonMediaType)
+
+        try {
+            http.newCall(
+                Request.Builder()
+                    .url("$base/auth/native/token")
+                    .post(tokenBody)
+                    .build(),
+            ).execute().use { res ->
+                val text = res.body.string()
+                if (!res.isSuccessful) {
+                    val detail = extractErrorDetail(text)
+                    throw IOException(detail?.let { "交换访问令牌失败（HTTP ${res.code}）：$it" } ?: "交换访问令牌失败：HTTP ${res.code}")
+                }
+                val obj = json.parseToJsonElement(text) as? JsonObject
+                    ?: throw IOException("网关令牌响应格式无效")
+                val accessToken = obj.string("access_token") ?: throw IOException("网关响应缺少 access_token")
+                val refreshToken = obj.string("refresh_token").orEmpty()
+                val now = System.currentTimeMillis() / 1000L
+                val jwt = parseJwtClaims(accessToken)
+                val basic = parseBasicTokenClaims(accessToken)
+                val expiresIn = (obj["expires_in"] as? JsonPrimitive)?.longOrNull ?: 0L
+                val expiresAt = (obj["expires_at"] as? JsonPrimitive)?.longOrNull
+                    ?: jwt?.exp
+                    ?: basic?.exp
+                    ?: expiresIn.takeIf { it > 0L }?.let { now + it }
+                    ?: 0L
+                HermesAuthCredential(
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    expiresAtSeconds = expiresAt,
+                    authMethod = HermesAuthMethod.NATIVE_BROKER,
+                    providerName = obj.string("provider").orEmpty(),
+                    userId = obj.string("user_id")
+                        ?: jwt?.displayUser
+                        ?: basic?.sub
+                        ?: "",
+                )
+            }
+        } catch (e: IOException) {
+            throw wrapNetworkError("连接 Hermes 服务器失败", e)
+        }
+    }
+
     suspend fun discover(baseUrl: String, client: OkHttpClient): HermesAuthDiscovery = withContext(Dispatchers.IO) {
-        val base = normalizeBaseUrl(baseUrl)
+        val base = requireValidBaseUrl(baseUrl)
+        val http = authHttpClient(client)
         var authRequired = true
         var authFlows = emptyList<String>()
         var statusProviders = emptyList<String>()
         var version: String? = null
         var profiles = emptyList<String>()
+        var statusSucceeded = false
+        var firstError: Throwable? = null
 
         runCatching {
             val req = Request.Builder().url("$base/api/status").get().build()
-            client.newCall(req).execute().use { res ->
+            http.newCall(req).execute().use { res ->
                 if (res.isSuccessful) {
                     val obj = json.parseToJsonElement(res.body.string()) as? JsonObject
                     if (obj != null) {
+                        statusSucceeded = true
                         authRequired = (obj["auth_required"] as? JsonPrimitive)?.booleanOrNull ?: true
                         authFlows = (obj["auth_flows"] as? JsonArray).orEmpty()
                             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
@@ -337,15 +491,21 @@ object HermesAuthClient {
                         profiles = (obj["profiles"] as? JsonArray).orEmpty()
                             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                     }
+                } else {
+                    firstError = IOException("服务器返回 HTTP ${res.code}")
                 }
             }
+        }.onFailure { err ->
+            firstError = err
         }
 
         val providers = mutableListOf<HermesAuthProviderInfo>()
+        var providersSucceeded = false
         runCatching {
             val req = Request.Builder().url("$base/api/auth/providers").get().build()
-            client.newCall(req).execute().use { res ->
+            http.newCall(req).execute().use { res ->
                 if (res.isSuccessful) {
+                    providersSucceeded = true
                     val obj = json.parseToJsonElement(res.body.string()) as? JsonObject
                     val arr = obj?.get("providers") as? JsonArray
                     arr.orEmpty().filterIsInstance<JsonObject>().forEach { row ->
@@ -358,8 +518,19 @@ object HermesAuthClient {
                             ),
                         )
                     }
+                } else if (firstError == null) {
+                    firstError = IOException("服务器返回 HTTP ${res.code}")
                 }
             }
+        }.onFailure { err ->
+            if (firstError == null) firstError = err
+        }
+        if (!statusSucceeded && !providersSucceeded) {
+            val cause = firstError
+            if (cause is IOException) {
+                throw wrapNetworkError("无法连接 Hermes 服务器", cause)
+            }
+            throw IOException(cause?.message ?: "无法连接 Hermes 服务器", cause)
         }
         if (providers.isEmpty() && statusProviders.isNotEmpty()) {
             statusProviders.forEach { name ->
@@ -690,8 +861,10 @@ object HermesAuthClient {
             throw HermesAuthExpiredException("当前凭据不支持自动续期，请重新登录")
         }
         when (credential.authMethod) {
-            HermesAuthMethod.PASSWORD -> refreshViaGateway(normalizeBaseUrl(baseUrl), credential, client)
-            HermesAuthMethod.OIDC_KEYCLOAK -> refreshViaKeycloak(credential, client)
+            HermesAuthMethod.NATIVE_BROKER,
+            HermesAuthMethod.PASSWORD,
+            -> refreshViaGateway(requireValidBaseUrl(baseUrl), credential, authHttpClient(client))
+            HermesAuthMethod.OIDC_KEYCLOAK -> refreshViaKeycloak(credential, authHttpClient(client))
             HermesAuthMethod.MANUAL_TOKEN -> throw HermesAuthExpiredException("手动令牌无法自动续期")
         }
     }
@@ -792,9 +965,10 @@ object HermesAuthClient {
         token: String,
         client: OkHttpClient,
     ): HermesTokenVerification = withContext(Dispatchers.IO) {
-        val base = normalizeBaseUrl(baseUrl)
+        val base = requireValidBaseUrl(baseUrl)
         val clean = token.trim()
         require(clean.isNotBlank()) { "令牌不能为空" }
+        val http = authHttpClient(client)
 
         var userId: String? = null
         var provider: String? = null
@@ -804,7 +978,7 @@ object HermesAuthClient {
                 .header("Authorization", "Bearer $clean")
                 .get()
                 .build()
-            client.newCall(meReq).execute().use { res ->
+            http.newCall(meReq).execute().use { res ->
                 if (res.isSuccessful) {
                     val obj = json.parseToJsonElement(res.body.string()) as? JsonObject
                     userId = obj?.string("display_name") ?: obj?.string("user_id")
@@ -818,17 +992,21 @@ object HermesAuthClient {
             .header("Authorization", "Bearer $clean")
             .post("".toRequestBody(jsonMediaType))
             .build()
-        client.newCall(ticketReq).execute().use { res ->
-            if (!res.isSuccessful) {
-                throw IOException("验证失败：HTTP ${res.code}")
+        try {
+            http.newCall(ticketReq).execute().use { res ->
+                if (!res.isSuccessful) {
+                    throw IOException("验证失败：HTTP ${res.code}")
+                }
+                val obj = json.parseToJsonElement(res.body.string()) as? JsonObject
+                val ticket = obj?.string("ticket") ?: throw IOException("网关响应缺少 ticket")
+                HermesTokenVerification(
+                    userId = userId,
+                    provider = provider,
+                    ticketMinted = ticket.isNotBlank(),
+                )
             }
-            val obj = json.parseToJsonElement(res.body.string()) as? JsonObject
-            val ticket = obj?.string("ticket") ?: throw IOException("网关响应缺少 ticket")
-            HermesTokenVerification(
-                userId = userId,
-                provider = provider,
-                ticketMinted = ticket.isNotBlank(),
-            )
+        } catch (e: IOException) {
+            throw wrapNetworkError("验证 Hermes 连接失败", e)
         }
     }
 
@@ -995,6 +1173,28 @@ object HermesAuthClient {
             if (idx <= 0) null
             else urlDecode(pair.substring(0, idx)) to urlDecode(pair.substring(idx + 1))
         }.toMap()
+    }
+
+    private fun requireValidBaseUrl(raw: String): String {
+        val normalized = normalizeBaseUrl(raw)
+        if (!isValidServerUrl(normalized)) {
+            throw IOException("无效的 Hermes 服务器地址，请输入 http:// 或 https:// 地址")
+        }
+        return normalized
+    }
+
+    private fun extractErrorDetail(body: String): String? = runCatching {
+        val obj = json.parseToJsonElement(body) as? JsonObject ?: return null
+        obj.string("detail") ?: obj.string("error_description") ?: obj.string("error")
+    }.getOrNull()
+
+    private fun wrapNetworkError(prefix: String, e: IOException): IOException = when (e) {
+        is HermesAuthExpiredException -> e
+        is SocketTimeoutException -> IOException("$prefix：连接超时，请检查服务器地址和网络", e)
+        is UnknownHostException -> IOException("$prefix：无法解析服务器域名，请检查地址和网络", e)
+        is ConnectException -> IOException("$prefix：服务器不可达或拒绝连接，请检查地址和网络", e)
+        is SSLException -> IOException("$prefix：HTTPS 证书校验失败，请检查地址和证书配置", e)
+        else -> e
     }
 
     private fun normalizeBaseUrl(raw: String): String = raw.trim().trimEnd('/')

@@ -3,6 +3,7 @@ package me.rerere.ai.provider.providers.hermes
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -238,7 +239,10 @@ class HermesGateway internal constructor(
     private val connectionKey = connectionKeyOverride ?: HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
     private val stateLock = Any()
-    private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val watcherExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        logWarn("Uncaught watcher error for $conversationId: ${throwable.message}")
+    }
+    private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + watcherExceptionHandler)
     private val recoveryEventsChannel = Channel<RecoveryEvent>(Channel.UNLIMITED)
 
     class ResumedTurn internal constructor(

@@ -280,12 +280,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server)) },
                     )
-                    item(
-                        onClick = { navController.navigate(Screen.SettingHermes) },
-                        leadingContent = { CardGroupIcon(HugeIcons.Rocket01, containerColor = containerColor, contentColor = contentColor) },
-                        supportingContent = { Text(stringResource(R.string.setting_hermes_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_hermes)) },
-                    )
                 }
             }
 

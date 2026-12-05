@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.util.Log
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -67,11 +69,17 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String,
         val chatService = koinInject<ChatService>()
         val okHttpClient = koinInject<OkHttpClient>()
         LaunchedEffect(connectionKey, conversationId, okHttpClient) {
-            val id = Uuid.parseOrNull(conversationId)
-            if (id != null) {
-                chatService.watchHermesSession(id, provider)
-            } else {
-                HermesProvider.recover(context, provider, conversationId, client = okHttpClient)
+            try {
+                val id = Uuid.parseOrNull(conversationId)
+                if (id != null) {
+                    chatService.watchHermesSession(id, provider)
+                } else {
+                    HermesProvider.recover(context, provider, conversationId, client = okHttpClient)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w("HermesRequestPanel", "Hermes session watch ended with error", e)
             }
         }
     }
@@ -97,6 +105,10 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String,
                                 is HermesAnswerResult.Unconfirmed ->
                                     Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
                             }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            Toast.makeText(context, e.message ?: "发送失败，请重试", Toast.LENGTH_SHORT).show()
                         } finally {
                             onFinished()
                         }

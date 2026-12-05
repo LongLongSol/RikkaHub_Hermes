@@ -5,8 +5,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -14,7 +12,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ContainedLoadingIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ProgressIndicatorDefaults
 import androidx.compose.material3.Icon
@@ -44,7 +41,6 @@ import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.UsageWindow
-import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.rikkahub.R
@@ -62,7 +58,6 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.FileImport
-import me.rerere.hugeicons.stroke.Key01
 import me.rerere.hugeicons.stroke.Login03
 import me.rerere.hugeicons.stroke.Logout03
 import me.rerere.hugeicons.stroke.Refresh03
@@ -385,7 +380,6 @@ private fun ProviderConfigureOpenAI(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderConfigureHermes(
     provider: ProviderSetting.Hermes,
@@ -398,22 +392,14 @@ private fun ProviderConfigureHermes(
 
     val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
     val uiStates by HermesAuthManager.uiState.collectAsStateWithLifecycle()
-    val discoveries by HermesAuthManager.discovery.collectAsStateWithLifecycle()
     val uiState = uiStates[providerId] ?: HermesLoginUiState.Idle
-    val discovery = discoveries[providerId]
     val storedCredential = remember(providerId, credVersion) {
         HermesCredentialStore.forContext(context).load(providerId)
     }
-    val (statusTitle, statusSubtitle) = remember(storedCredential, provider.apiKey) {
-        HermesAuthManager.describeCredential(storedCredential, provider.apiKey)
+    val connection = remember(storedCredential, provider.apiKey) {
+        HermesAuthManager.describeConnection(storedCredential, provider.apiKey)
     }
-    val working = uiState is HermesLoginUiState.Working
-
-    var password by remember(providerId) { mutableStateOf("") }
-    var showPassword by remember(providerId) { mutableStateOf(false) }
-    var manualToken by remember(providerId) { mutableStateOf(provider.apiKey) }
-    var showManualToken by remember(providerId) { mutableStateOf(false) }
-    var showManualTokenInput by remember(providerId) { mutableStateOf(false) }
+    val busy = uiState is HermesLoginUiState.Working || uiState is HermesLoginUiState.WaitingBrowser
 
     CardGroup {
         nameItem(provider, onEdit)
@@ -421,42 +407,33 @@ private fun ProviderConfigureHermes(
             label = R.string.hermes_server_url,
             value = provider.baseUrl,
             onValueChange = { onEdit(provider.copy(baseUrl = it.trim())) },
+            enabled = !busy,
             isError = provider.baseUrl.isNotBlank() && !provider.baseUrl.isValidBaseUrl(),
             trailingIcon = resetBaseUrlButton(provider) {
                 onEdit(provider.copy(baseUrl = provider.defaultBaseUrlForReset()))
             },
         )
-        textFieldItem(
-            label = R.string.hermes_issuer,
-            value = provider.issuer,
-            onValueChange = { onEdit(provider.copy(issuer = it.trim())) },
-        )
-        textFieldItem(
-            label = R.string.setting_provider_hermes_client_id,
-            value = provider.clientId,
-            onValueChange = { onEdit(provider.copy(clientId = it.trim())) },
-        )
     }
 
-    CardGroup(title = { Text("登录与凭据") }) {
+    CardGroup(title = { Text("连接状态") }) {
         item(
             leadingContent = {
                 CardGroupIcon(
                     icon = HugeIcons.UserCircle,
-                    containerColor = if (storedCredential != null) {
+                    containerColor = if (connection.connected) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHighest
                     },
-                    contentColor = if (storedCredential != null) {
+                    contentColor = if (connection.connected) {
                         MaterialTheme.colorScheme.onPrimaryContainer
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
             },
-            headlineContent = { Text(statusTitle) },
-            supportingContent = { Text(statusSubtitle) },
+            headlineContent = { Text(connection.statusLabel) },
+            supportingContent = { Text(connection.detail) },
         )
 
         if (uiState !is HermesLoginUiState.Idle) {
@@ -485,31 +462,58 @@ private fun ProviderConfigureHermes(
                     color = container,
                     contentColor = contentColor,
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (uiState is HermesLoginUiState.Working || uiState is HermesLoginUiState.WaitingBrowser) {
-                            ContainedLoadingIndicator(modifier = Modifier.size(22.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (busy) {
+                                ContainedLoadingIndicator(modifier = Modifier.size(22.dp))
+                            }
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (isError || uiState is HermesLoginUiState.Success) {
+                                IconButton(
+                                    onClick = { HermesAuthManager.clearMessage(providerId) },
+                                    modifier = Modifier.size(24.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Cancel01,
+                                        contentDescription = "关闭提示",
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
                         }
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (isError || uiState is HermesLoginUiState.Success) {
-                            IconButton(
-                                onClick = { HermesAuthManager.clearMessage(providerId) },
-                                modifier = Modifier.size(24.dp),
+                        if (busy) {
+                            TextButton(
+                                onClick = { HermesAuthManager.cancelLogin(providerId) },
                             ) {
-                                Icon(
-                                    imageVector = HugeIcons.Cancel01,
-                                    contentDescription = "关闭提示",
-                                    modifier = Modifier.size(14.dp),
-                                )
+                                Text(stringResource(R.string.cancel))
+                            }
+                        } else if (isError) {
+                            TextButton(
+                                onClick = {
+                                    HermesAuthManager.startConnectLogin(
+                                        context = context,
+                                        provider = provider,
+                                        client = okHttpClient,
+                                        settingsStore = settingsStore,
+                                        onSyncedProvider = onEdit,
+                                    )
+                                },
+                                enabled = provider.baseUrl.isValidBaseUrl(),
+                            ) {
+                                Text("重试")
                             }
                         }
                     }
@@ -517,21 +521,54 @@ private fun ProviderConfigureHermes(
             }
         }
 
-        if (storedCredential != null || provider.apiKey.isNotBlank()) {
+        if (!connection.connected) {
+            formItem {
+                Button(
+                    onClick = {
+                        HermesAuthManager.startConnectLogin(
+                            context = context,
+                            provider = provider,
+                            client = okHttpClient,
+                            settingsStore = settingsStore,
+                            onSyncedProvider = onEdit,
+                        )
+                    },
+                    enabled = !busy && provider.baseUrl.isValidBaseUrl(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("连接 / 登录")
+                }
+            }
+        } else {
             item(
                 onClick = {
-                    if (!working) {
+                    if (!busy) {
                         HermesAuthManager.verifyCurrentCredential(context, provider, okHttpClient)
                     }
                 },
                 leadingContent = { CardGroupIcon(HugeIcons.Connect) },
-                headlineContent = { Text("验证当前凭据") },
-                supportingContent = { Text("测试能否向网关签发 WebSocket 票据，临期时自动续期") },
+                headlineContent = { Text("验证连接") },
+                supportingContent = { Text("检查当前服务器连通性与登录状态") },
             )
             item(
                 onClick = {
-                    if (!working) {
-                        manualToken = ""
+                    if (!busy) {
+                        HermesAuthManager.startConnectLogin(
+                            context = context,
+                            provider = provider,
+                            client = okHttpClient,
+                            settingsStore = settingsStore,
+                            onSyncedProvider = onEdit,
+                        )
+                    }
+                },
+                leadingContent = { CardGroupIcon(HugeIcons.Login03) },
+                headlineContent = { Text("重新登录") },
+                supportingContent = { Text("打开登录页切换账号或重新授权") },
+            )
+            item(
+                onClick = {
+                    if (!busy) {
                         HermesAuthManager.logout(context, provider, settingsStore) { onEdit(it) }
                     }
                 },
@@ -542,182 +579,8 @@ private fun ProviderConfigureHermes(
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     )
                 },
-                headlineContent = { Text("退出登录 / 清除凭据") },
+                headlineContent = { Text("退出登录") },
             )
-        }
-
-        item(
-            onClick = {
-                if (!working) {
-                    HermesAuthManager.probeGateway(providerId, provider.baseUrl, okHttpClient)
-                }
-            },
-            leadingContent = { CardGroupIcon(HugeIcons.Refresh03) },
-            headlineContent = { Text("检测网关认证方式") },
-            supportingContent = {
-                val text = if (discovery != null) {
-                    val ver = discovery.version?.let { "v$it · " }.orEmpty()
-                    val names = discovery.providers.joinToString(" / ") { "${it.displayName} (${it.name})" }
-                        .ifBlank { if (discovery.authRequired) "需要认证" else "免认证" }
-                    "$ver$names"
-                } else {
-                    "读取网关 /api/status 与 /api/auth/providers"
-                }
-                Text(text)
-            },
-        )
-
-        formItem {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "账号密码登录（支持 30 天自动续期）",
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                )
-                OutlinedTextField(
-                    value = provider.username,
-                    onValueChange = { onEdit(provider.copy(username = it.trim())) },
-                    label = { Text(stringResource(R.string.hermes_username)) },
-                    singleLine = true,
-                    enabled = !working,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text(stringResource(R.string.hermes_password)) },
-                    singleLine = true,
-                    enabled = !working,
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) HugeIcons.ViewOff else HugeIcons.View,
-                                contentDescription = null,
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {
-                        val pwd = password
-                        HermesAuthManager.loginWithPassword(
-                            context = context,
-                            provider = provider,
-                            username = provider.username,
-                            password = pwd,
-                            client = okHttpClient,
-                            settingsStore = settingsStore,
-                        ) { synced ->
-                            password = ""
-                            onEdit(synced)
-                        }
-                    },
-                    enabled = !working && provider.baseUrl.isNotBlank() && provider.username.isNotBlank() && password.isNotEmpty(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("账号密码登录")
-                }
-            }
-        }
-
-        item(
-            onClick = {
-                if (!working) {
-                    HermesAuthManager.startKeycloakLogin(
-                        context = context,
-                        provider = provider,
-                        scopeStr = HermesAuthClient.DEFAULT_OIDC_SCOPE,
-                        settingsStore = settingsStore,
-                    )
-                }
-            },
-            leadingContent = { CardGroupIcon(HugeIcons.Login03) },
-            headlineContent = { Text(stringResource(R.string.hermes_login_keycloak)) },
-            supportingContent = { Text("Public Client + PKCE，回调至 hermesclient://callback，自动获取 ID Token 并续期") },
-        )
-
-        item(
-            onClick = { showManualTokenInput = !showManualTokenInput },
-            leadingContent = { CardGroupIcon(HugeIcons.Key01) },
-            headlineContent = { Text("粘贴长期令牌 / Session Token") },
-            supportingContent = {
-                Text(if (showManualTokenInput) "收起令牌输入框" else "粘贴 Bearer / Session Token 并使用 Android Keystore 加密存储")
-            },
-        )
-
-        if (showManualTokenInput) {
-            formItem {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedTextField(
-                        value = manualToken,
-                        onValueChange = { manualToken = it.trim() },
-                        label = { Text(stringResource(R.string.setting_provider_hermes_access_token)) },
-                        placeholder = { Text("粘贴长期 Token 或网关 Session Token") },
-                        maxLines = 4,
-                        enabled = !working,
-                        visualTransformation = if (showManualToken) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showManualToken = !showManualToken }) {
-                                Icon(
-                                    imageVector = if (showManualToken) HugeIcons.ViewOff else HugeIcons.View,
-                                    contentDescription = null,
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        FilledTonalButton(
-                            onClick = {
-                                HermesAuthManager.saveManualToken(
-                                    context = context,
-                                    provider = provider,
-                                    rawToken = manualToken,
-                                    verifyFirst = true,
-                                    client = okHttpClient,
-                                    settingsStore = settingsStore,
-                                ) { synced ->
-                                    manualToken = ""
-                                    showManualTokenInput = false
-                                    onEdit(synced)
-                                }
-                            },
-                            enabled = !working && manualToken.isNotBlank() && provider.baseUrl.isNotBlank(),
-                        ) {
-                            Text("验证并加密保存")
-                        }
-                        TextButton(
-                            onClick = {
-                                HermesAuthManager.saveManualToken(
-                                    context = context,
-                                    provider = provider,
-                                    rawToken = manualToken,
-                                    verifyFirst = false,
-                                    client = okHttpClient,
-                                    settingsStore = settingsStore,
-                                ) { synced ->
-                                    manualToken = ""
-                                    showManualTokenInput = false
-                                    onEdit(synced)
-                                }
-                            },
-                            enabled = !working && manualToken.isNotBlank(),
-                        ) {
-                            Text("仅加密保存")
-                        }
-                    }
-                }
-            }
         }
     }
 }

@@ -23,6 +23,9 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
 import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -36,10 +39,17 @@ internal fun hermesCapabilities(serverRequests: Boolean) = buildJsonObject {
 }
 
 private fun IOException.hermesTransportFailure(status: Int? = null): IOException = when {
+    this is HermesAuthExpiredException -> this
     status == 407 || message == "Failed to authenticate with proxy" ->
         IOException("Hermes 代理认证失败，请检查用户名和密码", this)
     this is ConnectException ->
         IOException("连接 Hermes 网关失败，请检查网络和代理设置", this)
+    this is SocketTimeoutException ->
+        IOException("连接 Hermes 网关超时，请检查服务器地址和网络", this)
+    this is UnknownHostException ->
+        IOException("无法解析 Hermes 服务器域名，请检查服务器地址和网络", this)
+    this is SSLException ->
+        IOException("HTTPS 证书校验失败，请检查服务器地址和证书配置", this)
     else -> this
 }
 
@@ -62,10 +72,14 @@ internal suspend fun socketRequest(
             throw retryError.causeException
         }
     }
-    return Request.Builder()
-        .url(base.replaceFirst("http", "ws") + "/api/ws")
-        .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
-        .build()
+    return try {
+        Request.Builder()
+            .url(base.replaceFirst("http", "ws") + "/api/ws")
+            .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+            .build()
+    } catch (e: IllegalArgumentException) {
+        throw IOException("无效的 Hermes 网关地址", e)
+    }
 }
 
 private class TicketUnauthorizedException(val causeException: IOException) : IOException(causeException.message, causeException)

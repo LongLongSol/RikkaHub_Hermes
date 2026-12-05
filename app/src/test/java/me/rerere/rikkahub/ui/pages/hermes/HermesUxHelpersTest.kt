@@ -107,19 +107,29 @@ class HermesUxHelpersTest {
         assertNull(resolveEffectiveRpcProfile(profiles, "default"))
         assertEquals("work", resolveEffectiveRpcProfile(profiles, "work"))
 
-        val (signedOutTitle, _) = HermesAuthManager.describeCredential(null, "")
-        assertEquals("未登录", signedOutTitle)
+        val (signedOutTitle, signedOutSub) = HermesAuthManager.describeCredential(null, "")
+        assertEquals("未连接", signedOutTitle)
+        assertTrue("连接 / 登录" in signedOutSub)
 
-        val (pwdTitle, pwdSub) = HermesAuthManager.describeCredential(
+        val connected = HermesAuthManager.describeConnection(
             HermesAuthCredential(
                 accessToken = "at",
                 refreshToken = "rt",
-                authMethod = HermesAuthMethod.PASSWORD,
+                authMethod = HermesAuthMethod.NATIVE_BROKER,
                 userId = "long",
             ),
             "",
         )
-        assertTrue("账号密码" in pwdTitle && "long" in pwdTitle)
-        assertTrue("自动续期" in pwdSub && "Keystore" in pwdSub)
+        assertTrue(connected.connected)
+        assertEquals("已连接", connected.statusLabel)
+        assertEquals("long", connected.accountLabel)
+        assertTrue("long" in connected.detail)
+
+        val timeoutMsg = HermesAuthManager.formatFriendlyError(java.net.SocketTimeoutException("timeout"))
+        assertTrue("超时" in timeoutMsg)
+        val dnsMsg = HermesAuthManager.formatFriendlyError(java.net.UnknownHostException("no host"))
+        assertTrue("域名" in dnsMsg)
+        val connMsg = HermesAuthManager.formatFriendlyError(java.net.ConnectException("refused"))
+        assertTrue("无法连接" in connMsg)
     }
 }

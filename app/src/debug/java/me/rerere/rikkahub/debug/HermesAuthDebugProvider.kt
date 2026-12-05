@@ -324,7 +324,6 @@ class HermesAuthDebugProvider : ContentProvider() {
             return ImportStatus(ok = false, error = "凭据写入后回读校验不一致")
         }
 
-        val updatedUsername = payload.username.trim().ifBlank { resolvedUserId }
         val newBaseUrl = if (payload.updateBaseUrl && verifyUrl.isNotBlank()) verifyUrl else target.baseUrl
         runBlocking {
             settingsStore.update { old ->
@@ -333,7 +332,6 @@ class HermesAuthDebugProvider : ContentProvider() {
                         if (p.id == target.id && p is ProviderSetting.Hermes) {
                             p.copy(
                                 baseUrl = newBaseUrl,
-                                username = updatedUsername.ifBlank { p.username },
                                 apiKey = "",
                             )
                         } else {
@@ -372,7 +370,7 @@ class HermesAuthDebugProvider : ContentProvider() {
                 name = p.name,
                 enabled = p.enabled,
                 baseUrl = p.baseUrl,
-                username = p.username,
+                username = cred?.userId.orEmpty(),
                 loggedIn = cred != null,
                 authMethod = cred?.authMethod?.name.orEmpty(),
                 canAutoRefresh = cred?.canAutoRefresh == true,

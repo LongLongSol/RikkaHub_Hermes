@@ -1945,24 +1945,7 @@
   <string name="setting_display_page_auto_preview_html_svg_title">Enable automatic HTML rendering</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">Preview HTML code blocks automatically as the reply streams.</string>
 
-  <string name="setting_hermes">Connect to Hermes</string>
-  <string name="setting_hermes_desc">Link this device to the Hermes agent running on your server</string>
-  <string name="hermes_status_idle">Not connected</string>
-  <string name="hermes_status_connecting">Connecting…</string>
-  <string name="hermes_status_ready">Connected</string>
-  <string name="hermes_status_streaming">Replying…</string>
-  <string name="hermes_status_error">Error</string>
   <string name="hermes_server_url">Server URL</string>
-  <string name="hermes_issuer">Keycloak issuer</string>
-  <string name="hermes_login_keycloak">Sign in with Keycloak</string>
-  <string name="hermes_disconnect">Disconnect</string>
-  <string name="hermes_username">Username</string>
-  <string name="hermes_password">Password</string>
-  <string name="hermes_connect_password">Use password</string>
-  <string name="hermes_input_hint">Say something…</string>
-  <string name="hermes_send">Send</string>
   <string name="setting_provider_hermes">Hermes</string>
-  <string name="setting_provider_hermes_desc">Connect to a Hermes agent running on your server</string>
-  <string name="setting_provider_hermes_client_id">Client ID</string>
-  <string name="setting_provider_hermes_access_token">Access token</string>
+  <string name="setting_provider_hermes_desc">Connect to your own Hermes server (enter server URL and sign in)</string>
 </resources>

@@ -385,4 +385,79 @@ class HermesAuthTest {
         assertEquals("fresh-at", updated?.accessToken)
         assertEquals("rotated-rt", updated?.refreshToken)
     }
+
+    @Test
+    fun `default Hermes provider baseUrl points to public ai ants ink endpoint`() {
+        assertEquals("https://ai.ants.ink/hermes", ProviderSetting.Hermes().baseUrl)
+    }
+
+    @Test
+    fun `createNativeLoginRequest builds PKCE loopback URL and exchanges code via native token endpoint`() = runBlocking {
+        val loginReq = HermesAuthClient.createNativeLoginRequest(
+            baseUrl = "https://ai.ants.ink/hermes/",
+            redirectUri = "http://127.0.0.1:45678/callback",
+            state = "fixed-state-1",
+        )
+        assertTrue(loginReq.authorizeUrl.startsWith("https://ai.ants.ink/hermes/auth/native/authorize?"))
+        val params = HermesAuthClient.parseQueryParams(loginReq.authorizeUrl)
+        assertEquals("S256", params["code_challenge_method"])
+        assertEquals("http://127.0.0.1:45678/callback", params["redirect_uri"])
+        assertEquals("fixed-state-1", params["state"])
+        assertNull(params["provider"])
+        val expectedChallenge = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(loginReq.codeVerifier.toByteArray(Charsets.US_ASCII)))
+        assertEquals(expectedChallenge, params["code_challenge"])
+
+        val client = fakeClient { req ->
+            assertEquals("/hermes/auth/native/token", req.url.encodedPath)
+            val buf = okio.Buffer()
+            req.body!!.writeTo(buf)
+            val body = Json.parseToJsonElement(buf.readUtf8()) as JsonObject
+            assertEquals("broker-code-99", body.string("code"))
+            assertEquals(loginReq.codeVerifier, body.string("code_verifier"))
+            jsonResponse(
+                req,
+                200,
+                """{"access_token":"broker-at-1","refresh_token":"broker-rt-1","expires_at":1900001234,"provider":"self-hosted","user_id":"long"}""",
+            )
+        }
+
+        val cred = HermesAuthClient.exchangeNativeBrokerCode(
+            baseUrl = "https://ai.ants.ink/hermes",
+            code = "broker-code-99",
+            codeVerifier = loginReq.codeVerifier,
+            client = client,
+        )
+        assertEquals(HermesAuthMethod.NATIVE_BROKER, cred.authMethod)
+        assertEquals("broker-at-1", cred.accessToken)
+        assertEquals("broker-rt-1", cred.refreshToken)
+        assertEquals(1_900_001_234L, cred.expiresAtSeconds)
+        assertEquals("self-hosted", cred.providerName)
+        assertEquals("long", cred.userId)
+    }
+
+    @Test
+    fun `discover and socketRequest convert network failures and invalid URLs into IOException without crashing`() = runBlocking {
+        val timeoutClient = fakeClient { throw java.net.SocketTimeoutException("connect timed out") }
+        val discoverErr = runCatching {
+            HermesAuthClient.discover("https://ai.ants.ink/hermes", timeoutClient)
+        }.exceptionOrNull()
+        assertTrue(discoverErr is java.io.IOException)
+        assertTrue(discoverErr?.message.orEmpty().contains("超时"))
+
+        val invalidUrlErr = runCatching {
+            HermesAuthClient.discover("not-a-valid-url", timeoutClient)
+        }.exceptionOrNull()
+        assertTrue(invalidUrlErr is java.io.IOException)
+
+        val socketInvalidUrlErr = runCatching {
+            socketRequest(
+                base = "not a url",
+                token = "",
+                calls = timeoutClient,
+                timeoutMs = 1_000L,
+            )
+        }.exceptionOrNull()
+        assertTrue(socketInvalidUrlErr is java.io.IOException)
+    }
 }

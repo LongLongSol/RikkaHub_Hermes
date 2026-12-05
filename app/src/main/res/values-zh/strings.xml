@@ -1947,24 +1947,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_display_page_auto_preview_html_svg_title">启用 HTML 自动渲染</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">在回复生成过程中自动预览 HTML 代码块。</string>
 
-  <string name="setting_hermes">连接到 Hermes</string>
-  <string name="setting_hermes_desc">把这台设备接到服务器上的 Hermes</string>
-  <string name="hermes_status_idle">未连接</string>
-  <string name="hermes_status_connecting">连接中…</string>
-  <string name="hermes_status_ready">已连接</string>
-  <string name="hermes_status_streaming">回复中…</string>
-  <string name="hermes_status_error">出错</string>
   <string name="hermes_server_url">服务器地址</string>
-  <string name="hermes_issuer">Keycloak issuer</string>
-  <string name="hermes_login_keycloak">Keycloak 登录</string>
-  <string name="hermes_disconnect">断开</string>
-  <string name="hermes_username">用户名</string>
-  <string name="hermes_password">密码</string>
-  <string name="hermes_connect_password">密码连接</string>
-  <string name="hermes_input_hint">说点什么…</string>
-  <string name="hermes_send">发送</string>
   <string name="setting_provider_hermes">Hermes</string>
-  <string name="setting_provider_hermes_desc">连接到服务器上的 Hermes 智能体</string>
-  <string name="setting_provider_hermes_client_id">客户端 ID</string>
-  <string name="setting_provider_hermes_access_token">访问令牌</string>
+  <string name="setting_provider_hermes_desc">连接你自己的 Hermes 服务器（填服务器地址后点击登录）</string>
 </resources>

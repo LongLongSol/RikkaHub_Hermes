@@ -143,11 +143,7 @@ sealed class ProviderSetting {
         @Transient override val description: @Composable (() -> Unit) = {},
         @Transient override val shortDescription: @Composable (() -> Unit) = {},
         override var apiKey: String = "",
-        override var baseUrl: String = "http://10.10.0.12:9119",
-        // Keycloak 换来的 access_token（存在 apiKey）；为空时回落到网关密码
-        var issuer: String = "https://login.ants.ink/realms/longstation",
-        var clientId: String = "longstation-hermes-client",
-        var username: String = "long",
+        override var baseUrl: String = "https://ai.ants.ink/hermes",
     ) : ApiKey() {
         override fun withQuotaQuery(query: QuotaQuery): ApiKey = copy(quotaQuery = query)
 

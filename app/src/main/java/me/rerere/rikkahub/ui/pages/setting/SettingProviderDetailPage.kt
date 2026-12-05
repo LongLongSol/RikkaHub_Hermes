@@ -104,6 +104,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Share01
 import me.rerere.hugeicons.stroke.Tick01
@@ -218,7 +219,11 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        AutoAIIcon(provider.name, modifier = Modifier.size(22.dp))
+                        if (provider is ProviderSetting.Hermes) {
+                            Icon(HugeIcons.ServerStack01, contentDescription = null, modifier = Modifier.size(22.dp))
+                        } else {
+                            AutoAIIcon(provider.name, modifier = Modifier.size(22.dp))
+                        }
                         Text(text = provider.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 },
@@ -330,8 +335,10 @@ private fun SettingProviderConfigPage(
                 }
             )
 
-            // 账号类的额度查询写死在 Provider 里，没有这一项
-            (internalProvider as? ProviderSetting.ApiKey)?.let { apiKeyProvider ->
+            // 账号类和 Hermes 不提供 API Key 额度查询
+            (internalProvider as? ProviderSetting.ApiKey)
+                ?.takeUnless { it is ProviderSetting.Hermes }
+                ?.let { apiKeyProvider ->
                 SettingProviderQuotaQuery(
                     provider = apiKeyProvider,
                     // 额度按已保存的配置查，没开就不留这一行
