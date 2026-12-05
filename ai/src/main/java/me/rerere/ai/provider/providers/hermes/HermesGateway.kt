@@ -1537,7 +1537,7 @@ class HermesGateway internal constructor(
             disconnected.complete(Unit)
             if (!graceful || socket?.close(1000, null) != true) socket?.cancel()
             socket = null
-            link?.detach()
+            link?.detach(closeIfIdle = graceful)
             link = null
         }
 

@@ -22,6 +22,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
+import java.net.ConnectException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -32,6 +33,14 @@ internal fun hermesCapabilities(serverRequests: Boolean) = buildJsonObject {
         put("kind", "mobile")
     })
     put("server_requests", serverRequests)
+}
+
+private fun IOException.hermesTransportFailure(status: Int? = null): IOException = when {
+    status == 407 || message == "Failed to authenticate with proxy" ->
+        IOException("Hermes 代理认证失败，请检查用户名和密码", this)
+    this is ConnectException ->
+        IOException("连接 Hermes 网关失败，请检查网络和代理设置", this)
+    else -> this
 }
 
 internal suspend fun socketRequest(base: String, token: String, calls: Call.Factory, timeoutMs: Long): Request {
@@ -50,13 +59,15 @@ internal suspend fun socketRequest(base: String, token: String, calls: Call.Fact
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) cont.resumeWithException(e)
+                    if (cont.isActive) cont.resumeWithException(e.hermesTransportFailure())
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         response.use {
-                            if (!it.isSuccessful) throw IOException("取票失败：HTTP ${it.code}")
+                            if (!it.isSuccessful) {
+                                throw IOException("取票失败：HTTP ${it.code}").hermesTransportFailure(it.code)
+                            }
                             val data = Json.parseToJsonElement(it.body.string()) as? JsonObject
                             val ticket = data?.string("ticket") ?: throw IOException("响应里没有 ticket")
                             if (cont.isActive) cont.resume(ticket)
@@ -134,11 +145,13 @@ internal class HermesSessionSocket(
 
     fun close() {
         val wire = synchronized(lock) {
+            if (closed) return
             closed = true
             current.also { current = null }
         }
-        wire?.disconnect(IOException("Hermes 连接已关闭"))
-        attachmentSocket?.close()
+        wire?.disconnect(IOException("Hermes 连接已关闭"), graceful = true)
+        // Keep the frame writer alive while it flushes the queued Close.
+        attachmentSocket?.finishClosing()
     }
 
     internal inner class Link(
@@ -149,7 +162,7 @@ internal class HermesSessionSocket(
     ) {
         var runtimeId: String? = null
         fun send(frame: JsonObject) = wire.send(this, frame)
-        fun detach() = wire.detach(this)
+        fun detach(closeIfIdle: Boolean) = wire.detach(this, closeIfIdle)
     }
 
     private data class Reply(
@@ -183,9 +196,15 @@ internal class HermesSessionSocket(
                 Link(this, storedId, onFrame, onClosed).also(links::add)
             }
 
-        fun detach(link: Link) = synchronized(lock) {
-            links.remove(link)
-            replies.values.removeAll { it.link === link }
+        fun detach(link: Link, closeIfIdle: Boolean) {
+            val idle = synchronized(lock) {
+                if (!links.remove(link)) return
+                replies.values.removeAll { it.link === link }
+                val shouldClose = closeIfIdle && links.isEmpty() && replies.isEmpty()
+                if (shouldClose) closed = true
+                shouldClose
+            }
+            if (idle) closeTransport(graceful = true)
         }
 
         fun send(link: Link, frame: JsonObject): Boolean {
@@ -287,7 +306,9 @@ internal class HermesSessionSocket(
             target?.onFrame?.invoke(frame)
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnect(t)
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            disconnect((t as? IOException)?.hermesTransportFailure(response?.code) ?: t)
+        }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             disconnect(IOException("连接被关闭（$code）"))
@@ -297,7 +318,7 @@ internal class HermesSessionSocket(
             disconnect(IOException("连接被关闭（$code）"))
         }
 
-        fun disconnect(cause: Throwable) {
+        fun disconnect(cause: Throwable, graceful: Boolean = false) {
             val (subscribers, pending) = synchronized(lock) {
                 if (closed) return
                 closed = true
@@ -307,9 +328,13 @@ internal class HermesSessionSocket(
                 replies.clear()
                 snapshot
             }
-            socket.cancel()
+            closeTransport(graceful)
             pending.forEach { it.deferred?.completeExceptionally(cause) }
             subscribers.forEach { it.onClosed(cause) }
+        }
+
+        private fun closeTransport(graceful: Boolean) {
+            if (!graceful || !socket.close(1000, null)) socket.cancel()
         }
     }
 }

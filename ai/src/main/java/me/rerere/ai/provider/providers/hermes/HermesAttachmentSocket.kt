@@ -69,7 +69,8 @@ internal class HermesAttachmentSocket(
     internal val pingIntervalMillis: Long =
         baseClient.pingIntervalMillis.takeIf { it > 0 }?.toLong() ?: DEFAULT_PING_INTERVAL_MS
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val socketJobs = SupervisorJob()
+    private val scope = CoroutineScope(socketJobs + Dispatchers.IO)
     private val random = SecureRandom()
 
     override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
@@ -77,6 +78,10 @@ internal class HermesAttachmentSocket(
 
     override fun close() {
         scope.cancel()
+    }
+
+    fun finishClosing() {
+        socketJobs.complete()
     }
 
     private sealed interface Outgoing {
@@ -311,6 +316,10 @@ internal class HermesAttachmentSocket(
             if (!closingOrClosed.compareAndSet(false, true)) return false
             sendQueue.trySend(Outgoing.Close(code, reason.orEmpty()))
             sendQueue.close()
+            scope.launch {
+                val finished = withTimeoutOrNull(CLOSE_TIMEOUT_MS) { job.join() }
+                if (finished == null) this@Socket.cancel()
+            }
             return true
         }
 
@@ -327,6 +336,7 @@ internal class HermesAttachmentSocket(
     companion object {
         private const val WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val PING_TIMEOUT_REASON = "Ping timeout"
+        private const val CLOSE_TIMEOUT_MS = 1_000L
         internal const val DEFAULT_PING_INTERVAL_MS = 20_000L
         internal const val DEFAULT_PING_TIMEOUT_MS = 15_000L
         internal const val MAX_FRAME_SIZE = 64L * 1024 * 1024
