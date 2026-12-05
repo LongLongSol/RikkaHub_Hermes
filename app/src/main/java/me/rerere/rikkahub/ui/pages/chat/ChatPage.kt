@@ -70,14 +70,17 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
@@ -102,9 +105,11 @@ import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.ai.HermesSessionHeaderStrips
+import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
+import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
@@ -394,7 +399,8 @@ private fun ChatPageContent(
                         },
                         onUpdateTitle = {
                             vm.updateTitle(it)
-                        }
+                        },
+                        onUpdateChatModel = vm::setChatModel,
                     )
                     if (isHermes) {
                         HermesSessionHeaderStrips(
@@ -527,7 +533,6 @@ private fun ChatPageContent(
                         }
                         inputState.clearInput()
                     },
-                    onUpdateChatModel = vm::setChatModel,
                     onUpdateAssistant = vm::updateAssistant,
                     onMoreClick = {
                         showFilesSheet = true
@@ -732,13 +737,20 @@ private fun TopBar(
     onShowOverview: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
-    onUpdateTitle: (String) -> Unit
+    onUpdateTitle: (String) -> Unit,
+    onUpdateChatModel: (Model) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val toaster = LocalToaster.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
+    val modelListState = rememberModelListState(
+        modelId = chatModel?.id,
+        providers = settings.providers,
+        type = ModelType.CHAT,
+    )
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -761,25 +773,34 @@ private fun TopBar(
             }
         },
         title = {
-            val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
             Surface(
                 onClick = {
-                    if (conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank()) {
-                        titleState.open(conversation.title)
-                    } else {
-                        toaster.show(editTitleWarning, type = ToastType.Warning)
-                    }
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    modelListState.open()
                 },
+                shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
             ) {
                 Column {
                     val provider = chatModel?.findProvider(providers = settings.providers, checkOverwrite = false)
-                    Text(
-                        text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                        maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                            modifier = Modifier.weight(1f, fill = false),
+                            maxLines = 1,
+                            style = MaterialTheme.typography.bodyMedium,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = HugeIcons.ArrowDown01,
+                            contentDescription = stringResource(R.string.model_list_select_model),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                     if (chatModel != null && provider != null) {
                         Text(
                             text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${chatModel.displayName} (${provider.name})",
@@ -810,6 +831,7 @@ private fun TopBar(
                 }
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
+                    onEditTitle = { titleState.open(conversation.title) },
                     onShowOverview = onShowOverview,
                     onExport = onExport,
                     onDelete = onDelete,
@@ -817,6 +839,7 @@ private fun TopBar(
             }
         },
     )
+    ModelListSheet(state = modelListState, onSelect = onUpdateChatModel)
     titleState.EditStateContent { title, onUpdate ->
         AlertDialog(
             onDismissRequest = {
@@ -855,10 +878,11 @@ private fun TopBar(
     }
 }
 
-// 顶栏右侧的会话菜单；空对话没有内容可概览、导出或删除，菜单项全部置灰
+// 空对话的会话菜单项置灰
 @Composable
 private fun ChatPageMenu(
     enabled: Boolean,
+    onEditTitle: () -> Unit,
     onShowOverview: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -902,17 +926,24 @@ private fun ChatPageMenu(
         ) {
             DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 2)) {
                 MenuItem(
+                    text = stringResource(R.string.chat_page_edit_title),
+                    icon = HugeIcons.PencilEdit01,
+                    index = 0,
+                    count = 3,
+                    onClick = onEditTitle,
+                )
+                MenuItem(
                     text = stringResource(R.string.chat_page_conversation_map),
                     icon = HugeIcons.LeftToRightListBullet,
-                    index = 0,
-                    count = 2,
+                    index = 1,
+                    count = 3,
                     onClick = onShowOverview,
                 )
                 MenuItem(
                     text = stringResource(R.string.export_title),
                     icon = HugeIcons.Share04,
-                    index = 1,
-                    count = 2,
+                    index = 2,
+                    count = 3,
                     onClick = onExport,
                 )
             }
