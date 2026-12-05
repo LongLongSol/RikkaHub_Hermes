@@ -87,12 +87,13 @@ class HermesSessions(
             put(key, requestId)
             profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         })
+        val primaryKey = if (wire.sessionAuthority) "request_id" else "idempotency_key"
+        val fallbackKey = if (primaryKey == "request_id") "idempotency_key" else "request_id"
         val result = try {
-            createWithKey("request_id")
+            createWithKey(primaryKey)
         } catch (e: HermesRpcException) {
-            // Standalone gateways with strict validation call this field idempotency_key.
-            if (wire.sessionAuthority || e.code != 4000L || "request_id" !in e.message.orEmpty()) throw e
-            createWithKey("idempotency_key")
+            if (e.code != 4000L || primaryKey !in e.message.orEmpty()) throw e
+            createWithKey(fallbackKey)
         }
         val id = result.string("stored_session_id") ?: result.string("session_key") ?: result.string("session_id")
             ?: throw IOException("Hermes 响应缺少新会话 ID")

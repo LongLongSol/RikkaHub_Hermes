@@ -154,7 +154,6 @@ class HermesConnection(
         val params = JSONObject()
             .put("session_id", sid)
             .put("text", text)
-            .put("submission_id", UUID.randomUUID().toString())
         send(HermesProtocol.request(nextId++, "prompt.submit", params))
         return true
     }

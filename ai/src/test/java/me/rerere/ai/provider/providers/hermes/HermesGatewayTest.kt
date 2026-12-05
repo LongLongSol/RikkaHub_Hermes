@@ -1746,6 +1746,118 @@ class HermesGatewayTest {
         assertEquals("0.4s", HermesToolMeta.formatDuration(skillTool.metadata))
     }
 
+    @Test
+    fun `standalone gateway prompt submit omits submission_id while authority gateway includes it`() = runBlocking {
+        val standaloneServer = FakeHermesServer()
+        val standaloneShared = standaloneServer.sharedSocket()
+        val standaloneGw = standaloneServer.newGateway(initialStoredId = "st-1", sharedSocket = standaloneShared)
+        try {
+            val connecting = async { standaloneGw.ensureConnected() }
+            val ws = standaloneServer.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject { put("replay_epoch", "ep-real") })
+            val resume = ws.awaitClientMethod("session.resume")
+            ws.replyResult(resume.id, buildJsonObject {
+                put("session_id", "rt-st-1")
+                put("stored_session_id", "st-1")
+                put("messages", JsonArray(emptyList()))
+            })
+            ws.replyEmptyEventsSince()
+            ws.replyResult(ws.awaitClientMethod("approval.pending").id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            connecting.await()
+
+            val flow = standaloneGw.submit("hello standalone")
+            val submit = ws.awaitClientMethod("prompt.submit")
+            assertEquals("hello standalone", submit.params.string("text"))
+            assertNull(submit.params["submission_id"])
+            ws.replyResult(submit.id, buildJsonObject { put("status", "started") })
+            ws.emitEvent("message.complete", "rt-st-1", buildJsonObject { put("text", "ok") })
+            flow.toList()
+        } finally {
+            standaloneGw.close()
+            standaloneShared.close()
+        }
+
+        val authorityServer = FakeHermesServer()
+        val authorityShared = authorityServer.sharedSocket()
+        val authorityGw = authorityServer.newGateway(initialStoredId = "auth-1", sharedSocket = authorityShared)
+        try {
+            val connecting = async { authorityGw.ensureConnected() }
+            val ws = authorityServer.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject { put("session_authority", true) })
+            val resume = ws.awaitClientMethod("session.resume")
+            ws.replyResult(resume.id, buildJsonObject {
+                put("session_id", "auth-1")
+                put("stored_session_id", "auth-1")
+                put("last_sequence", 0)
+                put("running", false)
+                put("display_messages", JsonArray(emptyList()))
+            })
+            ws.replyEmptyEventsSince()
+            ws.replyResult(ws.awaitClientMethod("approval.pending").id, buildJsonObject { put("approvals", JsonArray(emptyList())) })
+            connecting.await()
+
+            val flow = authorityGw.submit("hello authority")
+            val submit = ws.awaitClientMethod("prompt.submit")
+            assertNotNull(submit.params.string("submission_id"))
+            ws.replyResult(submit.id, buildJsonObject { put("ok", true) })
+            ws.emitEvent("message.complete", "auth-1", buildJsonObject { put("text", "ok") })
+            flow.toList()
+        } finally {
+            authorityGw.close()
+            authorityShared.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `approval cancelled event settles pending approval request`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("client.capabilities").id, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("session.create").id, buildJsonObject {
+                put("session_id", "rt-cancel")
+                put("stored_session_id", "st-cancel")
+            })
+            connecting.await()
+
+            val chunks = async { gateway.submit("run cmd").toList() }
+            val submit = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submit.id, buildJsonObject { put("status", "started") })
+            ws.emitServerRequest("req-cancel-1", "approval", buildJsonObject {
+                put("session_id", "rt-cancel")
+                put("request_id", "req-cancel-1")
+                put("command", "rm -rf /tmp/demo")
+                put("description", "Dangerous command")
+            })
+            withTimeout(2_000) {
+                while (HermesGateway.pending.value.none { it.value.id == JsonPrimitive("req-cancel-1") }) {
+                    delay(10)
+                }
+            }
+            ws.emitEvent("approval.cancelled", "rt-cancel", buildJsonObject {
+                put("session_id", "rt-cancel")
+                put("stored_session_id", "st-cancel")
+                put("reason", "turn interrupted")
+                put("cancelled_count", 1)
+                put("request_ids", JsonArray(listOf(JsonPrimitive("req-cancel-1"))))
+            })
+            withTimeout(2_000) {
+                while (HermesGateway.pending.value.any { it.value.id == JsonPrimitive("req-cancel-1") }) {
+                    delay(10)
+                }
+            }
+            ws.emitEvent("message.complete", "rt-cancel", buildJsonObject { put("text", "cancelled") })
+            chunks.await()
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =
@@ -1892,6 +2004,16 @@ class HermesGatewayTest {
                     if (seq != null) put("seq", seq)
                     if (replayEpoch != null) put("replay_epoch", replayEpoch)
                 })
+            }
+            listener.onMessage(this, frame.toString())
+        }
+
+        fun emitServerRequest(id: String, method: String, params: JsonObject) {
+            val frame = buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put("method", method)
+                put("params", params)
             }
             listener.onMessage(this, frame.toString())
         }

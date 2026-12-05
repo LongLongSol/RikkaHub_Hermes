@@ -1492,6 +1492,19 @@ class HermesGateway internal constructor(
                     settleRequest(id, body.settledReason(), body)
                 }
 
+                "approval.cancelled" -> {
+                    val body = payload ?: return
+                    val reason = body.string("reason") ?: "审批已取消"
+                    val ids = (body["request_ids"] as? JsonArray).orEmpty().filterIsInstance<JsonPrimitive>()
+                    if (ids.isNotEmpty()) {
+                        ids.forEach { settleRequest(it, reason, body) }
+                    } else {
+                        requests.values.filter { it.ask.isApproval }.map { it.ask.id }.forEach {
+                            settleRequest(it, reason, body)
+                        }
+                    }
+                }
+
                 "turn.start", "message.start" -> {
                     sawLiveEventDuringResume = true
                     justFinishedTurn = false
@@ -1718,8 +1731,10 @@ class HermesGateway internal constructor(
             try {
                 send(current.requestId!!, "prompt.submit", sessionParams {
                     put("text", text)
-                    put("submission_id", UUID.randomUUID().toString())
-                    if (images.isNotEmpty()) put("attachments", JsonArray(images))
+                    if (sessionAuthority) {
+                        put("submission_id", UUID.randomUUID().toString())
+                        if (images.isNotEmpty()) put("attachments", JsonArray(images))
+                    }
                 })
             } catch (e: IOException) {
                 failTurn(e)
