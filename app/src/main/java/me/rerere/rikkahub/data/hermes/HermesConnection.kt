@@ -32,11 +32,16 @@ sealed interface HermesAuth {
 class HermesConnection(
     baseUrl: String,
     private val auth: HermesAuth,
+    client: OkHttpClient = defaultHttpClient,
 ) {
     private val base = baseUrl.trimEnd('/')
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+    private val http = client
+    private val wsClient = client.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(
+            client.pingIntervalMillis.takeIf { it > 0 }?.toLong() ?: DEFAULT_PING_INTERVAL_MS,
+            TimeUnit.MILLISECONDS,
+        )
         .build()
 
     private var cookie: String? = null
@@ -101,7 +106,7 @@ class HermesConnection(
             .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$t")
             .build()
 
-        socket = http.newWebSocket(req, object : WebSocketListener() {
+        socket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val event = HermesProtocol.parse(text)
                 when (event) {
@@ -158,5 +163,13 @@ class HermesConnection(
         runCatching { socket?.close(1000, "bye") }
         socket = null
         sessionId = null
+    }
+
+    companion object {
+        private const val DEFAULT_PING_INTERVAL_MS = 25_000L
+        private val defaultHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
     }
 }

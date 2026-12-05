@@ -19,7 +19,7 @@ object HermesOidc {
     const val REDIRECT = "hermesclient://callback"
     const val CLIENT_ID = "longstation-hermes-client"
 
-    private val http = OkHttpClient.Builder()
+    private val defaultHttp = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
@@ -63,7 +63,13 @@ object HermesOidc {
         return params["code"]
     }
 
-    suspend fun exchange(issuer: String, clientId: String, code: String, verifier: String): String =
+    suspend fun exchange(
+        issuer: String,
+        clientId: String,
+        code: String,
+        verifier: String,
+        client: OkHttpClient = defaultHttp,
+    ): String =
         withContext(Dispatchers.IO) {
             val body = listOf(
                 "grant_type" to "authorization_code",
@@ -78,7 +84,7 @@ object HermesOidc {
                 .post(body.toRequestBody(formType))
                 .build()
 
-            http.newCall(req).execute().use { res ->
+            client.newCall(req).execute().use { res ->
                 val text = res.body?.string().orEmpty()
                 if (!res.isSuccessful) throw IllegalStateException("换取 token 失败：HTTP ${res.code}")
                 JSONObject(text).optString("access_token").ifEmpty {

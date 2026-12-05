@@ -11,6 +11,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
+import okhttp3.OkHttpClient
 import android.net.Uri
 import java.io.File
 import java.io.Closeable
@@ -25,10 +26,14 @@ data class HermesSessionSummary(
 )
 
 /** Server session directory and chat gateways sharing one authenticated connection. */
-class HermesSessions(context: Context, private val provider: ProviderSetting.Hermes) : Closeable {
+class HermesSessions(
+    context: Context,
+    private val provider: ProviderSetting.Hermes,
+    private val client: OkHttpClient = HermesGateway.httpClient,
+) : Closeable {
     private val storage = HermesProvider.preferences(context)
     private val keyPrefix = "${HermesProvider.sessionKey(provider.baseUrl, provider.apiKey)}:server:"
-    private val socket = HermesSessionSocket(provider.baseUrl.trimEnd('/'), provider.apiKey)
+    private val socket = HermesSessionSocket(provider.baseUrl.trimEnd('/'), provider.apiKey, client)
 
     suspend fun list(): List<HermesSessionSummary> {
         val wire = socket.connect()
@@ -105,6 +110,10 @@ class HermesSessions(context: Context, private val provider: ProviderSetting.Her
             token = provider.apiKey,
             conversationId = requestScope(id),
             initialStoredId = storage.getString(key, null) ?: id,
+            ticketCallFactory = HermesGateway.ticketClient(client),
+            webSocketFactory = socket.webSocketFactory,
+            ticketTimeoutMs = HermesGateway.effectiveTicketTimeoutMs(client),
+            connectTimeoutMs = HermesGateway.effectiveConnectTimeoutMs(client),
             initialReplayState = HermesProvider.loadReplayState(storage, key),
             saveReplayState = { HermesProvider.persistReplayState(storage, key, it) },
             sharedSocket = socket,

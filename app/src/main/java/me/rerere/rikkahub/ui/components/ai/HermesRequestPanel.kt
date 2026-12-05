@@ -52,6 +52,7 @@ import me.rerere.ai.provider.providers.hermes.HermesAsk
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProvider
 import me.rerere.rikkahub.service.ChatService
+import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
@@ -64,12 +65,13 @@ fun HermesRequestPanel(provider: ProviderSetting.Hermes, conversationId: String,
     val scope = rememberCoroutineScope()
     if (watch) {
         val chatService = koinInject<ChatService>()
-        LaunchedEffect(connectionKey, conversationId) {
+        val okHttpClient = koinInject<OkHttpClient>()
+        LaunchedEffect(connectionKey, conversationId, okHttpClient) {
             val id = Uuid.parseOrNull(conversationId)
             if (id != null) {
                 chatService.watchHermesSession(id, provider)
             } else {
-                HermesProvider.recover(context, provider, conversationId)
+                HermesProvider.recover(context, provider, conversationId, client = okHttpClient)
             }
         }
     }

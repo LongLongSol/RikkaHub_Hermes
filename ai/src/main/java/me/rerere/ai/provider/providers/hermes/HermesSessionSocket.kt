@@ -15,6 +15,7 @@ import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -81,9 +82,29 @@ internal class HermesSessionSocket(
     private val token: String,
     private val calls: Call.Factory = HermesGateway.ticketHttpClient,
     sockets: WebSocket.Factory? = null,
+    private val ticketTimeoutMs: Long = HermesGateway.DEFAULT_TICKET_TIMEOUT_MS,
+    private val connectTimeoutMs: Long = HermesGateway.DEFAULT_CONNECT_TIMEOUT_MS,
+    attachmentSocket: HermesAttachmentSocket? = null,
 ) {
-    private val attachmentSocket = if (sockets == null) HermesAttachmentSocket() else null
-    private val sockets = sockets ?: checkNotNull(attachmentSocket)
+    constructor(
+        base: String,
+        token: String,
+        client: OkHttpClient,
+    ) : this(
+        base = base,
+        token = token,
+        calls = HermesGateway.ticketClient(client),
+        sockets = null,
+        ticketTimeoutMs = HermesGateway.effectiveTicketTimeoutMs(client),
+        connectTimeoutMs = HermesGateway.effectiveConnectTimeoutMs(client),
+        attachmentSocket = HermesAttachmentSocket(client),
+    )
+
+    private val attachmentSocket = attachmentSocket
+        ?: if (sockets == null) HermesAttachmentSocket(HermesGateway.httpClient) else null
+    private val sockets = sockets ?: checkNotNull(this.attachmentSocket)
+    internal val ticketCallFactory: Call.Factory get() = calls
+    internal val webSocketFactory: WebSocket.Factory get() = sockets
     private val connectMutex = Mutex()
     private val lock = Any()
     private var current: Wire? = null
@@ -94,7 +115,7 @@ internal class HermesSessionSocket(
             if (closed) throw IOException("Hermes 连接已关闭")
             current?.let { if (!it.closed) return@withLock it }
         }
-        val request = socketRequest(base, token, calls, 15_000L)
+        val request = socketRequest(base, token, calls, ticketTimeoutMs)
         val wire = synchronized(lock) {
             if (closed) throw IOException("Hermes 连接已关闭")
             Wire().also {
@@ -103,7 +124,7 @@ internal class HermesSessionSocket(
             }
         }
         try {
-            withTimeoutOrNull(30_000L) { wire.ready.await() } ?: throw IOException("连接 Hermes 网关超时")
+            withTimeoutOrNull(connectTimeoutMs) { wire.ready.await() } ?: throw IOException("连接 Hermes 网关超时")
             wire
         } catch (e: Exception) {
             wire.disconnect(e)

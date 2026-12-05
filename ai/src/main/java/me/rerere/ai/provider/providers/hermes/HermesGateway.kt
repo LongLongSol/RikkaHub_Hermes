@@ -138,6 +138,7 @@ class HermesGateway internal constructor(
         conversationId: String,
         initialStoredId: String?,
         ephemeral: Boolean = false,
+        client: OkHttpClient = httpClient,
         initialReplayState: HermesReplayState = HermesReplayState(),
         saveReplayState: (HermesReplayState) -> Unit = {},
         saveSessionId: (String?) -> Unit,
@@ -147,8 +148,10 @@ class HermesGateway internal constructor(
         conversationId = conversationId,
         initialStoredId = initialStoredId,
         ephemeral = ephemeral,
-        ticketCallFactory = ticketHttpClient,
-        webSocketFactory = httpClient,
+        ticketCallFactory = ticketClient(client),
+        webSocketFactory = webSocketClient(client),
+        ticketTimeoutMs = effectiveTicketTimeoutMs(client),
+        connectTimeoutMs = effectiveConnectTimeoutMs(client),
         initialReplayState = initialReplayState,
         saveReplayState = saveReplayState,
         saveSessionId = saveSessionId,
@@ -158,11 +161,12 @@ class HermesGateway internal constructor(
 
     companion object {
         private const val TAG = "HermesGateway"
-        private const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
-        private const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
+        internal const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
+        internal const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
         private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
         private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
         private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
+        private const val DEFAULT_WS_PING_INTERVAL_MS = 25_000L
         private const val MAX_RETRY_BACKOFF_MS = 15_000L
         private const val MAX_SETTLED_OUTCOMES = 64
 
@@ -182,6 +186,24 @@ class HermesGateway internal constructor(
             .callTimeout(15, TimeUnit.SECONDS)
             .pingInterval(0, TimeUnit.SECONDS)
             .build()
+
+        internal fun ticketClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .pingInterval(0, TimeUnit.MILLISECONDS)
+            .build()
+
+        internal fun webSocketClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(
+                base.pingIntervalMillis.takeIf { it > 0 }?.toLong() ?: DEFAULT_WS_PING_INTERVAL_MS,
+                TimeUnit.MILLISECONDS,
+            )
+            .build()
+
+        internal fun effectiveTicketTimeoutMs(base: OkHttpClient): Long =
+            maxOf(DEFAULT_TICKET_TIMEOUT_MS, base.connectTimeoutMillis.toLong())
+
+        internal fun effectiveConnectTimeoutMs(base: OkHttpClient): Long =
+            maxOf(DEFAULT_CONNECT_TIMEOUT_MS, base.connectTimeoutMillis.toLong())
 
         private val pendingRequests = MutableStateFlow<Map<RequestKey, HermesAsk>>(emptyMap())
         val pending = pendingRequests.asStateFlow()

@@ -94,6 +94,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
+import okhttp3.OkHttpClient
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -138,6 +139,7 @@ class ChatService(
     private val folderRepository: FolderRepository,
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
+    private val okHttpClient: OkHttpClient,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -1536,6 +1538,7 @@ class ChatService(
             context = context,
             provider = provider,
             conversationId = conversationId.toString(),
+            client = okHttpClient,
             onTranscriptSnapshot = { snapshot ->
                 reconcileHermesTranscript(conversationId, snapshot)
             },

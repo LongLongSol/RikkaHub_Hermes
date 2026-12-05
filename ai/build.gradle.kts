@@ -47,9 +47,8 @@ dependencies {
     api(libs.okhttp.sse)
     api(libs.okhttp.logging)
 
-    // Shared Hermes socket supports base64 frames beyond OkHttp’s 16 MiB send queue.
-    implementation("io.ktor:ktor-client-cio:${libs.versions.ktor.get()}")
-    implementation("io.ktor:ktor-client-websockets:${libs.versions.ktor.get()}")
+    // Shared Hermes socket upgrades via OkHttp and frames with Ktor WebSockets to support >16 MiB base64 attachments.
+    implementation("io.ktor:ktor-websockets:${libs.versions.ktor.get()}")
 
     // kotlinx
     api(libs.kotlinx.serialization.json)

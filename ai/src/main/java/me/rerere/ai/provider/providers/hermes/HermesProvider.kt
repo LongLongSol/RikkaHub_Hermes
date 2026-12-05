@@ -46,7 +46,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - 记忆、skill、工具调用、审批全部在服务器那一侧，客户端只做渲染。
  */
 class HermesProvider(
-    @Suppress("unused") private val client: OkHttpClient,
+    private val client: OkHttpClient,
     private val context: Context,
 ) : Provider<ProviderSetting.Hermes> {
 
@@ -74,7 +74,7 @@ class HermesProvider(
 
         val conversationId = params.sessionId?.takeIf { it.isNotBlank() }
         val entry = if (conversationId != null) {
-            session(context, providerSetting, conversationId)
+            session(context, providerSetting, conversationId, client)
         } else {
             CachedSession(
                 HermesGateway(
@@ -83,6 +83,7 @@ class HermesProvider(
                     conversationId = UUID.randomUUID().toString(),
                     initialStoredId = null,
                     ephemeral = true,
+                    client = client,
                 ) {},
             )
         }
@@ -137,7 +138,12 @@ class HermesProvider(
             editor.apply()
         }
 
-        private fun session(context: Context, provider: ProviderSetting.Hermes, conversationId: String): CachedSession {
+        private fun session(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            conversationId: String,
+            client: OkHttpClient,
+        ): CachedSession {
             val key = persistenceKey(provider, conversationId)
             return sessions.computeIfAbsent(key) {
                 val storage = preferences(context)
@@ -146,6 +152,7 @@ class HermesProvider(
                     token = provider.apiKey,
                     conversationId = conversationId,
                     initialStoredId = storage.getString(key, null),
+                    client = client,
                     initialReplayState = loadReplayState(storage, key),
                     saveReplayState = { state -> persistReplayState(storage, key, state) },
                 ) { id ->
@@ -224,13 +231,14 @@ class HermesProvider(
             context: Context,
             provider: ProviderSetting.Hermes,
             conversationId: String,
+            client: OkHttpClient = HermesGateway.httpClient,
             onTranscriptSnapshot: ((HermesTranscriptSnapshot) -> Unit)? = null,
             onResumedTurn: (HermesGateway.ResumedTurn) -> Unit = {},
         ) {
             val key = persistenceKey(provider, conversationId)
             val prefs = preferences(context)
             sessionVersion.first { prefs.contains(key) }
-            val entry = session(context, provider, conversationId)
+            val entry = session(context, provider, conversationId, client)
             coroutineScope {
                 val collector = launch(start = CoroutineStart.UNDISPATCHED) {
                     entry.gateway.collectResumedTurns(onTranscriptSnapshot = onTranscriptSnapshot) { resumed ->

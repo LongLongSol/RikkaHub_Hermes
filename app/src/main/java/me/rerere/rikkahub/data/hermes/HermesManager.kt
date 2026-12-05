@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import okhttp3.OkHttpClient
 
 /**
  * RikkaHub ↔ Hermes 的连接状态。进程内单例，页面与回调共享。
@@ -57,7 +58,7 @@ object HermesManager {
     }
 
     /** Activity 收到 hermesclient://callback 时调用。 */
-    fun handleCallback(uri: String) {
+    fun handleCallback(uri: String, client: OkHttpClient) {
         val p = pending ?: run {
             _error.value = "没有进行中的登录（可能进程被回收，重试一次）"
             _status.value = Status.Error
@@ -73,8 +74,8 @@ object HermesManager {
         _status.value = Status.Connecting
         _error.value = null
         scope.launch {
-            runCatching { HermesOidc.exchange(p.issuer, _config.value.clientId, code, p.challenge.verifier) }
-                .onSuccess { token -> attach(HermesConnection(p.baseUrl, HermesAuth.Bearer(token))) }
+            runCatching { HermesOidc.exchange(p.issuer, _config.value.clientId, code, p.challenge.verifier, client) }
+                .onSuccess { token -> attach(HermesConnection(p.baseUrl, HermesAuth.Bearer(token), client)) }
                 .onFailure {
                     _status.value = Status.Error
                     _error.value = it.message ?: "OIDC 登录失败"
@@ -82,14 +83,14 @@ object HermesManager {
         }
     }
 
-    fun connectWithPassword(username: String, password: String) {
+    fun connectWithPassword(username: String, password: String, client: OkHttpClient) {
         if (conn != null) return
         val cfg = _config.value
         _status.value = Status.Connecting
         _error.value = null
         scope.launch {
             runCatching {
-                val c = HermesConnection(cfg.baseUrl, HermesAuth.Password(username, password))
+                val c = HermesConnection(cfg.baseUrl, HermesAuth.Password(username, password), client)
                 c.login()
                 c
             }.onSuccess { attach(it) }

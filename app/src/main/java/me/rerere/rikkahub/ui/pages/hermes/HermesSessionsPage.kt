@@ -66,6 +66,7 @@ import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalNavController
+import okhttp3.OkHttpClient
 import java.util.UUID
 
 private val HermesSessionSummary.displayTitle get() = title.ifBlank { "(未命名会话)" }
@@ -74,8 +75,11 @@ private val HermesSessionSummary.displayTitle get() = title.ifBlank { "(未命�
 fun HermesSessionsPage(provider: ProviderSetting.Hermes, onExit: (() -> Unit)? = null) {
     val nav = LocalNavController.current
     val context = LocalContext.current
+    val okHttpClient = koinInject<OkHttpClient>()
     val scope = rememberCoroutineScope()
-    val sessions = remember(provider.baseUrl, provider.apiKey) { HermesSessions(context, provider) }
+    val sessions = remember(provider.baseUrl, provider.apiKey, okHttpClient) {
+        HermesSessions(context, provider, okHttpClient)
+    }
     val rooms = remember(sessions) { mutableMapOf<String, HermesSessionState>() }
     val snackbars = remember { SnackbarHostState() }
     var rows by remember(sessions) { mutableStateOf(emptyList<HermesSessionSummary>()) }

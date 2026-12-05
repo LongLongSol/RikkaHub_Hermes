@@ -47,6 +47,8 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.data.hermes.HermesManager
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.theme.CustomColors
+import okhttp3.OkHttpClient
+import org.koin.compose.koinInject
 
 /**
  * 设置 → 模型与服务 → 连接到 Hermes。
@@ -65,6 +67,7 @@ fun SettingHermesPage() {
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val context = LocalContext.current
+    val okHttpClient = koinInject<OkHttpClient>()
     val listState = rememberLazyListState()
 
     var username by remember { mutableStateOf("long") }
@@ -168,7 +171,7 @@ fun SettingHermesPage() {
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(
-                            onClick = { HermesManager.connectWithPassword(username, password) },
+                            onClick = { HermesManager.connectWithPassword(username, password, okHttpClient) },
                             enabled = !connected && !busy,
                         ) { Text(stringResource(R.string.hermes_connect_password)) }
                     }
