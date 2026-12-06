@@ -558,12 +558,16 @@ class HermesSessionHub(
             throw IOException("侧问里不能再开侧问，先把它提升为主问")
         }
         val binding = registry.getByConversationId(conversationId)
+        // 刚建好、刚发出第一条消息的会话可能还没进注册表（服务端 ID 在活跃网关上），
+        // 所以父会话 ID 也要问一句 handle，否则会误报「还没有 Hermes 会话」。
+        val parentServerId = handles[conversationId]?.currentServerSessionId()
+            ?: binding?.serverSessionId
             ?: throw IOException("当前对话还没有 Hermes 会话，先发一条消息再开侧问")
         val parent = conversationRepo.getConversationById(conversationId)
         val ordinal = sideQuestions.nextOrdinal(conversationId.toString())
         val title = "侧问 #$ordinal"
         val childServerId = try {
-            sessionsFor(target.provider).branch(binding.serverSessionId, title, profile = target.profileName)
+            sessionsFor(target.provider).branch(parentServerId, title, profile = target.profileName)
         } catch (e: HermesRpcException) {
             throw IOException(branchRefusalMessage(e.reason, e.message), e)
         }
@@ -571,7 +575,7 @@ class HermesSessionHub(
             providerId = target.provider.id,
             profileKey = target.profileKey,
             serverSessionId = childServerId,
-            syncedWorkspace = binding.syncedWorkspace,
+            syncedWorkspace = binding?.syncedWorkspace,
         )
         val now = java.time.Instant.now()
         val stub = (parent ?: throw IOException("找不到当前对话")).copy(
@@ -919,6 +923,15 @@ class HermesSessionHub(
             val gw = synchronized(attachLock) { gateway } ?: return
             runCatching { gw.interrupt() }
         }
+
+        /**
+         * 这条会话在服务端当前的存储 ID：优先注册表里的绑定，其次活跃网关自己记住的那个。
+         * 刚用「新建对话」发出第一条消息的会话还没进注册表，但网关已经拿到存储 ID 了 ——
+         * 侧问要拿它当分支父会话。
+         */
+        fun currentServerSessionId(): String? =
+            registry.getByConversationId(conversationId)?.serverSessionId
+                ?: synchronized(attachLock) { gateway?.currentStoredSessionId }
 
         fun ensureGatewayForTurn(target: HermesTarget): HermesGateway {
             val binding = registry.getByConversationId(conversationId)
