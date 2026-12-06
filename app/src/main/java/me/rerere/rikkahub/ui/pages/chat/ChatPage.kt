@@ -102,6 +102,8 @@ import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.chatProvidersForAssistant
+import me.rerere.rikkahub.data.model.getStoredAssistantOf
+import me.rerere.rikkahub.data.model.isHermesAssistant
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
@@ -342,6 +344,7 @@ private fun ChatPageContent(
     }
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
+    val hermesPaletteExpected = isHermes || setting.isHermesAssistant(setting.getStoredAssistantOf(conversation))
     var expandedStatusPanel by remember(vm, isHermes) { mutableStateOf<ChatStatusPanel?>(null) }
     val hermesProcesses = key(vm, isHermes) {
         if (isHermes) {
@@ -517,6 +520,7 @@ private fun ChatPageContent(
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
                 val canStartVoiceMode = setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true
                 ChatInput(
+                    hermesViewModel = vm,
                     attachmentDrawerOpen = attachmentDrawerOpen,
                     onAttachmentDrawerOpenChange = { attachmentDrawerOpen = it },
                     allowKeyboardRestore = !previewMode,
@@ -592,6 +596,7 @@ private fun ChatPageContent(
                         }
                     },
                     hermesDictationEnabled = isHermes,
+                    hermesPaletteExpected = hermesPaletteExpected,
                     sendBlocked = importingAttachments,
                     onHermesDictationStatus = { dictationStatus = it },
                     onStartVoiceMode = onStartVoiceMode,

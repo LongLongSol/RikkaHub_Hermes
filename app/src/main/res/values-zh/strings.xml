@@ -2006,4 +2006,6 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_reasoning_effort_title">推理强度</string>
   <string name="hermes_reasoning_switch_failed">修改推理强度失败</string>
   <string name="hermes_reasoning_unsupported">当前模型不支持调节</string>
+  <string name="chat_input_hermes_palette_unavailable">命令面板不可用：Hermes 未就绪</string>
+  <string name="chat_input_hermes_palette_loading">加载中…</string>
 </resources>

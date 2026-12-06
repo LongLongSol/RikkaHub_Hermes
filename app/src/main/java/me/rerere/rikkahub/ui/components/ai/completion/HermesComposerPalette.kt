@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.ai.completion
 
+import android.util.Log
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -49,10 +51,14 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
+import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.pages.chat.ChatVM
@@ -60,20 +66,45 @@ import me.rerere.ui.toast.ToastType
 import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import java.io.IOException
-import kotlin.jvm.internal.CallableReference
+internal const val HERMES_PALETTE_TAG = "HermesComposerPalette"
 
 @Composable
 internal fun rememberHermesComposerPalette(
     input: ChatInputState,
-    resumeQueue: () -> Unit,
+    vm: ChatVM,
+    settings: Settings,
+    isHermes: Boolean,
+    reportFailure: Boolean,
 ): HermesComposerPalette? {
-    // Both chat hosts already pass a bound ChatVM method. Match its actual input so a
-    // side-question composer cannot accidentally address the main chat's session.
-    val vm = (resumeQueue as? CallableReference)?.boundReceiver as? ChatVM ?: return null
-    if (vm.inputState !== input) return null
-    val target by vm.hermesTarget.collectAsStateWithLifecycle()
-    val hermes = target ?: return null
+    val hermes = vm.hermesTarget.collectAsStateWithLifecycle().value
     val conversation by vm.conversation.collectAsStateWithLifecycle()
+    val inputMatches = vm.inputState === input
+    if (!isHermes || !inputMatches || hermes == null) {
+        if (reportFailure) {
+            val failure = when {
+                !isHermes -> "hermes_disabled"
+                !inputMatches -> "input_mismatch"
+                else -> "target_missing"
+            }
+            // Use the same model and provider lookup as resolveHermesTarget to explain a null target.
+            val model = settings.getChatModelOf(conversation)
+            val provider = model?.findProvider(settings.providers) as? ProviderSetting.Hermes
+            val baseUrlBlank = provider?.baseUrl?.isBlank()
+            val targetReason = when {
+                hermes != null -> "resolved"
+                model == null -> "model_missing"
+                provider == null -> "provider_not_hermes"
+                !provider.enabled -> "provider_disabled"
+                baseUrlBlank == true -> "base_url_blank"
+                else -> "target_pending"
+            }
+            val message = "palette_unavailable reason=$failure targetReason=$targetReason isHermes=$isHermes " +
+                "inputMatches=$inputMatches hermesTargetNull=${hermes == null} modelResolved=${model != null} " +
+                "providerIsHermes=${provider != null} providerEnabled=${provider?.enabled} baseUrlBlank=$baseUrlBlank"
+            LaunchedEffect(message) { Log.w(HERMES_PALETTE_TAG, message) }
+        }
+        return null
+    }
     val context = LocalContext.current.applicationContext
     val registry: HermesSessionRegistry = koinInject()
     val client: OkHttpClient = koinInject()
@@ -154,12 +185,19 @@ internal class HermesComposerPalette(
     val items: List<HermesCompletionItem>
         get() = if (activeToken() == loadedFor) result?.items.orEmpty() else emptyList()
 
-    private fun context() = ChatCompletionContext(input.textContent.text.toString(), input.textContent.selection)
+    val isLoading: Boolean
+        get() = busy || activeToken()?.let { it != loadedFor } == true
+
+    val isUnavailable: Boolean
+        get() = activeToken()?.let { token ->
+            token == loadedFor && (result == null || (token.prefix == "/" && result?.items?.isEmpty() == true))
+        } == true
 
     fun activeToken(): HermesCompletionToken? =
-        if (focused && !busy) context().hermesToken()?.takeUnless { it == dismissed } else null
+        if (focused && !busy) input.hermesCompletionToken()?.takeUnless { it == dismissed } else null
 
     fun onFocusChanged(hasFocus: Boolean) {
+        if (focused == hasFocus) return
         focused = hasFocus
         if (!hasFocus) {
             dismiss()
@@ -167,11 +205,15 @@ internal class HermesComposerPalette(
         }
     }
 
+    fun onSuppressed() {
+        capturedKeys.clear()
+    }
+
     suspend fun load(token: HermesCompletionToken?) {
         if (token == null) {
             result = null
             loadedFor = null
-            if (context().hermesToken() == null) {
+            if (input.hermesCompletionToken() == null) {
                 dismissed = null
                 provider.clearCatalog()
             }
@@ -189,8 +231,16 @@ internal class HermesComposerPalette(
             provider.complete(token)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(
+                HERMES_PALETTE_TAG,
+                "completion_failed trigger=${if (token.isSlash) "slash" else "reference"} " +
+                    "exception=${e.javaClass.simpleName} hasFallback=${initial != null}",
+            )
             initial
+        }
+        if (token.prefix == "/" && response?.items?.isEmpty() == true) {
+            Log.w(HERMES_PALETTE_TAG, "completion_empty trigger=slash method=commands.catalog")
         }
         if (activeToken() == token) {
             result = response
@@ -199,7 +249,7 @@ internal class HermesComposerPalette(
     }
 
     private fun dismiss() {
-        dismissed = context().hermesToken()
+        dismissed = input.hermesCompletionToken()
     }
 
     fun retainSkillsIn(text: String) {
@@ -301,9 +351,27 @@ internal class HermesComposerPalette(
 private val slashWords = Regex("(?<!\\S)/[^\\s]+")
 
 @Composable
+internal fun HermesComposerPaletteStatus(@StringRes text: Int) {
+    Text(
+        text = stringResource(text),
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
 internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
     val items = palette.items
-    if (items.isEmpty()) return
+    if (items.isEmpty()) {
+        val status = when {
+            palette.isLoading -> R.string.chat_input_hermes_palette_loading
+            palette.isUnavailable -> R.string.chat_input_hermes_palette_unavailable
+            else -> return
+        }
+        HermesComposerPaletteStatus(status)
+        return
+    }
     val listState = rememberLazyListState()
     val headers = remember(items) {
         items.mapIndexed { index, item -> item.group?.takeIf { it != items.getOrNull(index - 1)?.group } }

@@ -131,6 +131,7 @@ internal fun RightBrowserSideQuestion(
         bottomBar = {
             ChatInput(
                 state = inputState,
+                hermesViewModel = vm,
                 loading = loadingJob != null,
                 settings = settings,
                 hazeState = hazeState,
