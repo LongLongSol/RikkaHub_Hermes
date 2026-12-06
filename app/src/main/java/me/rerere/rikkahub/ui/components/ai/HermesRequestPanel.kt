@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -600,6 +601,14 @@ private val approvalLabels = mapOf(
     "deny" to "拒绝",
 )
 
+// 同一行里按标签长度分宽度：四个字的「允许一次」最宽，「总是/拒绝」最窄
+private val approvalWeights = mapOf(
+    "once" to 1.25f,
+    "session" to 1f,
+    "always" to 0.85f,
+    "deny" to 0.85f,
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ApprovalRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObject) -> Unit) {
@@ -628,13 +637,28 @@ private fun ApprovalRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObj
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "展开") }
         }
     }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    // 四个按钮固定同一行：宽度按标签长度分配，窄屏整体压缩，不允许「拒绝」掉到第二行
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         val choices = remember(params) { params.choices() }
         approvalLabels.forEach { (choice, label) ->
             FilledTonalButton(
                 enabled = enabled && choice in choices,
                 onClick = { onSubmit(buildJsonObject { put("choice", choice) }) },
-            ) { Text(label) }
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                modifier = Modifier.weight(approvalWeights[choice] ?: 1f),
+            ) {
+                Text(
+                    text = label,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
         }
     }
 }
