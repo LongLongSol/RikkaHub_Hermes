@@ -2,6 +2,7 @@ package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -26,6 +27,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
 
@@ -202,6 +204,8 @@ class HermesSessions(
         client = client,
         tokenResolver = tokenResolver,
     )
+
+    private val storedMutations = HermesStoredSessionMutations(socket)
 
     suspend fun profiles(): List<HermesProfileSummary> {
         val wire = socket.connect()
@@ -480,133 +484,16 @@ class HermesSessions(
         requestId: String = newRequestId(),
         expectedRevision: Int = 0,
         expectedGeneration: Int? = null,
-    ): JsonObject {
-        val wire = socket.connect()
-        fun frame(revision: Int, generation: Int?) = buildJsonObject {
-            put("session_id", id)
-            put("request_id", requestId)
-            put("operation", operation)
-            put("expected_revision", revision)
-            generation?.let { put("expected_generation", it) }
-            put("payload", payload)
-            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-        }
-        return try {
-            wire.rpc("session.mutate", frame(expectedRevision, expectedGeneration))
-        } catch (e: HermesRpcException) {
-            val reason = e.reason.orEmpty()
-            if (reason != "revision_conflict" && reason != "stale_generation") throw e
-            val revision = e.intField("revision") ?: throw e
-            val generation = e.intField("execution_generation") ?: expectedGeneration
-            wire.rpc("session.mutate", frame(revision, generation))
-        }
-    }
+    ): JsonObject = storedMutations.mutate(
+        socket.connect(), id, operation, payload, profile, requestId, expectedRevision, expectedGeneration,
+    )
 
-    /**
-     * 读会话当前的乐观锁栅栏值（`revision`、`execution_generation`）。
-     *
-     * `session.mutate` 对 `rename` / `branch` 等操作强制要求这两个字段
-     * （`persistence/sqlite/authority/_mutation.py`：缺任何一个直接 `invalid_params`），
-     * 而网关不替客户端补。值只能从服务端拿：`session.resume` 回包把它们放在顶层
-     * （有的版本嵌在 `handle` 里，两种都认）。
-     *
-     * 取不到时返回 null —— 调用方退回 0，让 [mutate] 的 `revision_conflict`/
-     * `stale_generation` 重试从服务端把真值带回来再打一次。
-     */
-    private suspend fun fenceOf(
-        wire: HermesSessionSocket.Wire,
-        id: String,
-        profile: String? = null,
-    ): Pair<Int, Int?>? {
-        val reply = runCatching {
-            wire.rpc("session.resume", buildJsonObject {
-                put("session_id", id)
-                put("omit_messages", true)
-                put("defer_history", true)
-                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            })
-        }.getOrNull() ?: return null
-        return fenceValuesFrom(reply)
-    }
+    /** 从父会话的当前转录派生独立会话，返回子会话的存储 ID。 */
+    suspend fun branch(parentId: String, title: String, profile: String? = null): String =
+        storedMutations.branch(parentId, title, profile)
 
-    /**
-     * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话，
-     * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。返回新会话的存储 ID。
-     *
-     * 两条路，按这条连接实际挂了谁走（`gateway.ready.session_authority`）：
-     * 1. 没挂 authority（App 的公网 `/api/ws`，即 legacy/tui 派发）：`session.branch_stored`
-     *    （`tui_gateway/contracts/sessions.py`）。服务端自己读父会话转录并复制，客户端不过历史。
-     *    —— 线上网关实测：这条连接上 `session.mutate` 回 `unknown method`，`branch_stored` 可用。
-     * 2. 挂了 authority（本地 ticket / canonical 路由）：`session.mutate operation=branch`，
-     *    要求 `expected_revision` / `expected_generation`；先 [fenceOf] 读，读不到用 0 猜，
-     *    让服务端把真值随冲突回执带回来重打（[mutate] 里的重试）。
-     *    —— 这条连接上 `branch_stored` 反向为 `unknown method`（`ws_legacy_fallback.py` 把
-     *    `session.*` 排除在回退之外），所以不能当首选。
-     *
-     * 两条路的子会话标题都由服务端谱系命名，建完再按 [renameStored] 改成客户端要的名字；
-     * 改名失败不影响分支本身（本地索引仍有标题），但不会再静默吞掉服务端的拒绝原因。
-     */
-    suspend fun branch(
-        parentId: String,
-        title: String,
-        profile: String? = null,
-    ): String {
-        val wire = socket.connect()
-        val childId = if (wire.sessionAuthority) {
-            val fence = fenceOf(wire, parentId, profile)
-            mutate(
-                id = parentId,
-                operation = "branch",
-                payload = buildJsonObject { put("title", title) },
-                profile = profile,
-                expectedRevision = fence?.first ?: 0,
-                expectedGeneration = fence?.second ?: 0,
-            ).string("branched_session_id")
-        } else {
-            val reply = wire.rpc("session.branch_stored", buildJsonObject {
-                put("parent_session_id", parentId)
-                put("source", "gui")
-                put("idempotency_key", newRequestId())
-                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            })
-            reply.string("stored_session_id") ?: reply.string("session_id")
-        } ?: throw IOException("Hermes 响应缺少分支会话 ID")
-        runCatching { renameStored(childId, title, profile = profile) }
-        return childId
-    }
-
-    /**
-     * 改标题。同样按连接挂没挂 authority 分两条路：
-     * 1. legacy/tui（App 公网连接）：`session.resume` 拿运行时会话 ID → `session.title`
-     *    （`session.title` 只认活着的运行时会话，已 attach 的直接用缓存的运行时 ID）。
-     * 2. authority：`session.mutate operation=rename`，带 [fenceOf] 读到的栅栏值 —— 不传时
-     *    服务端回 `invalid_params`（`data.fields=["expected_revision"]`），以前这里被 runCatching
-     *    吞掉，只有本地标题生效，下一次会话同步又被服务端标题盖回去。
-     */
-    suspend fun renameStored(id: String, title: String, profile: String? = null): String {
-        val wire = socket.connect()
-        if (wire.sessionAuthority) {
-            val fence = fenceOf(wire, id, profile)
-            return mutate(
-                id = id,
-                operation = "rename",
-                payload = buildJsonObject { put("title", title) },
-                profile = profile,
-                expectedRevision = fence?.first ?: 0,
-                expectedGeneration = fence?.second ?: 0,
-            ).string("title") ?: title
-        }
-        val runtimeId = wire.attachedRuntime(id) ?: wire.rpc("session.resume", buildJsonObject {
-            put("session_id", id)
-            put("omit_messages", true)
-            put("defer_history", true)
-            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-        }).string("session_id") ?: throw IOException("Hermes 响应缺少运行时会话 ID")
-        return wire.rpc("session.title", buildJsonObject {
-            put("session_id", runtimeId)
-            put("title", title)
-        }).string("title") ?: title
-    }
+    suspend fun renameStored(id: String, title: String, profile: String? = null): String =
+        storedMutations.renameStored(id, title, profile)
 
     suspend fun delete(id: String, profile: String? = null) {
         val result = socket.connect().rpc("session.delete", buildJsonObject {
@@ -785,6 +672,190 @@ class HermesSessions(
         if (profile.isNullOrBlank()) "$connKey:active_session" else "$connKey:active_session:$profile"
 
     override fun close() = socket.close()
+}
+
+/** The public gateway can advertise session authority without exposing session.mutate. */
+internal class HermesStoredSessionMutations(private val socket: HermesSessionSocket) {
+    // A reconnect creates a new Wire. Share a missing session.mutate across branch and rename,
+    // while keeping the availability of their separate legacy routes independent.
+    private val unavailableRoutes = WeakHashMap<HermesSessionSocket.Wire, MutableSet<String>>()
+
+    suspend fun branch(parentId: String, title: String, profile: String?): String {
+        val wire = socket.connect()
+        val childId = rpcWithFallback(
+            wire,
+            legacyRoute = "session.branch_stored",
+            authority = {
+                mutateWithFence(wire, parentId, "branch", title, profile).string("branched_session_id")
+                    ?: throw IOException("Hermes 响应缺少分支会话 ID")
+            },
+            legacy = {
+                val reply = wire.rpc("session.branch_stored", buildJsonObject {
+                    put("parent_session_id", parentId)
+                    put("source", "gui")
+                    put("idempotency_key", newRequestId())
+                    profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+                })
+                reply.string("stored_session_id") ?: reply.string("session_id")
+                    ?: throw IOException("Hermes 响应缺少分支会话 ID")
+            },
+        )
+        try {
+            renameStored(childId, title, profile)
+        } catch (_: IOException) {
+            // The branch already exists and its title is still available in the local index.
+        }
+        return childId
+    }
+
+    suspend fun renameStored(id: String, title: String, profile: String?): String {
+        val wire = socket.connect()
+        return rpcWithFallback(
+            wire,
+            legacyRoute = "session.resume / session.title",
+            authority = {
+                mutateWithFence(wire, id, "rename", title, profile).string("title") ?: title
+            },
+            legacy = {
+                val runtimeId = wire.attachedRuntime(id) ?: wire.rpc("session.resume", buildJsonObject {
+                    put("session_id", id)
+                    put("omit_messages", true)
+                    put("defer_history", true)
+                    profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+                }).string("session_id") ?: throw IOException("Hermes 响应缺少运行时会话 ID")
+                wire.rpc("session.title", buildJsonObject {
+                    put("session_id", runtimeId)
+                    put("title", title)
+                }).string("title") ?: title
+            },
+        )
+    }
+
+    private suspend fun <T> rpcWithFallback(
+        wire: HermesSessionSocket.Wire,
+        legacyRoute: String,
+        authority: suspend () -> T,
+        legacy: suspend () -> T,
+    ): T {
+        val preferAuthority = synchronized(unavailableRoutes) {
+            val unavailable = unavailableRoutes[wire].orEmpty()
+            when {
+                MUTATE_METHOD in unavailable -> false
+                legacyRoute in unavailable -> true
+                else -> wire.sessionAuthority
+            }
+        }
+        val primary = if (preferAuthority) authority else legacy
+        val fallback = if (preferAuthority) legacy else authority
+        val primaryRoute = if (preferAuthority) MUTATE_METHOD else legacyRoute
+        val fallbackRoute = if (preferAuthority) legacyRoute else MUTATE_METHOD
+        val primaryError = try {
+            return primary()
+        } catch (e: HermesRpcException) {
+            if (!e.isMethodNotFound()) throw e
+            e
+        }
+        val result = try {
+            fallback()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw IOException(
+                "$primaryRoute: ${primaryError.rpcFailureDetail()}; $fallbackRoute: ${e.rpcFailureDetail()}",
+                e,
+            ).apply { addSuppressed(primaryError) }
+        }
+        synchronized(unavailableRoutes) {
+            val unavailable = unavailableRoutes.getOrPut(wire) { mutableSetOf() }
+            unavailable.remove(fallbackRoute)
+            unavailable.add(primaryRoute)
+        }
+        return result
+    }
+
+    private fun HermesRpcException.isMethodNotFound(): Boolean =
+        code == -32601L || message.orEmpty().let {
+            it.contains("unknown method", ignoreCase = true) ||
+                it.contains("method not found", ignoreCase = true) ||
+                "-32601" in it
+        }
+
+    private fun Exception.rpcFailureDetail(): String {
+        val code = (this as? HermesRpcException)?.code
+        val detail = message ?: javaClass.simpleName
+        return if (code == null) detail else "($code) $detail"
+    }
+
+    private suspend fun mutateWithFence(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        operation: String,
+        title: String,
+        profile: String?,
+    ): JsonObject {
+        val fence = fenceOf(wire, id, profile)
+        return mutate(
+            wire = wire,
+            id = id,
+            operation = operation,
+            payload = buildJsonObject { put("title", title) },
+            profile = profile,
+            expectedRevision = fence?.first ?: 0,
+            expectedGeneration = fence?.second ?: 0,
+        )
+    }
+
+    suspend fun mutate(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        operation: String,
+        payload: JsonObject,
+        profile: String?,
+        requestId: String = newRequestId(),
+        expectedRevision: Int,
+        expectedGeneration: Int?,
+    ): JsonObject {
+        fun frame(revision: Int, generation: Int?) = buildJsonObject {
+            put("session_id", id)
+            put("request_id", requestId)
+            put("operation", operation)
+            put("expected_revision", revision)
+            generation?.let { put("expected_generation", it) }
+            put("payload", payload)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        }
+        return try {
+            wire.rpc(MUTATE_METHOD, frame(expectedRevision, expectedGeneration))
+        } catch (e: HermesRpcException) {
+            val reason = e.reason.orEmpty()
+            if (reason != "revision_conflict" && reason != "stale_generation") throw e
+            val revision = e.intField("revision") ?: throw e
+            val generation = e.intField("execution_generation") ?: expectedGeneration
+            wire.rpc(MUTATE_METHOD, frame(revision, generation))
+        }
+    }
+
+    private suspend fun fenceOf(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        profile: String?,
+    ): Pair<Int, Int?>? {
+        val reply = try {
+            wire.rpc("session.resume", buildJsonObject {
+                put("session_id", id)
+                put("omit_messages", true)
+                put("defer_history", true)
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+            })
+        } catch (_: IOException) {
+            return null
+        }
+        return fenceValuesFrom(reply)
+    }
+
+    private companion object {
+        const val MUTATE_METHOD = "session.mutate"
+    }
 }
 
 /**
