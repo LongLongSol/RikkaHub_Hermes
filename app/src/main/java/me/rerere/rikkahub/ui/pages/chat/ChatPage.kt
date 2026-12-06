@@ -3,6 +3,16 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -108,6 +118,7 @@ import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
+import me.rerere.rikkahub.ui.components.ai.ChatEmptyGreeting
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ChatStatusPanel
 import me.rerere.rikkahub.ui.components.ai.ChatStatusTopBar
@@ -135,6 +146,9 @@ import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
 private const val SideQuestionTabLimitMessage = "最多同时打开 ${MaxSideQuestionTabs} 个侧问标签，请先关闭一个"
+private const val STATUS_BAR_ENTER_DURATION_MS = 240
+private const val STATUS_BAR_ENTER_STAGGER_MS = 80
+private const val STATUS_BAR_EXIT_DURATION_MS = 180
 
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
@@ -326,6 +340,7 @@ private fun ChatPageContent(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val filesManager: FilesManager = koinInject()
+    val hermesHub: HermesSessionHub = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
     val hermesTarget by vm.hermesTarget.collectAsStateWithLifecycle()
     val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
@@ -345,7 +360,14 @@ private fun ChatPageContent(
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
     val hermesPaletteExpected = isHermes || setting.isHermesAssistant(setting.getStoredAssistantOf(conversation))
+    val hasMessages = conversation.messageNodes.isNotEmpty()
+    val hermesBoundOnEntry = remember(conversation.id) { hermesHub.isHermesBound(conversation.id) }
+    val isNewUnboundConversation = conversation.newConversation && !hermesBoundOnEntry
+    val showEmptyGreeting = isNewUnboundConversation && !hasMessages && !hermesHistoryState.initialLoading
     var expandedStatusPanel by remember(vm, isHermes) { mutableStateOf<ChatStatusPanel?>(null) }
+    LaunchedEffect(hasMessages) {
+        if (!hasMessages) expandedStatusPanel = null
+    }
     val hermesProcesses = key(vm, isHermes) {
         if (isHermes) {
             val processes by vm.hermesChatProcesses.collectAsStateWithLifecycle()
@@ -501,17 +523,61 @@ private fun ChatPageContent(
                         onUpdateChatModel = vm::setChatModel,
                     )
                     if (isHermes) {
-                        ChatStatusTopBar(
-                            metrics = hermesSessionMetrics,
-                            todoState = hermesTodoState,
-                            backgroundTasks = backgroundTasks,
-                            runningSubagents = runningSubagents,
-                            externalAgents = hermesProcesses?.externalAgents.orEmpty(),
-                            expandedPanel = expandedStatusPanel,
-                            onExpandedPanelChange = { expandedStatusPanel = it },
-                            onStopBackgroundTask = vm::stopBackgroundTask,
-                            onOpenBackgroundTasksSheet = { showBackgroundTasksSheet = true },
-                        )
+                        key(conversation.id) {
+                            AnimatedVisibility(
+                                visible = hasMessages,
+                                enter = if (isNewUnboundConversation) {
+                                    fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = STATUS_BAR_ENTER_DURATION_MS,
+                                            delayMillis = STATUS_BAR_ENTER_STAGGER_MS,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                    ) + expandVertically(
+                                        animationSpec = tween(
+                                            durationMillis = STATUS_BAR_ENTER_DURATION_MS,
+                                            delayMillis = STATUS_BAR_ENTER_STAGGER_MS,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                        expandFrom = Alignment.Top,
+                                    ) + slideInVertically(
+                                        animationSpec = tween(
+                                            durationMillis = STATUS_BAR_ENTER_DURATION_MS,
+                                            delayMillis = STATUS_BAR_ENTER_STAGGER_MS,
+                                            easing = FastOutSlowInEasing,
+                                        ),
+                                        initialOffsetY = { -it / 3 },
+                                    )
+                                } else {
+                                    EnterTransition.None
+                                },
+                                exit = fadeOut(
+                                    animationSpec = tween(
+                                        durationMillis = STATUS_BAR_EXIT_DURATION_MS,
+                                        easing = FastOutLinearInEasing,
+                                    ),
+                                ) + shrinkVertically(
+                                    animationSpec = tween(
+                                        durationMillis = STATUS_BAR_EXIT_DURATION_MS,
+                                        easing = FastOutLinearInEasing,
+                                    ),
+                                    shrinkTowards = Alignment.Top,
+                                ),
+                                label = "ChatStatusTopBar",
+                            ) {
+                                ChatStatusTopBar(
+                                    metrics = hermesSessionMetrics,
+                                    todoState = hermesTodoState,
+                                    backgroundTasks = backgroundTasks,
+                                    runningSubagents = runningSubagents,
+                                    externalAgents = hermesProcesses?.externalAgents.orEmpty(),
+                                    expandedPanel = expandedStatusPanel,
+                                    onExpandedPanelChange = { expandedStatusPanel = it },
+                                    onStopBackgroundTask = vm::stopBackgroundTask,
+                                    onOpenBackgroundTasksSheet = { showBackgroundTasksSheet = true },
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -721,6 +787,13 @@ private fun ChatPageContent(
                 chatListInitialized = vm.chatListInitialized,
                 onLoadOlderMessages = vm::loadOlderHermesMessages,
             )
+                ChatEmptyGreeting(
+                    visible = showEmptyGreeting,
+                    conversationId = conversation.id,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                )
             }
         }
             }
