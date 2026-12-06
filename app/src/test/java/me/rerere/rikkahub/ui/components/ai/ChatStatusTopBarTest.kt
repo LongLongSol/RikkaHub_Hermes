@@ -3,7 +3,6 @@ package me.rerere.rikkahub.ui.components.ai
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoItem
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
@@ -28,7 +27,9 @@ class ChatStatusTopBarTest {
         items = listOf(
             HermesTodoItem(id = "1", content = "A", status = HermesTodoStatus.COMPLETED),
             HermesTodoItem(id = "2", content = "B", status = HermesTodoStatus.COMPLETED),
-            HermesTodoItem(id = "3", content = "C", status = HermesTodoStatus.COMPLETED),
+            HermesTodoItem(id = "3", content = "C", status = HermesTodoStatus.IN_PROGRESS),
+            HermesTodoItem(id = "4", content = "D", status = HermesTodoStatus.PENDING),
+            HermesTodoItem(id = "5", content = "E", status = HermesTodoStatus.PENDING),
         ),
         revision = 1,
     )
@@ -74,9 +75,8 @@ class ChatStatusTopBarTest {
     )
 
     @Test
-    fun `top bar keeps five slots in fixed order`() {
+    fun `top bar keeps four numeric slots in fixed order without connection`() {
         val slots = buildChatStatusTopSlots(
-            connectionState = HermesConnectionState.CONNECTED,
             metrics = HermesSessionMetrics(
                 model = "anthropic/claude-sonnet-4",
                 contextUsed = 42_000,
@@ -89,7 +89,6 @@ class ChatStatusTopBarTest {
 
         assertEquals(
             listOf(
-                ChatStatusPanel.CONNECTION,
                 ChatStatusPanel.USAGE,
                 ChatStatusPanel.TODO,
                 ChatStatusPanel.BACKGROUND,
@@ -97,45 +96,53 @@ class ChatStatusTopBarTest {
             ),
             slots.map { it.panel },
         )
-        assertEquals("42%", slots[1].badge)
-        assertEquals("3/3", slots[2].badge)
+        assertEquals("42%", slots[0].badge)
+        assertEquals("2/5", slots[1].badge)
+        assertEquals(ChatStatusSlotTone.ACTIVE, slots[1].tone)
+        assertEquals("1", slots[2].badge)
         assertEquals("1", slots[3].badge)
-        assertEquals("1", slots[4].badge)
         assertTrue(slots.all { it.enabled })
     }
 
     @Test
-    fun `slots without content stay in place but are disabled`() {
+    fun `slots without content stay in place with zero badges and are disabled`() {
         val slots = buildChatStatusTopSlots(
-            connectionState = HermesConnectionState.CONNECTED,
             metrics = null,
             todoState = HermesTodoState(items = emptyList(), revision = 0),
             backgroundTasks = emptyList(),
             runningSubagents = emptyList(),
         )
 
-        assertEquals(5, slots.size)
-        assertTrue("连接位永远可点", slots[0].enabled)
+        assertEquals(4, slots.size)
+        assertEquals("0%", slots[0].badge)
+        assertEquals("0/0", slots[1].badge)
+        assertEquals("0", slots[2].badge)
+        assertEquals("0", slots[3].badge)
+        assertFalse(slots[0].enabled)
         assertFalse(slots[1].enabled)
         assertFalse(slots[2].enabled)
         assertFalse(slots[3].enabled)
-        assertFalse(slots[4].enabled)
     }
 
     @Test
-    fun `connection slots turn red when disconnected and usage warns near the limit`() {
-        val slots = buildChatStatusTopSlots(
-            connectionState = HermesConnectionState.DISCONNECTED,
+    fun `usage warns near the limit and turns error at 90 percent`() {
+        val warningSlots = buildChatStatusTopSlots(
             metrics = HermesSessionMetrics(contextPercent = 82),
             todoState = null,
             backgroundTasks = emptyList(),
             runningSubagents = emptyList(),
         )
+        val errorSlots = buildChatStatusTopSlots(
+            metrics = HermesSessionMetrics(contextPercent = 92),
+            todoState = null,
+            backgroundTasks = emptyList(),
+            runningSubagents = emptyList(),
+        )
 
-        assertEquals(ChatStatusSlotTone.ERROR, slots[0].tone)
-        assertEquals("已断开", slots[0].label)
-        assertEquals(ChatStatusSlotTone.WARNING, slots[1].tone)
-        assertEquals("82%", slots[1].badge)
+        assertEquals(ChatStatusSlotTone.WARNING, warningSlots[0].tone)
+        assertEquals("82%", warningSlots[0].badge)
+        assertEquals(ChatStatusSlotTone.ERROR, errorSlots[0].tone)
+        assertEquals("92%", errorSlots[0].badge)
     }
 
     @Test
