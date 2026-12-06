@@ -130,6 +130,19 @@ interface ConversationDAO {
         isPinned: Boolean,
     )
 
+    @Query(
+        "UPDATE conversationentity SET title = :title, create_at = :createAt, update_at = :updateAt, assistant_id = :assistantId, is_pinned = :isPinned, folder_id = :folderId WHERE id = :id"
+    )
+    suspend fun updateRemoteSummaryWithFolder(
+        id: String,
+        title: String,
+        createAt: Long,
+        updateAt: Long,
+        assistantId: String,
+        isPinned: Boolean,
+        folderId: String,
+    )
+
     @Query("UPDATE conversationentity SET custom_system_prompt = :customSystemPrompt WHERE id = :id")
     suspend fun updateCustomSystemPrompt(id: String, customSystemPrompt: String)
 

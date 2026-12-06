@@ -151,6 +151,7 @@ val appModule = module {
             appScope = get(),
             settingsStore = get(),
             conversationRepo = get(),
+            folderRepo = get(),
             okHttpClient = get(),
             registry = get(),
         )

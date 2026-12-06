@@ -6,10 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
@@ -60,9 +62,60 @@ data class HermesSessionSummary(
     val pinned: Boolean = false,
     val kind: String = "",
     val cronJobId: String? = null,
+    val workspace: String? = null,
 ) {
     val effectiveUpdatedAt: Double
         get() = lastActive.takeIf { it.isFinite() && it > 0.0 } ?: startedAt
+}
+
+/**
+ * 规范化 Hermes workspace / project 名称：
+ * - 去除首尾空白；
+ * - 若是路径形式（如 `/home/ants/work/testproject/`），取最后一级目录名；
+ * - 空串、`.`、`..` 或 `default`（忽略大小写）视为无 workspace，返回 null（归到默认项目）。
+ */
+fun normalizeHermesWorkspaceName(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val withoutTrailingSlash = trimmed.trimEnd('/', '\\')
+    if (withoutTrailingSlash.isEmpty()) return null
+    val segment = withoutTrailingSlash.substringAfterLast('/').substringAfterLast('\\').trim()
+    if (segment.isEmpty() || segment == "." || segment == "..") return null
+    if (segment.equals("default", ignoreCase = true)) return null
+    return segment
+}
+
+private fun extractWorkspaceFromElement(element: JsonElement?): String? = when (element) {
+    is JsonPrimitive -> element.takeIf { it.isString }?.contentOrNull?.let(::normalizeHermesWorkspaceName)
+    is JsonObject -> {
+        val raw = element.string("name")
+            ?: element.string("display_name")
+            ?: element.string("label")
+            ?: element.string("slug")
+            ?: element.string("path")
+            ?: element.string("cwd")
+            ?: element.string("id")
+        normalizeHermesWorkspaceName(raw)
+    }
+    else -> null
+}
+
+internal fun extractHermesWorkspaceName(row: JsonObject): String? {
+    extractWorkspaceFromElement(row["workspace"])?.let { return it }
+    normalizeHermesWorkspaceName(row.string("workspace_name"))?.let { return it }
+    normalizeHermesWorkspaceName(row.string("project_name"))?.let { return it }
+    extractWorkspaceFromElement(row["project"])?.let { return it }
+    normalizeHermesWorkspaceName(row.string("workspace_path"))?.let { return it }
+    normalizeHermesWorkspaceName(row.string("workspace_id"))?.let { return it }
+    val metadata = row["metadata"] as? JsonObject
+    if (metadata != null) {
+        extractWorkspaceFromElement(metadata["workspace"])?.let { return it }
+        normalizeHermesWorkspaceName(metadata.string("workspace_name"))?.let { return it }
+        normalizeHermesWorkspaceName(metadata.string("project_name"))?.let { return it }
+        extractWorkspaceFromElement(metadata["project"])?.let { return it }
+        normalizeHermesWorkspaceName(metadata.string("workspace_path"))?.let { return it }
+    }
+    return null
 }
 
 /**
@@ -100,6 +153,7 @@ fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
         pinned = (row["pinned"] as? JsonPrimitive)?.booleanOrNull == true,
         kind = row.string("kind") ?: row.string("type").orEmpty(),
         cronJobId = row.string("cron_job_id") ?: row.string("job_id"),
+        workspace = extractHermesWorkspaceName(row),
     )
 }
 

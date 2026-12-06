@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.hermes
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -16,8 +17,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
@@ -47,6 +51,7 @@ import me.rerere.ai.provider.providers.hermes.HermesSessions
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.provider.providers.hermes.HermesTranscriptSnapshot
 import me.rerere.ai.provider.providers.hermes.decodeHermesHistoryRows
+import me.rerere.ai.provider.providers.hermes.normalizeHermesWorkspaceName
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -55,7 +60,9 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.repository.FolderRepository
 import okhttp3.OkHttpClient
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -67,6 +74,13 @@ private const val TAG = "HermesSessionHub"
 const val HERMES_HISTORY_PAGE_SIZE = 30
 private const val HERMES_SESSION_LIST_LIMIT = 100
 private const val HANDLE_IDLE_EVICT_MS = 15_000L
+private const val PROJECT_PREFS_NAME = "hermes_project_prefs_v1"
+private const val KEY_TARGET_PROJECT_OVERRIDE = "target_project_override"
+
+data class HermesProjectSelection(
+    val assistantId: Uuid?,
+    val folderId: Uuid?,
+)
 
 data class HermesPrependedEvent(
     val token: Long,
@@ -112,7 +126,7 @@ interface HermesConversationCallbacks {
         resumed: HermesGateway.ResumedTurn,
     )
 
-    fun syncHermesConversationSummary(conversation: Conversation)
+    fun syncHermesConversationSummary(conversation: Conversation, syncFolder: Boolean = false)
 
     fun isConversationGenerating(conversationId: Uuid): Boolean
 }
@@ -129,6 +143,7 @@ class HermesSessionHub(
     private val appScope: AppScope,
     private val settingsStore: SettingsStore,
     private val conversationRepo: ConversationRepository,
+    private val folderRepo: FolderRepository,
     private val okHttpClient: OkHttpClient,
     val registry: HermesSessionRegistry,
 ) {
@@ -157,6 +172,16 @@ class HermesSessionHub(
     private val _syncError = MutableStateFlow<String?>(null)
     val syncError: StateFlow<String?> = _syncError.asStateFlow()
 
+    private val projectPrefs = context.getSharedPreferences(PROJECT_PREFS_NAME, Context.MODE_PRIVATE)
+    private val _targetProjectOverride = MutableStateFlow(
+        normalizeHermesWorkspaceName(projectPrefs.getString(KEY_TARGET_PROJECT_OVERRIDE, null)),
+    )
+    /** 调试/测试期显式指定的默认目标项目名（如 `testproject`）；null 表示遵循默认项目或抽屉手选。 */
+    val targetProjectOverride: StateFlow<String?> = _targetProjectOverride.asStateFlow()
+
+    private val _projectSelectionRequests = MutableSharedFlow<HermesProjectSelection>(extraBufferCapacity = 8)
+    val projectSelectionRequests: SharedFlow<HermesProjectSelection> = _projectSelectionRequests.asSharedFlow()
+
     private val handles = ConcurrentHashMap<Uuid, LiveHandle>()
 
     init {
@@ -180,6 +205,64 @@ class HermesSessionHub(
 
     fun clearSyncError() {
         _syncError.value = null
+    }
+
+    /** 同步设置新建会话默认落入的项目名（null / 空串 / default 表示清除覆盖，回落默认项目）。 */
+    fun setTargetProjectOverrideSync(projectName: String?): String? {
+        val normalized = normalizeHermesWorkspaceName(projectName)
+        _targetProjectOverride.value = normalized
+        val editor = projectPrefs.edit()
+        if (normalized == null) {
+            editor.remove(KEY_TARGET_PROJECT_OVERRIDE)
+        } else {
+            editor.putString(KEY_TARGET_PROJECT_OVERRIDE, normalized)
+        }
+        editor.apply()
+        return normalized
+    }
+
+    fun clearTargetProjectOverride() {
+        setTargetProjectOverrideSync(null)
+    }
+
+    /** 若当前存在显式指定的目标项目覆盖，为指定助手查找或自动创建该项目对应的文件夹。 */
+    suspend fun resolveTargetProjectFolder(assistantId: Uuid): Folder? {
+        val overrideName = _targetProjectOverride.value ?: return null
+        return folderRepo.getOrCreateFolder(
+            assistantId = assistantId,
+            name = overrideName,
+            preferredId = hermesWorkspaceFolderId(assistantId, overrideName),
+        )
+    }
+
+    /**
+     * 切换（并在不存在时自动创建）指定项目，通知抽屉选中该项目；
+     * [pinForNewSessions] 为 true 时同时记录为新建会话的默认落点（传 null/空串/"default" 则清回默认项目）。
+     */
+    suspend fun selectOrCreateProject(
+        projectName: String?,
+        assistantId: Uuid? = null,
+        pinForNewSessions: Boolean = true,
+    ): Folder? {
+        val normalized = normalizeHermesWorkspaceName(projectName)
+        if (pinForNewSessions) {
+            setTargetProjectOverrideSync(normalized)
+        }
+        val targetAssistantId = assistantId ?: settingsStore.awaitLoaded().getCurrentAssistant().id
+        val folder = normalized?.let { name ->
+            folderRepo.getOrCreateFolder(
+                assistantId = targetAssistantId,
+                name = name,
+                preferredId = hermesWorkspaceFolderId(targetAssistantId, name),
+            )
+        }
+        _projectSelectionRequests.tryEmit(
+            HermesProjectSelection(
+                assistantId = targetAssistantId,
+                folderId = folder?.id,
+            ),
+        )
+        return folder
     }
 
     fun isHermesBound(conversationId: Uuid): Boolean =
@@ -318,20 +401,41 @@ class HermesSessionHub(
             val summaries = sessions.list(profile = target.profileName, limit = HERMES_SESSION_LIST_LIMIT)
             val seenServerIds = HashSet<String>(summaries.size)
 
+            val folderCache = HashMap<String, Uuid>()
             for (summary in summaries) {
                 seenServerIds.add(summary.id)
-                val convId = registry.resolveOrRegisterSynced(
+                val workspaceName = normalizeHermesWorkspaceName(summary.workspace)
+                val previousBinding = registry.getByRemoteKey(
                     providerId = target.provider.id,
                     profileKey = target.profileKey,
                     serverSessionId = summary.id,
                 )
+                val convId = registry.resolveOrRegisterSynced(
+                    providerId = target.provider.id,
+                    profileKey = target.profileKey,
+                    serverSessionId = summary.id,
+                    syncedWorkspace = workspaceName,
+                )
+                val folderId = workspaceName?.let { name ->
+                    folderCache.getOrPut(name) {
+                        folderRepo.getOrCreateFolder(
+                            assistantId = assistant.id,
+                            name = name,
+                            preferredId = hermesWorkspaceFolderId(assistant.id, name),
+                        ).id
+                    }
+                }
+                // 服务端显式返回 workspace，或该会话此前由服务端 workspace 归类而现在移出 workspace 时同步更新 folder_id；
+                // 从未带 workspace 的会话（如本地归入 testproject 的测试会话）保留其本地 folder_id 不被覆盖。
+                val syncFolder = workspaceName != null || previousBinding?.syncedWorkspace != null
                 val stub = summary.toNativeConversationStub(
                     conversationId = convId,
                     assistantId = assistant.id,
                     modelId = target.model.id,
+                    folderId = folderId,
                 )
-                conversationRepo.upsertRemoteSummary(stub)
-                callbacks?.syncHermesConversationSummary(stub)
+                conversationRepo.upsertRemoteSummary(stub, syncFolder = syncFolder)
+                callbacks?.syncHermesConversationSummary(stub, syncFolder = syncFolder)
             }
 
             // 仅在返回数未触及单页上限时剪枝远端已删除的同步占位行，避免把超过 100 条的历史误当成已删除。

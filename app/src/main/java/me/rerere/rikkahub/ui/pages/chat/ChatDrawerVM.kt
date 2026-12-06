@@ -134,11 +134,20 @@ class ChatDrawerVM(
         viewModelScope.launch {
             hermesSessionHub.syncProfilesAndSessions()
         }
-        // 助手切换时重置文件夹筛选并同步目标 Hermes profile 的会话历史
+        // 助手切换时同步目标项目（默认回落未归类；若有显式目标项目覆盖如 testproject 则自动落到该项目）并拉取 Hermes 会话
         viewModelScope.launch {
             assistantIdFlow.collect { assistantId ->
-                _selectedFolderId.value = null
+                _selectedFolderId.value = hermesSessionHub.resolveTargetProjectFolder(assistantId)?.id
                 hermesSessionHub.syncSessionsForAssistant(assistantId)
+            }
+        }
+        // 响应外部显式切换项目请求（如 Debug 入口或启动参数指定 testproject）
+        viewModelScope.launch {
+            hermesSessionHub.projectSelectionRequests.collect { selection ->
+                val currentAssistantId = assistantIdFlow.first()
+                if (selection.assistantId == null || selection.assistantId == currentAssistantId) {
+                    _selectedFolderId.value = selection.folderId
+                }
             }
         }
     }
@@ -164,6 +173,8 @@ class ChatDrawerVM(
     }
 
     fun selectFolder(folderId: Uuid?) {
+        // 用户在抽屉主动切换项目后解除调试期默认项目覆盖，避免后续手选被旧覆盖拉回
+        hermesSessionHub.clearTargetProjectOverride()
         _selectedFolderId.value = folderId
     }
 
@@ -172,7 +183,9 @@ class ChatDrawerVM(
         if (trimmed.isEmpty()) return
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
-            folderRepo.createFolder(assistantId, trimmed)
+            val folder = folderRepo.getOrCreateFolder(assistantId, trimmed)
+            hermesSessionHub.clearTargetProjectOverride()
+            _selectedFolderId.value = folder.id
         }
     }
 
@@ -195,6 +208,7 @@ class ChatDrawerVM(
             // 经 ChatService 删除：会同步清空活跃 session 内存态的 folderId，避免整对象保存写回已删文件夹
             chatService.deleteFolder(folderId)
             if (_selectedFolderId.value == folderId) {
+                hermesSessionHub.clearTargetProjectOverride()
                 _selectedFolderId.value = null
             }
         }

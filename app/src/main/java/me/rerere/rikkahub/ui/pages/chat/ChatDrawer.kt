@@ -23,6 +23,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
@@ -273,13 +275,14 @@ fun ChatDrawerContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FolderBar(
+                ProjectSwitcher(
                     folders = folders,
                     selectedFolderId = selectedFolderId,
-                    onSelect = { drawerVm.selectFolder(it) },
+                    onSelect = { folderId ->
+                        drawerVm.selectFolder(folderId)
+                        scope.launch { conversationListState.scrollToItem(0) }
+                    },
                     onCreate = { showCreateFolderDialog = true },
-                    onRename = { folderToRename = it },
-                    onDelete = { folderToDelete = it },
                     modifier = Modifier.weight(1f),
                 )
 
@@ -298,6 +301,21 @@ fun ChatDrawerContent(
                     },
                 )
             }
+
+            FolderBar(
+                folders = folders,
+                selectedFolderId = selectedFolderId,
+                onSelect = { folderId ->
+                    drawerVm.selectFolder(folderId)
+                    scope.launch { conversationListState.scrollToItem(0) }
+                },
+                onCreate = { showCreateFolderDialog = true },
+                onRename = { folderToRename = it },
+                onDelete = { folderToDelete = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+            )
         }
     }
 
@@ -928,6 +946,114 @@ private fun DrawerAction(
             ) {
                 icon()
             }
+        }
+    }
+}
+
+@Composable
+private fun ProjectSwitcher(
+    folders: List<Folder>,
+    selectedFolderId: Uuid?,
+    onSelect: (Uuid?) -> Unit,
+    onCreate: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val selectedFolder = remember(folders, selectedFolderId) {
+        folders.firstOrNull { it.id == selectedFolderId }
+    }
+    val defaultLabel = stringResource(R.string.chat_page_folder_default)
+    val currentLabel = selectedFolder?.name ?: defaultLabel
+
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = true },
+            shape = CircleShape,
+            color = if (selectedFolder != null) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
+            contentColor = if (selectedFolder != null) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Folder01,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = "项目 · $currentLabel",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = HugeIcons.ArrowDown01,
+                    contentDescription = "切换项目",
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("$defaultLabel（默认项目）") },
+                leadingIcon = { Icon(HugeIcons.Folder01, null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (selectedFolderId == null) {
+                        Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
+                    }
+                },
+                onClick = {
+                    expanded = false
+                    onSelect(null)
+                },
+            )
+            folders.forEach { folder ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = folder.name,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    leadingIcon = { Icon(HugeIcons.Folder01, null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (selectedFolderId == folder.id) {
+                            Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(folder.id)
+                    },
+                )
+            }
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.chat_page_create_folder)) },
+                leadingIcon = { Icon(HugeIcons.FolderAdd, null, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    expanded = false
+                    onCreate()
+                },
+            )
         }
     }
 }

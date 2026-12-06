@@ -50,6 +50,10 @@ fun hermesProfileAssistantId(providerId: Uuid, profileName: String): Uuid =
 fun hermesConversationId(providerId: Uuid, profileKey: String, serverSessionId: String): Uuid =
     stableUuid("hermes-conv:$providerId:${hermesProfileKey(profileKey)}:$serverSessionId")
 
+/** 确定性派生 Hermes workspace 对应的原生文件夹（项目）[me.rerere.rikkahub.data.model.Folder.id]。 */
+fun hermesWorkspaceFolderId(assistantId: Uuid, workspaceName: String): Uuid =
+    stableUuid("hermes-workspace-folder:$assistantId:${workspaceName.trim()}")
+
 private fun stableUuid(seed: String): Uuid =
     Uuid.parse(UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString())
 
@@ -195,6 +199,7 @@ fun HermesSessionSummary.toNativeConversationStub(
     conversationId: Uuid,
     assistantId: Uuid,
     modelId: Uuid,
+    folderId: Uuid? = null,
 ): Conversation {
     val now = Instant.now()
     val created = startedAt.takeIf { it.isFinite() && it > 0.0 }
@@ -214,6 +219,7 @@ fun HermesSessionSummary.toNativeConversationStub(
         createAt = created,
         updateAt = if (updated.isBefore(created)) created else updated,
         isPinned = pinned,
+        folderId = folderId,
         config = ConversationConfig(chatModelId = modelId),
     )
 }

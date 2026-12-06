@@ -20,9 +20,16 @@ import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesAuthCredential
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesWireTrace
+import me.rerere.ai.provider.providers.hermes.normalizeHermesWorkspaceName
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HermesAuthManager
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.hermesWorkspaceFolderId
+import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.data.repository.FolderRepository
+import me.rerere.rikkahub.service.ChatService
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.koin.core.context.GlobalContext
@@ -101,6 +108,22 @@ class HermesAuthDebugProvider : ContentProvider() {
         val error: String = "",
     )
 
+    @Serializable
+    private data class ProjectSummary(
+        val id: String,
+        val name: String,
+        val sortIndex: Int,
+    )
+
+    @Serializable
+    private data class ProjectsResponse(
+        val ok: Boolean,
+        val assistantId: String = "",
+        val targetProjectOverride: String = "",
+        val projects: List<ProjectSummary> = emptyList(),
+        val error: String = "",
+    )
+
     private class InFlightImport {
         val latch = CountDownLatch(1)
         @Volatile
@@ -175,6 +198,11 @@ class HermesAuthDebugProvider : ContentProvider() {
             path == "trace" && !mode.contains('w') -> {
                 pipeJson(snapshotTrace())
             }
+            path == "projects" && !mode.contains('w') -> {
+                val assistantIdParam = uri.getQueryParameter("assistantId").orEmpty()
+                val response = buildProjectsResponse(assistantIdParam)
+                pipeJson(json.encodeToString(response))
+            }
             else -> throw FileNotFoundException("Unsupported debug auth path or mode: /$path ($mode)")
         }
     }
@@ -197,6 +225,21 @@ class HermesAuthDebugProvider : ContentProvider() {
                     putInt("cleared", cleared)
                 }
             }
+            "set_project" -> setDebugProject(
+                projectName = arg,
+                assistantIdRaw = extras?.getString("assistant_id"),
+                pinForNewSessions = extras?.getBoolean("pin", true) ?: true,
+            )
+            "clear_project" -> setDebugProject(
+                projectName = null,
+                assistantIdRaw = extras?.getString("assistant_id"),
+                pinForNewSessions = true,
+            )
+            "move_conversation" -> moveDebugConversation(
+                conversationIdRaw = arg.orEmpty(),
+                projectName = extras?.getString("project"),
+            )
+            "sync_sessions" -> runDebugSync(assistantIdRaw = arg)
             else -> throw UnsupportedOperationException("Unsupported debug auth method: $method")
         }
     }
@@ -551,7 +594,148 @@ class HermesAuthDebugProvider : ContentProvider() {
         return clean.take(240).ifBlank { "未知错误" }
     }
 
+    private fun buildProjectsResponse(assistantIdRaw: String): ProjectsResponse = runCatching {
+        val settings = runBlocking { settingsStore().awaitLoaded() }
+        val assistantId = assistantIdRaw.trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+            ?: settings.getCurrentAssistant().id
+        val folders = runBlocking { folderRepository().getFoldersOfAssistantOnce(assistantId) }
+        ProjectsResponse(
+            ok = true,
+            assistantId = assistantId.toString(),
+            targetProjectOverride = hermesSessionHub().targetProjectOverride.value.orEmpty(),
+            projects = folders.map { folder ->
+                ProjectSummary(
+                    id = folder.id.toString(),
+                    name = folder.name,
+                    sortIndex = folder.sortIndex,
+                )
+            },
+        )
+    }.getOrElse { e ->
+        ProjectsResponse(
+            ok = false,
+            error = sanitizeError(e.message ?: "读取项目列表失败", emptyList()),
+        )
+    }
+
+    private fun setDebugProject(
+        projectName: String?,
+        assistantIdRaw: String?,
+        pinForNewSessions: Boolean,
+    ): Bundle = runCatching {
+        val parsedAssistantId = assistantIdRaw?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        val targetAssistantId = parsedAssistantId
+            ?: runBlocking { settingsStore().awaitLoaded().getCurrentAssistant().id }
+        val folder = runBlocking {
+            hermesSessionHub().selectOrCreateProject(
+                projectName = projectName,
+                assistantId = targetAssistantId,
+                pinForNewSessions = pinForNewSessions,
+            )
+        }
+        Bundle().apply {
+            putBoolean("ok", true)
+            putString("assistant_id", targetAssistantId.toString())
+            putString("project", folder?.name.orEmpty())
+            putString("folder_id", folder?.id?.toString().orEmpty())
+            putBoolean("pinned", pinForNewSessions && folder != null)
+            putString(
+                "message",
+                if (folder != null) {
+                    "已切换到项目 ${folder.name}（${folder.id}）"
+                } else {
+                    "已切回默认项目"
+                },
+            )
+        }
+    }.getOrElse { e ->
+        Bundle().apply {
+            putBoolean("ok", false)
+            putString("error", sanitizeError(e.message ?: "设置项目失败", emptyList()))
+        }
+    }
+
+    private fun moveDebugConversation(
+        conversationIdRaw: String,
+        projectName: String?,
+    ): Bundle = runCatching {
+        val convId = runCatching { Uuid.parse(conversationIdRaw.trim()) }.getOrNull()
+            ?: return@runCatching Bundle().apply {
+                putBoolean("ok", false)
+                putString("error", "无效的 conversationId：$conversationIdRaw")
+            }
+        val conversation = runBlocking {
+            chatService().getConversation(convId) ?: conversationRepository().getConversationById(convId)
+        } ?: return@runCatching Bundle().apply {
+            putBoolean("ok", false)
+            putString("error", "找不到会话：$convId")
+        }
+        val normalized = normalizeHermesWorkspaceName(projectName)
+        val folder = runBlocking {
+            val target = normalized?.let { name ->
+                folderRepository().getOrCreateFolder(
+                    assistantId = conversation.assistantId,
+                    name = name,
+                    preferredId = hermesWorkspaceFolderId(conversation.assistantId, name),
+                )
+            }
+            chatService().moveConversationToFolder(convId, target?.id)
+            target
+        }
+        Bundle().apply {
+            putBoolean("ok", true)
+            putString("conversation_id", convId.toString())
+            putString("project", folder?.name.orEmpty())
+            putString("folder_id", folder?.id?.toString().orEmpty())
+            putString(
+                "message",
+                if (folder != null) {
+                    "已将会话 $convId 归入项目 ${folder.name}"
+                } else {
+                    "已将会话 $convId 移回默认项目"
+                },
+            )
+        }
+    }.getOrElse { e ->
+        Bundle().apply {
+            putBoolean("ok", false)
+            putString("error", sanitizeError(e.message ?: "移动会话项目失败", emptyList()))
+        }
+    }
+
+    private fun runDebugSync(assistantIdRaw: String?): Bundle = runCatching {
+        val parsedAssistantId = assistantIdRaw?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+        runBlocking {
+            hermesSessionHub().syncProfilesAndSessions(parsedAssistantId)
+        }
+        val err = hermesSessionHub().syncError.value
+        Bundle().apply {
+            putBoolean("ok", err == null)
+            putString("error", err.orEmpty())
+            putString("message", if (err == null) "同步完成" else "同步失败：$err")
+        }
+    }.getOrElse { e ->
+        Bundle().apply {
+            putBoolean("ok", false)
+            putString("error", sanitizeError(e.message ?: "触发同步失败", emptyList()))
+        }
+    }
+
     private fun settingsStore(): SettingsStore = GlobalContext.get().get()
+
+    private fun hermesSessionHub(): HermesSessionHub = GlobalContext.get().get()
+
+    private fun folderRepository(): FolderRepository = GlobalContext.get().get()
+
+    private fun conversationRepository(): ConversationRepository = GlobalContext.get().get()
+
+    private fun chatService(): ChatService = GlobalContext.get().get()
 
     private fun requireAppContext(): Context =
         context?.applicationContext ?: throw IllegalStateException("ContentProvider context unavailable")

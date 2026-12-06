@@ -14,6 +14,7 @@ data class HermesSessionBinding(
     val profileKey: String,
     val serverSessionId: String,
     val syncedFromServer: Boolean = false,
+    val syncedWorkspace: String? = null,
 )
 
 interface HermesRegistryStorage {
@@ -75,24 +76,31 @@ class HermesSessionRegistry internal constructor(
     fun getByConversationId(conversationId: Uuid): HermesSessionBinding? =
         byConversationId[conversationId.toString()]
 
+    fun getByRemoteKey(providerId: Uuid, profileKey: String, serverSessionId: String): HermesSessionBinding? =
+        byRemoteKey[remoteKey(providerId.toString(), hermesProfileKey(profileKey), serverSessionId)]
+
     fun findConversationId(providerId: Uuid, profileKey: String, serverSessionId: String): Uuid? {
-        val binding = byRemoteKey[remoteKey(providerId.toString(), hermesProfileKey(profileKey), serverSessionId)]
-            ?: return null
+        val binding = getByRemoteKey(providerId, profileKey, serverSessionId) ?: return null
         return runCatching { Uuid.parse(binding.conversationId) }.getOrNull()
     }
 
-    /** 查找已有绑定或派生确定性 ID，并登记双向绑定。 */
+    /** 查找已有绑定或派生确定性 ID，并登记双向绑定与最近一次服务端同步到的 workspace。 */
     fun resolveOrRegisterSynced(
         providerId: Uuid,
         profileKey: String,
         serverSessionId: String,
+        syncedWorkspace: String? = null,
     ): Uuid = synchronized(lock) {
         val normProfile = hermesProfileKey(profileKey)
+        val normWorkspace = syncedWorkspace?.trim()?.takeIf { it.isNotEmpty() }
         val rKey = remoteKey(providerId.toString(), normProfile, serverSessionId)
         val existing = byRemoteKey[rKey]
         if (existing != null) {
-            if (!existing.syncedFromServer) {
-                val updated = existing.copy(syncedFromServer = true)
+            if (!existing.syncedFromServer || existing.syncedWorkspace != normWorkspace) {
+                val updated = existing.copy(
+                    syncedFromServer = true,
+                    syncedWorkspace = normWorkspace,
+                )
                 saveLocked(updated)
             }
             return@synchronized Uuid.parse(existing.conversationId)
@@ -104,6 +112,7 @@ class HermesSessionRegistry internal constructor(
             profileKey = normProfile,
             serverSessionId = serverSessionId,
             syncedFromServer = true,
+            syncedWorkspace = normWorkspace,
         )
         saveLocked(binding)
         convId
@@ -131,6 +140,7 @@ class HermesSessionRegistry internal constructor(
             profileKey = normProfile,
             serverSessionId = serverSessionId,
             syncedFromServer = syncedFromServer || (previous?.syncedFromServer == true),
+            syncedWorkspace = previous?.syncedWorkspace,
         )
         saveLocked(binding)
         binding

@@ -292,7 +292,7 @@ class ChatService(
                     this@ChatService.attachResumedHermesTurn(conversationId, resumed)
                 }
 
-                override fun syncHermesConversationSummary(conversation: Conversation) {
+                override fun syncHermesConversationSummary(conversation: Conversation, syncFolder: Boolean) {
                     val session = sessionManager.get(conversation.id)?.takeIf { it.isInitialized } ?: return
                     appScope.launch {
                         session.updateMetadata(
@@ -306,6 +306,7 @@ class ChatService(
                                         current.updateAt
                                     },
                                     isPinned = conversation.isPinned,
+                                    folderId = if (syncFolder) conversation.folderId else current.folderId,
                                 )
                             },
                             persist = {},
@@ -437,14 +438,16 @@ class ChatService(
         block(session)
     }
 
-    // 带上助手的预设消息
+    // 带上助手的预设消息；若存在显式指定的 Hermes 目标项目（如测试用的 testproject），新建会话直接落入该项目
     private suspend fun newConversation(conversationId: Uuid): Conversation {
         val assistant = settingsStore.awaitLoaded().getCurrentAssistant()
+        val defaultFolderId = hermesSessionHub.resolveTargetProjectFolder(assistant.id)?.id
         return Conversation.ofId(
             id = conversationId,
             assistantId = assistant.id,
             newConversation = true
-        ).updateCurrentMessages(assistant.presetMessages)
+        ).copy(folderId = defaultFolderId)
+            .updateCurrentMessages(assistant.presetMessages)
     }
 
     // 引入会话配置之前创建的会话没有固定配置，加载时按助手当前的值补上，之后不再随助手变化。
@@ -1499,9 +1502,15 @@ class ChatService(
     suspend fun updateDraftConversationFolder(conversationId: Uuid, folderId: Uuid?) {
         val folder = folderId?.let { folderRepository.getFolderById(it) }
         withLoadedSession(conversationId) { session ->
+            val fallbackFolderId = if (folder == null) {
+                hermesSessionHub.resolveTargetProjectFolder(session.state.value.assistantId)?.id
+            } else {
+                null
+            }
             session.updateDraft { latest ->
                 // 文件夹属于助手：已被删除或不属于会话的助手时不归入
                 val target = folder?.takeIf { it.assistantId == latest.assistantId }?.id
+                    ?: fallbackFolderId
                 if (latest.folderId == target) latest else latest.copy(folderId = target)
             }
         }

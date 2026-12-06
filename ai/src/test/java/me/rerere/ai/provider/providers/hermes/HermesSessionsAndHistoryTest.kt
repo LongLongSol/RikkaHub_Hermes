@@ -27,6 +27,7 @@ import okio.ByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
@@ -67,6 +68,58 @@ class HermesSessionsAndHistoryTest {
         assertFalse(isExcludedHermesSession(tui))
         assertFalse(isExcludedHermesSession(cli))
         assertEquals(20.0, desktop.effectiveUpdatedAt, 0.001)
+    }
+
+    @Test
+    fun `parseHermesSessionSummary extracts and normalizes workspace while mapping default or blank to null`() {
+        val byString = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-1")
+                put("title", "Test")
+                put("workspace", "testproject")
+            },
+        )!!
+        assertEquals("testproject", byString.workspace)
+
+        val byObject = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-2")
+                put("workspace", buildJsonObject { put("name", "alpha-app") })
+            },
+        )!!
+        assertEquals("alpha-app", byObject.workspace)
+
+        val byPath = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-3")
+                put("workspace_path", "/home/ants/work/testproject/")
+            },
+        )!!
+        assertEquals("testproject", byPath.workspace)
+
+        val byMetadata = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-4")
+                put("metadata", buildJsonObject { put("project", "beta") })
+            },
+        )!!
+        assertEquals("beta", byMetadata.workspace)
+
+        val defaultWs = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-5")
+                put("workspace", "default")
+            },
+        )!!
+        assertNull(defaultWs.workspace)
+
+        val noWs = parseHermesSessionSummary(
+            buildJsonObject {
+                put("id", "s-ws-6")
+                put("title", "Unfiled")
+            },
+        )!!
+        assertNull(noWs.workspace)
     }
 
     @Test

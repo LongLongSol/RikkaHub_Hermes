@@ -354,22 +354,39 @@ class ConversationRepository(
     }
 
     /**
-     * 同步远程会话列表摘要到 Room：已存在时仅更新标题/时间/归属/置顶，保留本地文件夹与配置快照；
-     * 不存在时插入元数据占位行（`messageNodes = emptyList()`）。
+     * 同步远程会话列表摘要到 Room：
+     * - 不存在时插入元数据占位行（`messageNodes = emptyList()`，写入 `folderId`）；
+     * - 已存在时按 [syncFolder] 决定是否一并更新 `folder_id`（服务端带 workspace 或移出 workspace 时更新，
+     *   从未带 workspace 的会话保留本地文件夹归属，如本地放入的 `testproject`）。
      */
-    suspend fun upsertRemoteSummary(conversation: Conversation) {
+    suspend fun upsertRemoteSummary(
+        conversation: Conversation,
+        syncFolder: Boolean = false,
+    ) {
         val metadataOnly = conversation.copy(messageNodes = emptyList())
         database.withTransaction {
             val id = metadataOnly.id.toString()
             if (conversationDAO.existsById(id)) {
-                conversationDAO.updateRemoteSummary(
-                    id = id,
-                    title = metadataOnly.title,
-                    createAt = metadataOnly.createAt.toEpochMilli(),
-                    updateAt = metadataOnly.updateAt.toEpochMilli(),
-                    assistantId = metadataOnly.assistantId.toString(),
-                    isPinned = metadataOnly.isPinned,
-                )
+                if (syncFolder) {
+                    conversationDAO.updateRemoteSummaryWithFolder(
+                        id = id,
+                        title = metadataOnly.title,
+                        createAt = metadataOnly.createAt.toEpochMilli(),
+                        updateAt = metadataOnly.updateAt.toEpochMilli(),
+                        assistantId = metadataOnly.assistantId.toString(),
+                        isPinned = metadataOnly.isPinned,
+                        folderId = metadataOnly.folderId?.toString() ?: "",
+                    )
+                } else {
+                    conversationDAO.updateRemoteSummary(
+                        id = id,
+                        title = metadataOnly.title,
+                        createAt = metadataOnly.createAt.toEpochMilli(),
+                        updateAt = metadataOnly.updateAt.toEpochMilli(),
+                        assistantId = metadataOnly.assistantId.toString(),
+                        isPinned = metadataOnly.isPinned,
+                    )
+                }
             } else {
                 conversationDAO.insert(conversationToConversationEntity(metadataOnly))
             }
