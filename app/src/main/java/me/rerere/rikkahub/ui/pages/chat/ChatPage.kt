@@ -48,17 +48,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -312,6 +317,21 @@ private fun ChatPageContent(
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
+    var rightBrowserState by remember(conversation.id) { mutableStateOf(RightBrowserState()) }
+    val previewProgress = rememberPreviewSwipeProgress(previewMode)
+    val currentPreviewMode by rememberUpdatedState(previewMode)
+    val layoutDirection = LocalLayoutDirection.current
+    val layoutDirectionSign = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
+    val showRightScreen by remember { derivedStateOf { previewProgress.value > 0f } }
+    val showCenterScreen by remember { derivedStateOf { previewProgress.value < 1f } }
+    val focusManager = LocalFocusManager.current
+    val softwareKeyboardController = LocalSoftwareKeyboardController.current
+    LaunchedEffect(previewMode) {
+        if (previewMode) {
+            focusManager.clearFocus(force = true)
+            softwareKeyboardController?.hide()
+        }
+    }
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
@@ -348,29 +368,51 @@ private fun ChatPageContent(
     }
 
     // 列表滚到标题栏下面时才显示胶囊背景，空页面或在顶部时按钮直接浮在背景上
-    // 概览页有自己的列表，切过去后跟着它判断
-    val previewListState = rememberLazyListState()
     val chatScrollAnchor = remember(setting.displaySetting.chatScrollMode) {
         ChatScrollAnchorState(followReply = setting.displaySetting.chatScrollMode == ChatScrollMode.FOLLOW_REPLY)
     }
-    val listScrolledUnderTopBar by remember(chatListState, previewListState) {
-        derivedStateOf {
-            if (previewMode) previewListState.canScrollBackward else chatListState.canScrollBackward
-        }
+    val listScrolledUnderTopBar by remember(chatListState) {
+        derivedStateOf { chatListState.canScrollBackward }
     }
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
     BackHandler(previewMode) {
-        previewMode = false
+        val result = rightBrowserState.navigateBack()
+        rightBrowserState = result.state
+        if (result.shouldExitRightScreen) {
+            previewMode = false
+        }
     }
 
     Surface(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
-        AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
-        Scaffold(
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .previewSwipeGesture(
+                    progress = previewProgress,
+                    scope = scope,
+                    layoutDirection = layoutDirection,
+                    canEnterPreview = { true },
+                    isPreviewMode = { currentPreviewMode },
+                    onPreviewModeChange = { previewMode = it },
+                ),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = previewProgress.value
+                        translationX = -p * size.width * layoutDirectionSign
+                        alpha = if (showCenterScreen) 1f - p * 0.4f else 0f
+                    },
+            ) {
+                AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
+                Scaffold(
             topBar = {
                 Column {
                     TopBar(
@@ -545,14 +587,11 @@ private fun ChatPageContent(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
-                previewListState = previewListState,
                 selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
                 loading = loadingJob != null,
                 compressing = sessionActivity == SessionActivity.Compressing,
                 processingStatus = processingStatus,
-                previewMode = previewMode,
-                onPreviewModeChange = { previewMode = it },
                 settings = setting,
                 hazeState = hazeState,
                 errors = errors,
@@ -592,12 +631,6 @@ private fun ChatPageContent(
                 onClearTranslation = { message ->
                     vm.clearTranslationField(message.id)
                 },
-                onJumpToMessage = { index ->
-                    previewMode = false
-                    scope.launch {
-                        chatListState.requestScrollToItem(index)
-                    }
-                },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)
                 },
@@ -615,6 +648,27 @@ private fun ChatPageContent(
                 chatListInitialized = vm.chatListInitialized,
                 onLoadOlderMessages = vm::loadOlderHermesMessages,
             )
+        }
+            }
+
+            if (showRightScreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val p = previewProgress.value
+                            translationX = (1f - p) * size.width * layoutDirectionSign
+                            alpha = 0.4f + p * 0.6f
+                        },
+                ) {
+                    RightBrowserScreen(
+                        conversation = conversation,
+                        state = rightBrowserState,
+                        onStateChange = { rightBrowserState = it },
+                        onExitRightScreen = { previewMode = false },
+                    )
+                }
+            }
         }
 
         RikkaConfirmDialog(

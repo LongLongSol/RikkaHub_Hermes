@@ -1,0 +1,641 @@
+package me.rerere.rikkahub.ui.pages.chat
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowLeft01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Clock01
+import me.rerere.hugeicons.stroke.File02
+import me.rerere.hugeicons.stroke.FileEdit
+import me.rerere.hugeicons.stroke.GridView
+import me.rerere.hugeicons.stroke.Message01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
+import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
+
+@Composable
+internal fun RightBrowserScreen(
+    conversation: Conversation,
+    state: RightBrowserState,
+    onStateChange: (RightBrowserState) -> Unit,
+    onExitRightScreen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val recentDiffs = remember(conversation.messageNodes) {
+        extractRecentConversationDiffs(conversation)
+    }
+    var selectedDiff by remember(conversation.id) { mutableStateOf<ConversationDiffEntry?>(null) }
+
+    Surface(
+        modifier = modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            RightBrowserTabBar(
+                state = state,
+                onSelectTab = { tabId -> onStateChange(state.selectTab(tabId)) },
+                onCloseTab = { tabId -> onStateChange(state.closeTab(tabId)) },
+                onNewTab = { onStateChange(state.openNewTab(RightBrowserDestination.START)) },
+                onNavigateBack = {
+                    val result = state.navigateBack()
+                    onStateChange(result.state)
+                    if (result.shouldExitRightScreen) {
+                        onExitRightScreen()
+                    }
+                },
+                onCloseAction = {
+                    val result = state.closeActiveOrExit()
+                    onStateChange(result.state)
+                    if (result.shouldExitRightScreen) {
+                        onExitRightScreen()
+                    }
+                },
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                when (state.activeTab.destination) {
+                    RightBrowserDestination.START -> {
+                        RightBrowserStartPage(
+                            changesCount = recentDiffs.size,
+                            onOpenDestination = { destination ->
+                                onStateChange(state.openNewTab(destination))
+                            },
+                        )
+                    }
+
+                    RightBrowserDestination.HISTORY -> {
+                        RightBrowserHistoryPlaceholder(
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    RightBrowserDestination.CHANGES -> {
+                        ChatDrawerChangesSection(
+                            entries = recentDiffs,
+                            onSelectEntry = { selectedDiff = it },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        )
+                    }
+
+                    RightBrowserDestination.FILES -> {
+                        ChatDrawerDeliverablesPlaceholder(
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    RightBrowserDestination.BTW -> {
+                        ChatDrawerBtwPlaceholder(
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    selectedDiff?.let { entry ->
+        DrawerDiffDetailSheet(
+            entry = entry,
+            onDismissRequest = { selectedDiff = null },
+        )
+    }
+}
+
+@Composable
+private fun RightBrowserTabBar(
+    state: RightBrowserState,
+    onSelectTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onNewTab: () -> Unit,
+    onNavigateBack: () -> Unit,
+    onCloseAction: () -> Unit,
+) {
+    var tabMenuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            state.tabs.forEach { tab ->
+                val active = tab.id == state.activeTab.id
+                RightBrowserTabChip(
+                    tab = tab,
+                    active = active,
+                    onClick = { onSelectTab(tab.id) },
+                    onClose = { onCloseTab(tab.id) },
+                )
+            }
+        }
+
+        // 三个紧凑动作图标：返回 / 下拉切换标签 / 关闭
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            IconButton(
+                onClick = onNavigateBack,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.ArrowLeft01,
+                    contentDescription = "返回",
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Box {
+                Surface(
+                    onClick = { tabMenuExpanded = true },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier
+                        .height(30.dp)
+                        .semantics { contentDescription = "展开标签列表" },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = state.tabs.size.toString(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Icon(
+                            imageVector = HugeIcons.ArrowDown01,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                DropdownMenu(
+                    expanded = tabMenuExpanded,
+                    onDismissRequest = { tabMenuExpanded = false },
+                ) {
+                    state.tabs.forEach { tab ->
+                        val active = tab.id == state.activeTab.id
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = tab.destination.title,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = tab.destination.icon(),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (active) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            },
+                            trailingIcon = {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = "关闭${tab.destination.title}",
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            onCloseTab(tab.id)
+                                            if (state.tabs.size <= 1) {
+                                                tabMenuExpanded = false
+                                            }
+                                        },
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            onClick = {
+                                tabMenuExpanded = false
+                                onSelectTab(tab.id)
+                            },
+                        )
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("新标签页") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = HugeIcons.Add01,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            tabMenuExpanded = false
+                            onNewTab()
+                        },
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onCloseAction,
+                modifier = Modifier.size(34.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Cancel01,
+                    contentDescription = "关闭当前标签",
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RightBrowserTabChip(
+    tab: RightBrowserTab,
+    active: Boolean,
+    onClick: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (active) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        contentColor = if (active) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        modifier = Modifier
+            .height(34.dp)
+            .semantics { contentDescription = "标签：${tab.destination.title}" },
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = tab.destination.icon(),
+                contentDescription = tab.destination.title,
+                modifier = Modifier.size(16.dp),
+            )
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Cancel01,
+                    contentDescription = "关闭${tab.destination.title}标签",
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RightBrowserStartPage(
+    changesCount: Int,
+    onOpenDestination: (RightBrowserDestination) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val entries = remember(query) { filterStartPageEntries(query) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Spacer(modifier = Modifier.height(56.dp))
+
+        Text(
+            text = "LONG",
+            style = MaterialTheme.typography.displaySmall.copy(
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 6.sp,
+            ),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        // 浏览器地址栏样式搜索框
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Search01,
+                    contentDescription = "搜索",
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = "搜索或打开分区",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                        keyboardActions = KeyboardActions(
+                            onGo = {
+                                if (entries.size == 1) {
+                                    onOpenDestination(entries.first())
+                                }
+                            },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    IconButton(
+                        onClick = { query = "" },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = "清除搜索",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        if (entries.isEmpty()) {
+            Text(
+                text = "未找到匹配分区",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 24.dp),
+            )
+        } else {
+            // 两列卡片网格：历史 / 变更 / 文件交付 / 侧问
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                entries.chunked(2).forEach { rowEntries ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        rowEntries.forEach { destination ->
+                            RightBrowserGridCard(
+                                destination = destination,
+                                badgeCount = if (destination == RightBrowserDestination.CHANGES) {
+                                    changesCount
+                                } else {
+                                    0
+                                },
+                                onClick = { onOpenDestination(destination) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (rowEntries.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(32.dp))
+    }
+}
+
+@Composable
+private fun RightBrowserGridCard(
+    destination: RightBrowserDestination,
+    badgeCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(118.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = destination.icon(),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                if (badgeCount > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ) {
+                        Text(
+                            text = badgeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = destination.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (destination == RightBrowserDestination.CHANGES && badgeCount > 0) {
+                        "最近 $badgeCount 条改动"
+                    } else {
+                        destination.subtitle
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RightBrowserHistoryPlaceholder(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.Clock01,
+                contentDescription = null,
+                modifier = Modifier.size(28.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = "历史",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "历史分区即将上线。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+private fun RightBrowserDestination.icon(): ImageVector = when (this) {
+    RightBrowserDestination.START -> HugeIcons.GridView
+    RightBrowserDestination.HISTORY -> HugeIcons.Clock01
+    RightBrowserDestination.CHANGES -> HugeIcons.FileEdit
+    RightBrowserDestination.FILES -> HugeIcons.File02
+    RightBrowserDestination.BTW -> HugeIcons.Message01
+}
