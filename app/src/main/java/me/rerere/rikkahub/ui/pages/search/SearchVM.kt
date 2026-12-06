@@ -1,11 +1,14 @@
 package me.rerere.rikkahub.ui.pages.search
 
+import android.app.Application
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -17,12 +20,15 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import kotlin.uuid.Uuid
 
 private const val SORT_ORDER_PREF_KEY = "search_page_sort_order"
+private const val SEARCH_DEBOUNCE_MS = 300L
 
 enum class MessageSearchScope {
     CURRENT_ASSISTANT,
@@ -41,6 +47,8 @@ class SearchVM(
     private val context: Application,
     private val conversationRepo: ConversationRepository,
     private val settingsStore: SettingsStore,
+    private val hermesHub: HermesSessionHub,
+    private val chatService: ChatService,
 ) : ViewModel() {
     private val searchRequests = Channel<SearchRequest>(Channel.CONFLATED)
     private var currentAssistantId: Uuid? = null
@@ -65,6 +73,17 @@ class SearchVM(
         private set
     var rebuildProgress by mutableStateOf(0 to 0)
         private set
+    private var backfillJob: Job? = null
+    var backfillProgress by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+    var backfillFailures by mutableStateOf<Int?>(null)
+        private set
+    var isOpeningResult by mutableStateOf(false)
+        private set
+    var openFailed by mutableStateOf(false)
+        private set
+    var searchFailed by mutableStateOf(false)
+        private set
 
     init {
         viewModelScope.launch {
@@ -84,8 +103,9 @@ class SearchVM(
     }
 
     fun onQueryChange(query: String) {
+        val changed = query.trim() != searchQuery.trim()
         searchQuery = query
-        requestSearch(debounce = true)
+        if (changed) requestSearch(debounce = true)
     }
 
     fun onScopeChange(scope: MessageSearchScope) {
@@ -112,7 +132,7 @@ class SearchVM(
         }
         searchRequests.trySend(
             SearchRequest(
-                query = searchQuery,
+                query = searchQuery.trim(),
                 sort = sortOrder,
                 scope = searchScope,
                 assistantId = assistantId,
@@ -122,6 +142,7 @@ class SearchVM(
     }
 
     fun rebuildIndex() {
+        if (isRebuilding || backfillProgress != null) return
         viewModelScope.launch {
             isRebuilding = true
             rebuildProgress = 0 to 0
@@ -131,12 +152,76 @@ class SearchVM(
                 }
             } finally {
                 isRebuilding = false
+                search()
+            }
+        }
+    }
+
+    fun backfillHermesIndex() {
+        if (isRebuilding || backfillJob?.isActive == true) return
+        val assistantId = if (searchScope == MessageSearchScope.CURRENT_ASSISTANT) {
+            currentAssistantId ?: return
+        } else {
+            null
+        }
+        backfillProgress = 0 to 0
+        backfillFailures = null
+        backfillJob = viewModelScope.launch {
+            try {
+                backfillFailures = hermesHub.backfillSearchIndex(assistantId) { current, total ->
+                    backfillProgress = current to total
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("SearchVM", "Hermes backfill failed", e)
+                backfillFailures = 1
+            } finally {
+                backfillProgress = null
+                search()
+            }
+        }
+    }
+
+    fun cancelBackfill() {
+        backfillJob?.cancel()
+    }
+
+    fun openResult(result: MessageSearchResult, onOpen: (Uuid, Uuid) -> Unit) {
+        if (isOpeningResult) return
+        openFailed = false
+        val conversationId = Uuid.parse(result.conversationId)
+        val nodeId = Uuid.parse(result.nodeId)
+        if (!hermesHub.isHermesBound(conversationId)) {
+            onOpen(conversationId, nodeId)
+            return
+        }
+        isOpeningResult = true
+        viewModelScope.launch {
+            try {
+                val prepared = hermesHub.prepareSearchJump(conversationId, Uuid.parse(result.messageId)) {
+                    chatService.getConversation(conversationId)?.currentMessages.orEmpty()
+                }
+                if (prepared) {
+                    onOpen(conversationId, nodeId)
+                } else {
+                    openFailed = true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("SearchVM", "Could not open Hermes search result", e)
+                openFailed = true
+            } finally {
+                isOpeningResult = false
             }
         }
     }
 
     private suspend fun performSearch(request: SearchRequest) {
         results = emptyList()
+        searchFailed = false
+        openFailed = false
         if (request.query.isBlank() ||
             (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
         ) {
@@ -144,8 +229,13 @@ class SearchVM(
         }
         isLoading = true
         try {
-            if (request.debounce) delay(300L)
+            if (request.debounce) delay(SEARCH_DEBOUNCE_MS)
             results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("SearchVM", "Local message search failed", e)
+            searchFailed = true
         } finally {
             isLoading = false
         }

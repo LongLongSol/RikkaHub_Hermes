@@ -1975,4 +1975,11 @@
   <string name="chat_page_drawer_switch_assistant">Switch assistant</string>
   <string name="chat_page_drawer_hermes_loading">Opening Hermes Bot Chat…</string>
   <string name="chat_page_drawer_hermes_failed">Could not open Hermes Bot Chat. Check the Hermes connection and try again.</string>
+  <string name="search_page_hermes_backfill">Backfill Hermes index</string>
+  <string name="search_page_hermes_backfill_desc">Download and index all available history for Hermes conversations already listed in the selected scope. You can cancel and keep the pages already indexed.</string>
+  <string name="search_page_hermes_backfill_progress">Indexing Hermes conversations (%1$d / %2$d)</string>
+  <string name="search_page_hermes_backfill_partial">Could not finish indexing %1$d Hermes conversations</string>
+  <string name="search_page_hermes_backfill_finished">Hermes index backfill finished for the selected scope</string>
+  <string name="search_page_hermes_cached_only">Hermes search uses cached history. Some messages may be unindexed.</string>
+  <string name="search_page_hermes_open_failed">Could not locate the cached message. Try again.</string>
 </resources>

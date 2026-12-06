@@ -65,11 +65,14 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.db.AppDatabase
+import me.rerere.rikkahub.data.db.fts.HermesSearchCache
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import okhttp3.OkHttpClient
+import org.koin.core.context.GlobalContext
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -85,6 +88,7 @@ private const val PROCESS_IDLE_POLL_MS = 15_000L
 private const val PROCESS_REFRESH_MIN_GAP_MS = 1_000L
 private const val PROJECT_PREFS_NAME = "hermes_project_prefs_v1"
 private const val KEY_TARGET_PROJECT_OVERRIDE = "target_project_override"
+private const val SEARCH_BACKFILL_PAGE_SIZE = 100
 
 data class HermesProjectSelection(
     val assistantId: Uuid?,
@@ -193,6 +197,8 @@ class HermesSessionHub(
     val projectSelectionRequests: SharedFlow<HermesProjectSelection> = _projectSelectionRequests.asSharedFlow()
 
     private val handles = ConcurrentHashMap<Uuid, LiveHandle>()
+    private val searchDatabase by lazy { GlobalContext.get().get<AppDatabase>() }
+    private val searchCache by lazy { HermesSearchCache(searchDatabase) }
 
     init {
         // 凭据更新（登录 / 登出）后自动清理旧连接池并触发同步。
@@ -530,6 +536,98 @@ class HermesSessionHub(
         handles[conversationId]?.loadOlder()
     }
 
+    suspend fun prepareSearchJump(
+        conversationId: Uuid,
+        messageId: Uuid,
+        currentMessages: suspend () -> List<UIMessage>,
+    ): Boolean {
+        val history = searchCache.historyFrom(conversationId, messageId)
+        if (history.none { it.id == messageId }) return false
+        return withContext(Dispatchers.IO) {
+            val handle = getOrCreateHandle(conversationId)
+            try {
+                handle.showSearchHistory(history, messageId, currentMessages)
+            } finally {
+                handle.scheduleIdleEviction()
+            }
+        }
+    }
+
+    /** Backfill only conversations already mapped to local rows in the selected search scope. */
+    suspend fun backfillSearchIndex(
+        assistantId: Uuid?,
+        onProgress: (Int, Int) -> Unit,
+    ): Int = withContext(Dispatchers.IO) {
+        val settings = settingsStore.awaitLoaded()
+        val dao = searchDatabase.conversationDao()
+        val ids = if (assistantId == null) dao.getAllIds() else dao.getIdsOfAssistant(assistantId.toString())
+        val bindings = ids.mapNotNull { id ->
+            runCatching { Uuid.parse(id) }.getOrNull()?.let(registry::getByConversationId)
+        }
+        var failures = 0
+        onProgress(0, bindings.size)
+        for ((index, binding) in bindings.withIndex()) {
+            ensureActive()
+            try {
+                val conversationId = Uuid.parse(binding.conversationId)
+                val provider = settings.providers.filterIsInstance<ProviderSetting.Hermes>()
+                    .firstOrNull { it.id.toString() == binding.providerId && it.enabled && hasCredentials(it) }
+                    ?: throw IOException("Hermes 提供商未连接")
+                val conversation = conversationRepo.getConversationById(conversationId)
+                    ?: throw IOException("Hermes 会话已移除")
+                val modelId = settings.resolveHermesTarget(conversation)?.model?.id
+                val profile = normalizeHermesProfileParam(binding.profileKey)
+                val sessions = sessionsFor(provider)
+                val resolveAttachment = sessions.localAttachmentResolver(binding.serverSessionId, profile)
+                var offset = 0
+                var pending = emptyList<JsonObject>()
+                while (true) {
+                    ensureActive()
+                    val page = try {
+                        sessions.fetchMessagesPage(binding.serverSessionId, profile, SEARCH_BACKFILL_PAGE_SIZE, offset)
+                    } catch (e: HermesRestUnsupportedException) {
+                        // Reuse any WS snapshot the chat already has, without opening a new
+                        // runtime session or replaying a turn for indexing.
+                        val cached = handles[conversationId]?.fullHistoryForBackfill() ?: throw e
+                        searchCache.save(conversationId, cached)
+                        break
+                    }
+                    if (page.notFound || !page.orderHonored || page.offset != offset || page.returned != page.rows.size) {
+                        throw IOException("Hermes 未返回可用的历史分页")
+                    }
+                    val rows = dedupeAndOrderHermesRows(page.rows + pending)
+                    // Consecutive assistant rows become one UI message. Carry an incomplete
+                    // leading turn into the next (older) page so the node anchor stays stable.
+                    val boundary = if (!page.hasMore) {
+                        0
+                    } else {
+                        rows.indexOfFirst { row ->
+                            (row["role"] as? JsonPrimitive)?.contentOrNull == "user" &&
+                                decodeHermesHistoryRows(listOf(row), localAttachment = resolveAttachment)
+                                    .any { it.role == MessageRole.USER }
+                        }.let { if (it >= 0) it else rows.size }
+                    }
+                    val decoded = decodeHermesHistoryRows(
+                        rows = rows.drop(boundary),
+                        localAttachment = resolveAttachment,
+                        sessionKey = binding.serverSessionId,
+                    )
+                    searchCache.save(conversationId, if (modelId == null) decoded else decoded.withAssistantModel(modelId))
+                    if (!page.hasMore) break
+                    pending = rows.take(boundary)
+                    offset += page.returned
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures++
+                Log.w(TAG, "Failed to backfill Hermes history for ${binding.conversationId}", e)
+            }
+            onProgress(index + 1, bindings.size)
+        }
+        failures
+    }
+
     fun retryConnect(conversationId: Uuid) {
         handles[conversationId]?.retryConnect()
     }
@@ -807,8 +905,9 @@ class HermesSessionHub(
         private var wsFallbackFullMessages: List<UIMessage>? = null
         private var wsFallbackVisibleCount: Int = 0
         private var lastDecodedMessages: List<UIMessage> = emptyList()
+        private var searchHistory: List<UIMessage> = emptyList()
+        private var retrySearchCache = false
         private var lastDecodedTailId: Uuid? = null
-        private var lastDecodedCount: Int = 0
         private var initialHistoryLoaded = false
         private var disposed = false
 
@@ -875,6 +974,11 @@ class HermesSessionHub(
                 if (remaining > 0) return
                 stopProcessWatchLocked()
             }
+            scheduleIdleEviction()
+        }
+
+        fun scheduleIdleEviction() {
+            if (isReferenced) return
             evictJob?.cancel()
             evictJob = scope.launch {
                 delay(HANDLE_IDLE_EVICT_MS)
@@ -1058,18 +1162,103 @@ class HermesSessionHub(
                 initialFetchJob = scope.launch {
                     fetchInitialHistoryPage(target, serverSessionId)
                 }
-            } else if (initialHistoryLoaded && lastDecodedMessages.isNotEmpty()) {
-                val cached = lastDecodedMessages
+            } else if (initialHistoryLoaded) {
                 scope.launch {
-                    callbacks?.applyHermesHistory(
-                        conversationId = conversationId,
-                        messages = cached,
-                        modelId = target.model.id,
-                        tailAnchorId = null,
-                        onlyIfEmpty = true,
-                    )
+                    historyMutex.withLock {
+                        callbacks?.applyHermesHistory(
+                            conversationId = conversationId,
+                            messages = mergeSearchHistory(lastDecodedMessages),
+                            modelId = target.model.id,
+                            tailAnchorId = null,
+                            onlyIfEmpty = true,
+                        )
+                    }
                 }
             }
+        }
+
+        suspend fun showSearchHistory(
+            history: List<UIMessage>,
+            messageId: Uuid,
+            currentMessages: suspend () -> List<UIMessage>,
+        ): Boolean = historyMutex.withLock {
+            val delegate = callbacks ?: return@withLock false
+            if (!conversationRepo.existsConversationById(conversationId)) return@withLock false
+            val live = currentMessages()
+            if (live.any { it.id == messageId }) {
+                searchHistory = history
+                return@withLock true
+            }
+            val generating = delegate.isConversationGenerating(conversationId)
+            val anchor = if (generating) lastDecodedTailId else live.lastOrNull()?.id
+            if (generating && (anchor == null || live.none { it.id == anchor })) return@withLock false
+            val settings = settingsStore.awaitLoaded()
+            val modelId = history.firstNotNullOfOrNull { it.modelId } ?: settings.chatModelId
+            searchHistory = history
+            delegate.applyHermesHistory(
+                conversationId = conversationId,
+                messages = mergeSearchHistory(if (generating) lastDecodedMessages else live),
+                modelId = modelId,
+                tailAnchorId = anchor,
+            )
+            true
+        }
+
+        suspend fun fullHistoryForBackfill(): List<UIMessage>? = historyMutex.withLock { wsFallbackFullMessages }
+
+        private fun mergeSearchHistory(messages: List<UIMessage>): List<UIMessage> {
+            if (searchHistory.isEmpty()) return messages
+            val liveIds = messages.mapTo(HashSet()) { it.id }
+            val cached = searchHistory.filterNot { it.id in liveIds }
+            return buildList(messages.size + cached.size) {
+                var index = 0
+                for (message in messages) {
+                    while (index < cached.size && cached[index].createdAt <= message.createdAt) {
+                        add(cached[index++])
+                    }
+                    add(message)
+                }
+                addAll(cached.subList(index, cached.size))
+            }
+        }
+
+        private suspend fun publishLoadedHistory(
+            messages: List<UIMessage>,
+            modelId: Uuid,
+            tailAnchorId: Uuid? = null,
+            prependingRestPage: Boolean = false,
+        ): Int {
+            val previous = lastDecodedMessages
+            val previousVisibleCount = mergeSearchHistory(previous).size
+            val previousById = previous.associateBy { it.id }
+            val changed = if (retrySearchCache) messages else messages.filter { previousById[it.id] != it }
+            // An assistant message split at the REST page boundary can acquire an older anchor
+            // once the preceding raw rows arrive. Retire the partial message from this window.
+            val superseded = previous.firstOrNull()?.takeIf { first ->
+                prependingRestPage && first.role == MessageRole.ASSISTANT && messages.none { it.id == first.id }
+            }?.let { setOf(it.id) }.orEmpty()
+            if (superseded.isNotEmpty()) searchHistory = searchHistory.filterNot { it.id in superseded }
+            val visible = mergeSearchHistory(messages)
+            callbacks?.applyHermesHistory(
+                conversationId = conversationId,
+                messages = visible,
+                modelId = modelId,
+                tailAnchorId = tailAnchorId,
+            )
+            lastDecodedMessages = messages
+            lastDecodedTailId = messages.lastOrNull()?.id
+            try {
+                if (changed.isNotEmpty() || superseded.isNotEmpty()) {
+                    searchCache.save(conversationId, changed, superseded)
+                }
+                retrySearchCache = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to cache loaded Hermes history for $conversationId", e)
+                retrySearchCache = true
+            }
+            return (visible.size - previousVisibleCount).coerceAtLeast(0)
         }
 
         private suspend fun fetchInitialHistoryPage(target: HermesTarget, serverSessionId: String) {
@@ -1093,16 +1282,8 @@ class HermesSessionHub(
                         localAttachment = sessions.localAttachmentResolver(serverSessionId, target.profileName),
                         sessionKey = serverSessionId,
                     ).withAssistantModel(target.model.id)
-                    lastDecodedMessages = decoded
-                    lastDecodedCount = decoded.size
-                    lastDecodedTailId = decoded.lastOrNull()?.id
+                    publishLoadedHistory(decoded, target.model.id)
                     initialHistoryLoaded = true
-                    callbacks?.applyHermesHistory(
-                        conversationId = conversationId,
-                        messages = decoded,
-                        modelId = target.model.id,
-                        tailAnchorId = null,
-                    )
                     _historyState.update {
                         it.copy(
                             initialLoading = false,
@@ -1151,16 +1332,8 @@ class HermesSessionHub(
                         localAttachment = sessions.localAttachmentResolver(serverSessionId, target.profileName),
                         sessionKey = serverSessionId,
                     ).withAssistantModel(target.model.id)
-                    lastDecodedMessages = decoded
-                    lastDecodedCount = decoded.size
-                    lastDecodedTailId = decoded.lastOrNull()?.id
+                    publishLoadedHistory(decoded, target.model.id)
                     initialHistoryLoaded = true
-                    callbacks?.applyHermesHistory(
-                        conversationId = conversationId,
-                        messages = decoded,
-                        modelId = target.model.id,
-                        tailAnchorId = null,
-                    )
                     _historyState.update {
                         it.copy(
                             initialLoading = false,
@@ -1207,17 +1380,8 @@ class HermesSessionHub(
                             val nextVisible = minOf(fallback.size, prevVisible + HERMES_HISTORY_PAGE_SIZE)
                             val slice = fallback.takeLast(nextVisible)
                             val prevTail = lastDecodedTailId
-                            val added = (slice.size - lastDecodedCount).coerceAtLeast(0)
                             wsFallbackVisibleCount = nextVisible
-                            lastDecodedMessages = slice
-                            lastDecodedCount = slice.size
-                            lastDecodedTailId = slice.lastOrNull()?.id
-                            callbacks?.applyHermesHistory(
-                                conversationId = conversationId,
-                                messages = slice,
-                                modelId = target.model.id,
-                                tailAnchorId = prevTail,
-                            )
+                            val added = publishLoadedHistory(slice, target.model.id, tailAnchorId = prevTail)
                             _historyState.update {
                                 it.copy(
                                     isLoadingOlder = false,
@@ -1241,7 +1405,6 @@ class HermesSessionHub(
                             offset = nextRestOffset,
                         )
                         val mergedRows = dedupeAndOrderHermesRows(page.rows + rawRows)
-                        val prevCount = lastDecodedCount
                         val prevTail = lastDecodedTailId
                         rawRows = mergedRows
                         nextRestOffset += page.returned
@@ -1254,15 +1417,11 @@ class HermesSessionHub(
                             ),
                             sessionKey = binding.serverSessionId,
                         ).withAssistantModel(target.model.id)
-                        val added = (decoded.size - prevCount).coerceAtLeast(0)
-                        lastDecodedCount = decoded.size
-                        lastDecodedTailId = decoded.lastOrNull()?.id
-
-                        callbacks?.applyHermesHistory(
-                            conversationId = conversationId,
-                            messages = decoded,
-                            modelId = target.model.id,
+                        val added = publishLoadedHistory(
+                            decoded,
+                            target.model.id,
                             tailAnchorId = prevTail,
+                            prependingRestPage = true,
                         )
                         _historyState.update {
                             it.copy(
@@ -1316,16 +1475,8 @@ class HermesSessionHub(
                     }
                     wsFallbackVisibleCount = visibleCount
                     val slice = full.takeLast(visibleCount)
-                    lastDecodedMessages = slice
-                    lastDecodedCount = slice.size
-                    lastDecodedTailId = slice.lastOrNull()?.id
+                    publishLoadedHistory(slice, target.model.id)
                     initialHistoryLoaded = true
-                    callbacks?.applyHermesHistory(
-                        conversationId = conversationId,
-                        messages = slice,
-                        modelId = target.model.id,
-                        tailAnchorId = null,
-                    )
                     _historyState.update {
                         it.copy(
                             initialLoading = false,
@@ -1463,7 +1614,8 @@ class HermesSessionHub(
             wsFallbackFullMessages = null
             wsFallbackVisibleCount = 0
             lastDecodedMessages = emptyList()
-            lastDecodedCount = 0
+            searchHistory = emptyList()
+            retrySearchCache = false
             lastDecodedTailId = null
         }
 

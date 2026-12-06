@@ -79,6 +79,9 @@ interface ConversationDAO {
     @Query("SELECT id FROM conversationentity")
     suspend fun getAllIds(): List<String>
 
+    @Query("SELECT id FROM conversationentity WHERE assistant_id = :assistantId")
+    suspend fun getIdsOfAssistant(assistantId: String): List<String>
+
     @Query("SELECT * FROM conversationentity WHERE id = :id")
     suspend fun getConversationById(id: String): ConversationEntity?
 

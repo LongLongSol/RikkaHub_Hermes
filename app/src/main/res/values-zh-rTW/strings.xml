@@ -1944,4 +1944,11 @@
   <string name="assistant_page_local_tools_phone_use_restart_service">請在無障礙設定中關閉再開啟「RikkaHub Phone Use」</string>
   <string name="setting_display_page_auto_preview_html_svg_title">啟用 HTML 自動算繪</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">在回覆生成過程中自動預覽 HTML 程式碼區塊。</string>
+  <string name="search_page_hermes_backfill">補索引</string>
+  <string name="search_page_hermes_backfill_desc">分頁下載並索引所選範圍內已同步的 Hermes 對話記錄。可隨時取消，已寫入的索引會保留。</string>
+  <string name="search_page_hermes_backfill_progress">正在補索引（%1$d / %2$d 個對話）</string>
+  <string name="search_page_hermes_backfill_partial">有 %1$d 個 Hermes 對話未能完成補索引</string>
+  <string name="search_page_hermes_backfill_finished">所選範圍的 Hermes 補索引已結束</string>
+  <string name="search_page_hermes_cached_only">Hermes 只搜尋本機快取，可能尚未索引完整記錄。</string>
+  <string name="search_page_hermes_open_failed">暫時無法定位這則快取訊息，請再試一次。</string>
 </resources>
