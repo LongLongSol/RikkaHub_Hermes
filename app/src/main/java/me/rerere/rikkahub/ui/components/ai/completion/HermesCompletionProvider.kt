@@ -51,7 +51,8 @@ internal data class HermesCompletionItem(
     val detail: String? = null,
     val group: String? = null,
     val skill: Boolean = false,
-    val workspacePath: String? = null,
+    val continuesReference: Boolean = false,
+    val showDetail: Boolean = false,
 )
 
 internal data class HermesCompletionList(
@@ -61,70 +62,59 @@ internal data class HermesCompletionList(
 
 internal class HermesCompletionProvider(
     private val rpc: suspend (String, JsonObject) -> JsonObject,
-    private val workspace: WorkspaceCompletionProvider?,
+    private val referenceHints: suspend () -> JsonObject,
     private val skillsLabel: String,
 ) {
-    private var catalog: List<HermesCompletionItem>? = null
+    private data class Catalog(
+        val items: List<HermesCompletionItem>,
+        val canonicalNames: Map<String, String>,
+    )
+
+    private var catalog: Catalog? = null
 
     fun clearCatalog() {
         catalog = null
     }
 
-    suspend fun complete(context: ChatCompletionContext, token: HermesCompletionToken): HermesCompletionList {
+    fun initialReferences(token: HermesCompletionToken): HermesCompletionList? =
+        if (token.prefix == "@") token.withItems(builtInReferences.values.toList()) else null
+
+    suspend fun complete(token: HermesCompletionToken): HermesCompletionList {
         if (token.isSlash) return completeSlash(token)
-        val items = if (workspace != null) {
-            workspace.complete(context)?.items.orEmpty().mapNotNull { item ->
-                val path = item.detail ?: return@mapNotNull null
-                HermesCompletionItem(path, "", HugeIcons.File02, workspacePath = path)
-            }
-        } else {
-            completePath(token)
-        }
-        return HermesCompletionList(TextRange(token.start, token.end), items)
+        return token.withItems(if (token.prefix == "@") completeReferenceHints() else completeReference(token.prefix))
     }
 
     private suspend fun completeSlash(token: HermesCompletionToken): HermesCompletionList {
         val available = catalog ?: readCatalog().also { catalog = it }
-        val byName = available.associateBy { it.title.lowercase() }
-        val wholeToken = TextRange(token.start, token.end)
-        if (token.prefix == "/" || available.isEmpty()) return HermesCompletionList(wholeToken, available)
-        val catalogMatches = available.filter { it.title.startsWith(token.prefix, ignoreCase = true) }
+        if (token.prefix == "/" || available.items.isEmpty()) return token.withItems(available.items)
 
-        val result = try {
-            rpc("complete.slash", buildJsonObject { put("text", token.prefix) })
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return HermesCompletionList(
-                wholeToken,
-                catalogMatches,
-            )
-        }
+        val byName = available.items.associateBy { it.title.lowercase() }
+        val result = rpc("complete.slash", buildJsonObject { put("text", token.prefix) })
         // Hermes returns Python character offsets. Kotlin field offsets count UTF-16 code units.
         val count = token.prefix.codePointCount(0, token.prefix.length)
         val offset = (result["replace_from"] as? JsonPrimitive)?.intOrNull ?: 1
-        val offsetInField = token.prefix.offsetByCodePoints(0, offset.coerceIn(0, count))
+        val retainedPrefix = token.prefix.substring(0, token.prefix.offsetByCodePoints(0, offset.coerceIn(0, count)))
         val items = result.objects("items").mapNotNull { row ->
             val text = row.string("text")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-            byName[text.lowercase()]?.copy(insertText = text) ?: run {
-                val skill = row.string("kind") == "skill"
-                HermesCompletionItem(
-                    title = row.string("display")?.takeIf(String::isNotBlank) ?: text,
-                    insertText = text,
-                    detail = row.string("meta"),
-                    icon = if (skill) HugeIcons.Zap else HugeIcons.ComputerTerminal01,
-                    group = if (skill) skillsLabel else null,
-                    skill = skill,
-                )
-            }
-        } + catalogMatches.filter { it.group == "User commands" || it.group == "Plugin commands" }
-        // Command candidates include their leading slash even when replace_from is 1.
-        val start = if (items.any { it.insertText.startsWith('/') }) token.start else token.start + offsetInField
-        val grouped = items.distinctBy { it.insertText.lowercase() }.groupBy { it.group }.values.flatten()
-        return HermesCompletionList(TextRange(start, token.end), grouped)
+            // Registry rows usually replace after the slash. Some gateway additions include it.
+            val insertion = (if (text.startsWith('/')) text else retainedPrefix + text).trimEnd()
+            val key = insertion.lowercase()
+            val entry = byName[available.canonicalNames[key]?.lowercase() ?: key]
+            val skill = entry?.skill ?: (row.string("kind") == "skill")
+            HermesCompletionItem(
+                title = row.string("display")?.takeIf(String::isNotBlank) ?: insertion,
+                insertText = insertion,
+                detail = row.string("meta")?.takeIf(String::isNotBlank) ?: entry?.detail,
+                icon = if (skill) HugeIcons.Zap else HugeIcons.ComputerTerminal01,
+                group = entry?.group ?: skillsLabel.takeIf { skill },
+                skill = skill,
+            )
+        }
+        // Category headings label the rows without changing the gateway's ranking.
+        return token.withItems(items.distinctBy { it.insertText.lowercase() })
     }
 
-    private suspend fun readCatalog(): List<HermesCompletionItem> {
+    private suspend fun readCatalog(): Catalog {
         val result = rpc("commands.catalog", JsonObject(emptyMap()))
         val skills = (result["skills"] as? JsonObject).orEmpty().keys
         val groups = result.objects("categories").flatMap { category ->
@@ -137,7 +127,10 @@ internal class HermesCompletionProvider(
             val skill = name in skills
             catalogItem(name, description, if (skill) skillsLabel else null, skill)
         }
-        return (groups + ungrouped).distinctBy { it.title.lowercase() }
+        val canonical = (result["canon"] as? JsonObject).orEmpty().mapNotNull { (alias, value) ->
+            (value as? JsonPrimitive)?.contentOrNull?.let { alias to it }
+        }.toMap()
+        return Catalog((groups + ungrouped).distinctBy { it.title.lowercase() }, canonical)
     }
 
     private fun catalogItem(
@@ -154,30 +147,54 @@ internal class HermesCompletionProvider(
         skill = skill,
     )
 
-    private suspend fun completePath(token: HermesCompletionToken): List<HermesCompletionItem> {
-        val word = if (token.prefix == "@") "@./" else token.prefix
-        return rpc("complete.path", buildJsonObject { put("word", word) }).objects("items").mapNotNull { row ->
+    private suspend fun completeReferenceHints(): List<HermesCompletionItem> {
+        val rows = referenceHints().objects("items").mapNotNull { row ->
             val text = row.string("text") ?: return@mapNotNull null
-            val folder = text.startsWith("@folder:")
-            if (!folder && !text.startsWith("@file:")) return@mapNotNull null
-            val path = text.substringAfter(':')
-            if (path.isBlank() || path.startsWith('/') || path.split('/').any { it == ".." }) {
-                return@mapNotNull null
+            val hint = builtInReferences[text] ?: text.takeIf(referencePrefix::matches)?.let(::referenceHint)
+            hint?.copy(detail = row.string("meta"), showDetail = true)
+        }.associateBy { it.insertText }
+        return (builtInReferences + rows).values.toList()
+    }
+
+    private suspend fun completeReference(word: String): List<HermesCompletionItem> {
+        val kind = word.substringBefore(':').takeIf { ':' in word }
+        if (kind == "@git" || kind == "@url") return emptyList()
+        val hints = if (kind == null) builtInReferences.values.filter {
+            it.insertText.startsWith(word, ignoreCase = true) && !it.insertText.equals(word, ignoreCase = true)
+        } else emptyList()
+        val rows = rpc("complete.path", buildJsonObject { put("word", word) }).objects("items")
+        val completions = rows.mapNotNull { row ->
+            val text = row.string("text") ?: return@mapNotNull null
+            val prefix = text.substringBefore(':')
+            if (!referencePrefix.matches("$prefix:") || (kind != null && prefix != kind)) return@mapNotNull null
+            val path = text.substringAfter(':', "")
+            if (path.isEmpty()) return@mapNotNull null
+            val icon = when (prefix) {
+                "@file" -> HugeIcons.File02
+                "@folder" -> HugeIcons.Folder01
+                else -> {
+                    if (kind == null) return@mapNotNull null
+                    HugeIcons.Zap
+                }
             }
-            val insertText = if (folder) {
-                if (path.any(Char::isWhitespace)) return@mapNotNull null
-                "@${path.trimEnd('/')}/"
-            } else {
-                "@file:${formatReference(path) ?: return@mapNotNull null} "
+            val insertion = when (prefix) {
+                "@file" -> "$prefix:${formatReference(path)}"
+                "@folder" -> "$prefix:${formatReference(path.trimEnd('/'))}"
+                else -> text
             }
             HermesCompletionItem(
-                title = path,
-                insertText = insertText,
+                title = row.string("display")?.takeIf(String::isNotBlank) ?: insertion,
+                insertText = insertion,
                 detail = row.string("meta"),
-                icon = if (folder) HugeIcons.Folder01 else HugeIcons.File02,
+                icon = icon,
+                showDetail = true,
             )
-        }.distinctBy { it.insertText }
+        }
+        return (hints + completions).distinctBy { it.insertText }
     }
+
+    private fun HermesCompletionToken.withItems(items: List<HermesCompletionItem>) =
+        HermesCompletionList(TextRange(start, end), items)
 
     suspend fun dispatchSkill(name: String, argument: String): Pair<String?, String> {
         val result = rpc("command.dispatch", buildJsonObject {
@@ -200,13 +217,27 @@ internal class HermesCompletionProvider(
     }
 }
 
-private fun formatReference(path: String): String? {
-    // Match Hermes' quoted path syntax, including names that would be parsed as a range or punctuation.
+private val referencePrefix = Regex("@[A-Za-z][A-Za-z0-9_-]*:")
+
+private val builtInReferences = listOf("@diff", "@staged", "@file:", "@folder:", "@git:", "@url:")
+    .associateWith(::referenceHint)
+
+private fun referenceHint(text: String) = HermesCompletionItem(
+    title = text,
+    insertText = text,
+    icon = when (text) {
+        "@file:" -> HugeIcons.File02
+        "@folder:" -> HugeIcons.Folder01
+        else -> HugeIcons.Zap
+    },
+    continuesReference = text.endsWith(':'),
+)
+
+private fun formatReference(path: String): String {
+    // Same quoting rules as agent.context_references.format_reference_value.
     val quotes = "`\"'"
-    val needsQuotes = path.any { it.isWhitespace() || it in "()[]{}<>" || it in quotes } ||
-        path.last() in ",.;!?" || Regex(":\\d+(-\\d+)?$").containsMatchIn(path)
-    if (!needsQuotes) return path
-    val quote = quotes.firstOrNull { it !in path } ?: return null
+    if (path.none { it.isWhitespace() || it in "()[]{}<>" || it in quotes }) return path
+    val quote = quotes.firstOrNull { it !in path } ?: return path
     return "$quote$path$quote"
 }
 

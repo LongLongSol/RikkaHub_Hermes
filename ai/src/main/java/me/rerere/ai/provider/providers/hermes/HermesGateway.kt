@@ -255,6 +255,29 @@ class HermesGateway internal constructor(
     }
 
     companion object {
+        /** A bare @ can discover legacy gateway hints before a draft has a session. */
+        suspend fun draftReferenceHints(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String?,
+        ): JsonObject {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                return socket.connect().rpc("complete.path", buildJsonObject {
+                    put("word", "@")
+                    profile?.let { put("profile", it) }
+                })
+            } finally {
+                socket.close()
+            }
+        }
+
         /** Composer RPCs use their own authenticated wire without reattaching an active chat. */
         fun openComposerRpc(
             context: Context,

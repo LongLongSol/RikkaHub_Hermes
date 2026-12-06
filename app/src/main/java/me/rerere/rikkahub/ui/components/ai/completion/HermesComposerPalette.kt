@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.components.ai.completion
 
-import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -41,37 +40,26 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.files.FileUtils
-import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.files.saveUploadFromUri
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
-import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.pages.chat.ChatVM
 import me.rerere.ui.toast.ToastType
-import me.rerere.workspace.WorkspaceStorageArea
 import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
-import java.io.File
-import java.io.FilterOutputStream
 import java.io.IOException
-import java.io.OutputStream
-import kotlin.io.path.createTempDirectory
 import kotlin.jvm.internal.CallableReference
 
 @Composable
@@ -86,25 +74,21 @@ internal fun rememberHermesComposerPalette(
     val target by vm.hermesTarget.collectAsStateWithLifecycle()
     val hermes = target ?: return null
     val conversation by vm.conversation.collectAsStateWithLifecycle()
-    val assistant by vm.assistant.collectAsStateWithLifecycle()
-    val workspaceId = assistant.workspaceId?.toString()
     val context = LocalContext.current.applicationContext
     val registry: HermesSessionRegistry = koinInject()
     val client: OkHttpClient = koinInject()
-    val repository: WorkspaceRepository = koinInject()
-    val files: FilesManager = koinInject()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val skillsLabel = stringResource(R.string.extension_selector_tab_skills)
     val id = conversation.id
+    fun storedSessionId(): String? = registry.getByConversationId(id)?.takeIf {
+        it.providerId == hermes.provider.id.toString() && it.profileKey == hermes.profileKey
+    }?.serverSessionId
+
     val (connection, request) = remember(context, hermes.provider, hermes.profileName, id, registry, client) {
         HermesGateway.openComposerRpc(
             context, hermes.provider, client, hermes.profileName, id.toString(),
-            storedSessionId = {
-                registry.getByConversationId(id)?.takeIf {
-                    it.providerId == hermes.provider.id.toString() && it.profileKey == hermes.profileKey
-                }?.serverSessionId
-            },
+            storedSessionId = ::storedSessionId,
             onSessionCreated = { stored ->
                 val existing = registry.getByConversationId(id)
                 if (existing != null && (existing.serverSessionId != stored ||
@@ -119,21 +103,23 @@ internal fun rememberHermesComposerPalette(
     DisposableEffect(connection) {
         onDispose { connection.close() }
     }
-    val workspace = remember(workspaceId, repository, conversation.workspaceCwd) {
-        workspaceId?.let {
-            WorkspaceCompletionProvider(it, repository, conversation.workspaceCwd, filesOnly = true)
-        }
-    }
-    val palette = remember(input, request, workspace, skillsLabel, toaster) {
+    val palette = remember(input, request, skillsLabel, toaster) {
+        val provider = HermesCompletionProvider(
+            rpc = request,
+            referenceHints = {
+                if (storedSessionId() == null) {
+                    HermesGateway.draftReferenceHints(context, hermes.provider, client, hermes.profileName)
+                } else {
+                    request("complete.path", buildJsonObject { put("word", "@") })
+                }
+            },
+            skillsLabel = skillsLabel,
+        )
         HermesComposerPalette(
             input = input,
-            provider = HermesCompletionProvider(request, workspace, skillsLabel),
+            provider = provider,
             scope = scope,
             onError = { toaster.show(it, type = ToastType.Error) },
-            attachFile = { path ->
-                attachWorkspaceFile(context, repository, files, checkNotNull(workspaceId), path)
-            },
-            discardAttachment = { url -> files.deleteChatFiles(listOf(url.toUri())) },
         )
     }
     DisposableEffect(palette) {
@@ -150,8 +136,6 @@ internal class HermesComposerPalette(
     private val provider: HermesCompletionProvider,
     private val scope: CoroutineScope,
     private val onError: (String) -> Unit,
-    private val attachFile: suspend (String) -> UIMessagePart.Document,
-    private val discardAttachment: (String) -> Unit,
 ) {
     private var focused by mutableStateOf(false)
     private var dismissed by mutableStateOf<HermesCompletionToken?>(null)
@@ -195,14 +179,18 @@ internal class HermesComposerPalette(
         }
 
         selectedIndex = 0
-        val snapshot = context()
+        val initial = provider.initialReferences(token)
+        if (activeToken() == token && initial != null) {
+            result = initial
+            loadedFor = token
+        }
         delay(100)
         val response = try {
-            provider.complete(snapshot, token)
+            provider.complete(token)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            null
+            initial
         }
         if (activeToken() == token) {
             result = response
@@ -228,36 +216,10 @@ internal class HermesComposerPalette(
         val token = activeToken() ?: return
         val list = result?.takeIf { token == loadedFor } ?: return
         val item = list.items.getOrNull(index) ?: return
-        val path = item.workspacePath
-        if (path == null) {
-            if (item.skill) selectedSkills = selectedSkills + item.insertText
-            val value = if (token.isSlash) item.insertText + " " else item.insertText
-            replace(list.replacement, value)
-            if (value.endsWith(' ')) dismiss()
-            return
-        }
-
-        val snapshot = context()
-        val editing = input.editingMessage
-        busy = true
-        operation = scope.launch {
-            try {
-                val attachment = attachFile(path)
-                if (context() == snapshot && input.editingMessage == editing) {
-                    replace(list.replacement, "")
-                    dismiss()
-                    input.addFiles(listOf(attachment))
-                } else {
-                    discardAttachment(attachment.url)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                onError(e.message ?: "无法附加工作区文件")
-            } finally {
-                busy = false
-            }
-        }
+        if (item.skill) selectedSkills = selectedSkills + item.insertText
+        val value = if (token.isSlash) item.insertText + " " else item.insertText
+        replace(list.replacement, value)
+        if (!item.continuesReference) dismiss()
     }
 
     private fun replace(range: TextRange, value: String) {
@@ -391,7 +353,7 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
                                 .heightIn(min = 48.dp)
                                 .focusProperties { canFocus = false }
                                 .selectable(selected = selected, onClick = { palette.accept(index) })
-                                .then(if (row.detail.isNullOrBlank()) Modifier else Modifier.semantics {
+                                .then(if (row.detail.isNullOrBlank() || row.showDetail) Modifier else Modifier.semantics {
                                     contentDescription = "${row.title}, ${row.detail}"
                                 })
                                 .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -401,69 +363,25 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
                             Icon(row.icon, contentDescription = null, modifier = Modifier.size(20.dp))
                             Text(
                                 text = row.title,
+                                modifier = Modifier.weight(1f, fill = false),
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (row.showDetail && !row.detail.isNullOrBlank()) {
+                                Text(
+                                    text = row.detail,
+                                    modifier = Modifier.weight(0.65f, fill = false),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFBDC1C6),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-private suspend fun attachWorkspaceFile(
-    context: Context,
-    repository: WorkspaceRepository,
-    files: FilesManager,
-    workspaceId: String,
-    path: String,
-): UIMessagePart.Document {
-    var savedUrl: String? = null
-    try {
-        return withContext(Dispatchers.IO) {
-            val directory = createTempDirectory(context.cacheDir.toPath(), "hermes-attachment-").toFile()
-            try {
-                val name = path.substringAfterLast('/')
-                require(name.isNotBlank() && name != "." && name != "..") { "无效的工作区文件名" }
-                val file = File(directory, name)
-                file.outputStream().use { output ->
-                    repository.exportFile(workspaceId, WorkspaceStorageArea.FILES, path, AttachmentOutput(output))
-                }
-                val mime = FileUtils.guessMimeType(file, name)
-                withContext(NonCancellable) {
-                    val saved = files.saveUploadFromUri(file.toUri(), displayName = name, mimeType = mime)
-                    val url = files.getFile(saved).toUri().toString()
-                    savedUrl = url
-                    UIMessagePart.Document(url, name, mime)
-                }
-            } finally {
-                directory.deleteRecursively()
-            }
-        }
-    } catch (e: CancellationException) {
-        savedUrl?.let { files.deleteChatFiles(listOf(it.toUri())) }
-        throw e
-    }
-}
-
-private class AttachmentOutput(output: OutputStream) : FilterOutputStream(output) {
-    // Same document size limit as the Hermes attachment picker.
-    private var remaining = 25 * 1024 * 1024
-
-    private fun reserve(count: Int) {
-        if (count > remaining) throw IOException("Hermes 附件不能超过 25 MB")
-        remaining -= count
-    }
-
-    override fun write(value: Int) {
-        reserve(1)
-        out.write(value)
-    }
-
-    override fun write(buffer: ByteArray, offset: Int, length: Int) {
-        reserve(length)
-        out.write(buffer, offset, length)
     }
 }

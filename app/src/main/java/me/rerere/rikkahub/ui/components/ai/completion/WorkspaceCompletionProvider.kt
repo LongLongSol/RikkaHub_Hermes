@@ -14,7 +14,6 @@ class WorkspaceCompletionProvider(
     private val workspaceId: String?,
     private val repository: WorkspaceRepository,
     private val currentCwd: String? = null,
-    private val filesOnly: Boolean = false,
 ) : ChatCompletionProvider {
     override val id: String = "workspace_files"
 
@@ -36,14 +35,12 @@ class WorkspaceCompletionProvider(
 
         val items = entries
             .asSequence()
-            .filterNot { filesOnly && it.isDirectory }
             .mapNotNull { entry ->
                 val score = entry.matchScore(query, absoluteQuery) ?: return@mapNotNull null
                 val path = entry.workspacePath()
                 ChatCompletionItem(
                     label = path,
                     insertText = if (entry.isDirectory) "@$path/" else "@$path ",
-                    detail = entry.path.takeIf { filesOnly },
                     icon = if (entry.isDirectory) HugeIcons.Folder01 else HugeIcons.File02,
                     sortScore = score,
                 )
