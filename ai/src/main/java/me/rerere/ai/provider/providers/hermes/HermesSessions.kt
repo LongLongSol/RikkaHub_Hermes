@@ -308,7 +308,7 @@ class HermesSessions(
     }
 
     /**
-     * 读取服务端看板（`GET /api/plugins/kanban/board`，Hermes 的 kanban 是内置插件，走 `/api/plugins/kanban/*`）。
+     * 读取服务端看板（`GET /api/plugins/kanban/board`，Hermes 的 kanban 是内置插件，路由前缀为 `/api/plugins/kanban/`）。
      * 旧版服务端没有这个插件路由时抛 [HermesRestUnsupportedException]，调用方据此显示占位。
      */
     suspend fun kanbanBoard(profile: String? = null): HermesKanbanBoard {
