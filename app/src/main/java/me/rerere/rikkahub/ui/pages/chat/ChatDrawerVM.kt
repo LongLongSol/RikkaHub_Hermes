@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,6 +10,8 @@ import androidx.paging.cachedIn
 import androidx.paging.filter
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,14 +26,38 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
+import me.rerere.ai.provider.providers.hermes.HermesRpcException
+import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
+import me.rerere.ai.provider.providers.hermes.HermesSessions
+import me.rerere.ai.provider.providers.hermes.parseHermesSessionSummary
+import me.rerere.common.http.await
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
+import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.SideQuestionListFilter
+import me.rerere.rikkahub.data.hermes.hermesConversationId
+import me.rerere.rikkahub.data.hermes.toNativeConversationStub
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
@@ -39,9 +66,23 @@ import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.toLocalString
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.logging.HttpLoggingInterceptor
+import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
+
+private const val BOT_CHAT_TITLE = "Bot Chat"
+private const val BOT_CHAT_SOURCE = "bot-chat"
+private const val BOT_CHAT_IDS = "conversation_ids"
 
 class ChatDrawerVM(
     private val context: Application,
@@ -52,11 +93,16 @@ class ChatDrawerVM(
     private val memoryConsolidationScheduler: MemoryConsolidationScheduler,
     private val hermesSessionHub: HermesSessionHub,
     private val savedStateHandle: SavedStateHandle,
+    private val httpClient: OkHttpClient,
 ) : ViewModel() {
 
     private val assistantIdFlow = settingsStore.settingsFlow
         .map { it.assistantId }
         .distinctUntilChanged()
+
+    private val botChatMutex = Mutex()
+    private val botChatPrefs = context.getSharedPreferences("hermes_bot_chat", Context.MODE_PRIVATE)
+    private val botChatIds = MutableStateFlow(botChatPrefs.getStringSet(BOT_CHAT_IDS, emptySet()).orEmpty().toSet())
 
     private val sortOrderFlow = settingsStore.settingsFlow
         .map { it.displaySetting.conversationSortOrder }
@@ -91,6 +137,7 @@ class ChatDrawerVM(
         val folderId: Uuid?,
         val sortOrder: ConversationSortOrder,
         val sideQuestionIds: Set<String>,
+        val botIds: Set<String>,
     )
 
     val conversations: Flow<PagingData<ConversationListItem>> =
@@ -99,10 +146,11 @@ class ChatDrawerVM(
             _selectedFolderId,
             sortOrderFlow,
             sideQuestionConversationIds,
-        ) { assistantId, folderId, sortOrder, sideQuestionIds ->
-            ConversationListQuery(assistantId, folderId, sortOrder, sideQuestionIds)
+            botChatIds,
+        ) { assistantId, folderId, sortOrder, sideQuestionIds, botIds ->
+            ConversationListQuery(assistantId, folderId, sortOrder, sideQuestionIds, botIds)
         }
-            .flatMapLatest { (assistantId, folderId, sortOrder, sideQuestionIds) ->
+            .flatMapLatest { (assistantId, folderId, sortOrder, sideQuestionIds, botIds) ->
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
@@ -115,7 +163,8 @@ class ChatDrawerVM(
                             SideQuestionListFilter.isVisibleInConversationList(
                                 conversation.id.toString(),
                                 sideQuestionIds,
-                            )
+                            ) && conversation.id.toString() !in botIds &&
+                                !(conversation.title == BOT_CHAT_TITLE && hermesSessionHub.isHermesBound(conversation.id))
                         }
                         .map { ConversationListItem.Item(it) }
                         .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
@@ -191,36 +240,59 @@ class ChatDrawerVM(
         }
     }
 
-    internal suspend fun findLatestHermesBotChat(assistantId: Uuid): HermesBotChat {
+    internal suspend fun openHermesBotChat(assistantId: Uuid?): Uuid = botChatMutex.withLock {
         val settings = settingsStore.awaitLoaded()
-        val assistant = settings.getAssistantById(assistantId) ?: return HermesBotChat.Unavailable
-        val target = settings.resolveHermesTarget(assistant) ?: return HermesBotChat.Unavailable
-        if (!hermesSessionHub.hasCredentials(target.provider)) return HermesBotChat.Unavailable
+        val assistant = assistantId?.let { settings.getAssistantById(it) }
+            ?: throw IOException("Missing Hermes Bot Chat assistant")
+        val target = settings.resolveHermesTarget(assistant)
+            ?: throw IOException("Missing Hermes Bot Chat provider")
+        if (!hermesSessionHub.hasCredentials(target.provider)) throw IOException("Missing Hermes credentials")
 
-        hermesSessionHub.syncSessionsForAssistant(assistantId)
-        if (hermesSessionHub.syncError.value != null) return HermesBotChat.Unavailable
-        val sideQuestionIds = sideQuestionConversationIds.first()
-        val latest = conversationRepo.getConversationsOfAssistant(assistantId).first()
-            .asSequence()
-            .filter { SideQuestionListFilter.isVisibleInConversationList(it.id.toString(), sideQuestionIds) }
-            .filter { hermesSessionHub.isHermesBound(it.id) }
-            .filter { conversation ->
-                val conversationTarget = settings.resolveHermesTarget(conversation)
-                conversationTarget != null && conversationTarget.provider.id == target.provider.id &&
-                    conversationTarget.profileKey == target.profileKey
+        val botChat = BotChatRpc(context, target.provider, httpClient).use { rpc ->
+            rpc.find(target.profileName) ?: rpc.create(target.profileName)
+        }
+        val registry = hermesSessionHub.registry
+        val conversationId = registry.findConversationId(target.provider.id, target.profileKey, botChat.id)
+            ?: hermesConversationId(target.provider.id, target.profileKey, botChat.id)
+
+        // Check the exact stored session before the chat route can replace the current conversation.
+        HermesSessions(context, target.provider, httpClient).use { sessions ->
+            val restHistory = try {
+                val page = sessions.fetchMessagesPage(botChat.id, profile = target.profileName, limit = 1)
+                if (page.notFound) throw IOException("Hermes Bot Chat disappeared before opening")
+                true
+            } catch (_: HermesRestUnsupportedException) {
+                false
             }
-            .maxByOrNull { it.updateAt } ?: return HermesBotChat.Empty
+            val gateway = sessions.gateway(
+                id = botChat.id,
+                profile = target.profileName,
+                requestScopeOverride = conversationId.toString(),
+                deferInitialHistory = restHistory,
+            )
+            try {
+                gateway.ensureConnected()
+                if (gateway.currentStoredSessionId != botChat.id) {
+                    throw IOException("Hermes resumed a different stored session")
+                }
+            } finally {
+                gateway.close()
+            }
+        }
 
-        return HermesBotChat.Found(latest.id)
-    }
-
-    internal suspend fun selectHermesBot(assistantId: Uuid): Boolean {
-        val settings = settingsStore.awaitLoaded()
-        val assistant = settings.getAssistantById(assistantId) ?: return false
-        val target = settings.resolveHermesTarget(assistant) ?: return false
-        if (!hermesSessionHub.hasCredentials(target.provider)) return false
-        if (settings.assistantId != assistantId) settingsStore.selectAssistant(assistantId)
-        return true
+        // Exact-title lookups also return hidden sessions. Don't mark a new binding as synced from the ordinary list.
+        registry.bind(conversationId, target.provider.id, target.profileKey, botChat.id)
+        val ids = botChatIds.value + conversationId.toString()
+        botChatPrefs.edit().putStringSet(BOT_CHAT_IDS, ids).apply()
+        botChatIds.value = ids
+        conversationRepo.upsertRemoteSummary(
+            botChat.copy(title = BOT_CHAT_TITLE).toNativeConversationStub(
+                conversationId = conversationId,
+                assistantId = assistant.id,
+                modelId = target.model.id,
+            ),
+        )
+        conversationId
     }
 
     fun dismissHermesSyncError() {
@@ -301,8 +373,177 @@ class ChatDrawerVM(
     }
 }
 
-internal sealed interface HermesBotChat {
-    data class Found(val id: Uuid) : HermesBotChat
-    data object Empty : HermesBotChat
-    data object Unavailable : HermesBotChat
+// The SDK's public list and create helpers are for the ordinary session directory.
+private class BotChatRpc(
+    context: Application,
+    private val provider: ProviderSetting.Hermes,
+    private val client: OkHttpClient,
+) : AutoCloseable {
+    private val credentials = HermesCredentialStore.forContext(context)
+    private val baseUrl = provider.baseUrl.trimEnd('/')
+    private lateinit var token: String
+    private lateinit var socket: WebSocket
+    private val ready = CompletableDeferred<Unit>()
+    private var nextId = 0L
+    @Volatile private var pending: Pair<Long, CompletableDeferred<JsonObject>>? = null
+
+    suspend fun find(profile: String?, createdId: String? = null): HermesSessionSummary? {
+        val result = call("session.list", buildJsonObject {
+            put("title", BOT_CHAT_TITLE)
+            profile?.let { put("profile", it) }
+        })
+        val rows = result["sessions"] as? JsonArray ?: throw IOException("Missing Hermes session list")
+        return rows.mapNotNull { entry ->
+            val row = entry as? JsonObject ?: throw IOException("Invalid Hermes session row")
+            val title = row.text("title")
+            val source = row.text("source")
+            val rootTitle = row.text("root_title")
+            if (title != BOT_CHAT_TITLE && rootTitle != BOT_CHAT_TITLE && source != BOT_CHAT_SOURCE) {
+                return@mapNotNull null
+            }
+            val parsed = parseHermesSessionSummary(row) ?: throw IOException("Missing Hermes Bot Chat ID")
+            val resolvedId = row.text("resolved_id")?.takeIf(String::isNotBlank) ?: parsed.id
+            if (resolvedId.isBlank()) throw IOException("Missing Hermes Bot Chat ID")
+            if (createdId != null && createdId != parsed.id && createdId != resolvedId) return@mapNotNull null
+            parsed.copy(
+                id = resolvedId,
+                title = if (rootTitle == BOT_CHAT_TITLE) BOT_CHAT_TITLE else parsed.title,
+            )
+        }.maxWithOrNull(
+            compareBy<HermesSessionSummary> { it.source == BOT_CHAT_SOURCE && it.title == BOT_CHAT_TITLE }
+                .thenBy { it.effectiveUpdatedAt },
+        )
+    }
+
+    suspend fun create(profile: String?): HermesSessionSummary {
+        val fields = buildJsonObject {
+            put("title", BOT_CHAT_TITLE)
+            put("source", BOT_CHAT_SOURCE)
+        }
+        val result = try {
+            call("session.create", buildJsonObject {
+                fields.forEach { (key, value) -> put(key, value) }
+                profile?.let { put("profile", it) }
+            })
+        } catch (e: HermesRpcException) {
+            // The authority's RPC only accepts client surfaces as sources. Its peer API
+            // takes the same title/source and performs the persistent LOCAL creation.
+            val invalidFields = e.data?.get("fields") as? JsonArray
+            val rejectedSource = e.data?.text("field") == "source" || invalidFields == JsonArray(listOf(JsonPrimitive("source")))
+            if (profile != null || e.reason != "invalid_params" || !rejectedSource) throw e
+            val result = post("/api/sessions", fields)
+            val row = result["session"] as? JsonObject ?: throw IOException("Missing created Bot Chat")
+            val created = parseHermesSessionSummary(row) ?: throw IOException("Missing created Bot Chat ID")
+            if (created.title != BOT_CHAT_TITLE || !created.id.startsWith("local-")) {
+                throw IOException("The Hermes peer API did not create a LOCAL Bot Chat")
+            }
+            return created
+        }
+        // The legacy RPC may return a runtime draft without storing a session.
+        val createdId = result.text("stored_session_id") ?: result.text("session_key")
+            ?: result.text("session_id") ?: throw IOException("Missing created Bot Chat ID")
+        return find(profile, createdId) ?: throw IOException("Hermes did not persist Bot Chat")
+    }
+
+    private suspend fun call(method: String, params: JsonObject): JsonObject {
+        if (!::socket.isInitialized) connect()
+        val id = ++nextId
+        val reply = CompletableDeferred<JsonObject>()
+        pending = id to reply
+        try {
+            val sent = socket.send(buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put("method", method)
+                put("params", params)
+            }.toString())
+            if (!sent) throw IOException("Could not send Hermes RPC: $method")
+            val frame = withTimeoutOrNull(30_000) { reply.await() }
+                ?: throw IOException("Hermes RPC timed out: $method")
+            val error = frame["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException(
+                    (error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.text("message") ?: "Hermes RPC failed",
+                    error["data"] as? JsonObject,
+                )
+            }
+            return frame["result"] as? JsonObject ?: throw IOException("Missing Hermes RPC result")
+        } finally {
+            pending = null
+        }
+    }
+
+    private suspend fun connect() {
+        token = HermesAuthClient.resolveSessionToken(credentials, provider, client).orEmpty()
+        val ticket = post("/api/auth/ws-ticket", buildJsonObject {}).text("ticket")
+            ?: throw IOException("Missing Hermes WebSocket ticket")
+        val request = Request.Builder()
+            .url("$baseUrl/api/ws")
+            .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+            .build()
+        val socketClient = client.newBuilder().apply {
+            // The WebSocket subprotocol carries the short-lived auth ticket.
+            interceptors().removeAll { it is HttpLoggingInterceptor }
+            networkInterceptors().removeAll { it is RequestLoggingInterceptor }
+        }.build()
+        socket = socketClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+                if (frame.text("method") == "event" &&
+                    (frame["params"] as? JsonObject)?.text("type") == "gateway.ready"
+                ) {
+                    ready.complete(Unit)
+                }
+                val id = (frame["id"] as? JsonPrimitive)?.longOrNull
+                pending?.takeIf { it.first == id }?.second?.complete(frame)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                fail(IOException("Hermes WebSocket closed: $code"))
+                webSocket.close(1000, null)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = fail(t)
+
+            private fun fail(error: Throwable) {
+                ready.completeExceptionally(error)
+                pending?.second?.completeExceptionally(error)
+            }
+        })
+        withTimeoutOrNull(30_000) { ready.await() } ?: throw IOException("Hermes WebSocket timed out")
+    }
+
+    private suspend fun post(path: String, body: JsonObject): JsonObject {
+        suspend fun send(): Response {
+            val request = Request.Builder()
+                .url(baseUrl + path)
+                .header("Authorization", "Bearer $token")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val call = client.newCall(request)
+            call.timeout().timeout(30, TimeUnit.SECONDS)
+            return call.await()
+        }
+        var response = send()
+        if (response.code == 401) {
+            response.close()
+            token = HermesAuthClient.resolveSessionToken(credentials, provider, client, token)
+                ?: throw IOException("Hermes credentials were refused")
+            response = send()
+        }
+        return response.use {
+            withContext(Dispatchers.IO) {
+                if (!it.isSuccessful) throw IOException("Hermes $path returned HTTP ${it.code}")
+                Json.parseToJsonElement(it.body.string()) as? JsonObject ?: throw IOException("Invalid Hermes response")
+            }
+        }
+    }
+
+    override fun close() {
+        if (::socket.isInitialized) socket.close(1000, null)
+    }
+
+    private fun JsonObject.text(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }

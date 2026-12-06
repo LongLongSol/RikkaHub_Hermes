@@ -175,45 +175,29 @@ fun ChatDrawerContent(
     val hermesBot = namedBots.firstOrNull { settings.resolveHermesTarget(it) != null }
         ?: namedBots.firstOrNull()
     var openingHermes by remember { mutableStateOf(false) }
-    var emptyHermesBotId by remember { mutableStateOf<Uuid?>(null) }
+    var showHermesBotError by remember { mutableStateOf(false) }
 
-    fun openHermesBot(assistantId: Uuid?, create: Boolean = false) {
+    fun openHermesBot() {
         if (openingHermes) return
-        onCloseDrawer()
-        val errorMessage = context.getString(R.string.chat_page_drawer_hermes_failed)
-        if (assistantId == null) {
-            toaster.show(errorMessage, type = ToastType.Warning)
-            return
-        }
         openingHermes = true
+        showHermesBotError = false
+        onCloseDrawer()
         scope.launch {
-            val progress = if (create) null else toaster.showProgress(
-                context.getString(R.string.chat_page_drawer_hermes_loading),
-            )
+            val progress = toaster.showProgress(context.getString(R.string.chat_page_drawer_hermes_loading))
             try {
-                val result = if (create) {
-                    HermesBotChat.Found(Uuid.random())
+                val chatId = drawerVm.openHermesBotChat(hermesBot?.id)
+                if (chatId == current.id) {
+                    vm.retryHermesConnect()
                 } else {
-                    drawerVm.findLatestHermesBotChat(assistantId)
-                }
-                when (result) {
-                    is HermesBotChat.Found -> {
-                        if (drawerVm.selectHermesBot(assistantId)) {
-                            navigateToChatPage(navController, result.id)
-                        } else {
-                            toaster.show(errorMessage, type = ToastType.Warning)
-                        }
-                    }
-                    HermesBotChat.Empty -> emptyHermesBotId = assistantId
-                    HermesBotChat.Unavailable -> toaster.show(errorMessage, type = ToastType.Warning)
+                    navigateToChatPage(navController, chatId)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("ChatDrawer", "Could not open Hermes chat", e)
-                toaster.show(errorMessage, type = ToastType.Warning)
+                Log.w("ChatDrawer", "Could not open Hermes Bot Chat", e)
+                showHermesBotError = true
             } finally {
-                progress?.dismiss()
+                progress.dismiss()
                 openingHermes = false
             }
         }
@@ -461,7 +445,7 @@ fun ChatDrawerContent(
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp),
             ) {
-                val openBot = { openHermesBot(hermesBot?.id) }
+                val openBot = { openHermesBot() }
                 Surface(
                     onClick = openBot,
                     enabled = !openingHermes,
@@ -515,21 +499,18 @@ fun ChatDrawerContent(
         }
     }
 
-    emptyHermesBotId?.let { assistantId ->
+    if (showHermesBotError) {
         AlertDialog(
-            onDismissRequest = { emptyHermesBotId = null },
+            onDismissRequest = { showHermesBotError = false },
             title = { Text(HERMES_BOT_NAME) },
-            text = { Text(stringResource(R.string.chat_page_drawer_hermes_empty)) },
+            text = { Text(stringResource(R.string.chat_page_drawer_hermes_failed)) },
             confirmButton = {
-                TextButton(onClick = {
-                    emptyHermesBotId = null
-                    openHermesBot(assistantId, create = true)
-                }) {
-                    Text(stringResource(R.string.chat_page_new_chat))
+                TextButton(onClick = { openHermesBot() }) {
+                    Text(stringResource(R.string.chat_page_notice_retry))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { emptyHermesBotId = null }) {
+                TextButton(onClick = { showHermesBotError = false }) {
                     Text(stringResource(R.string.chat_page_cancel))
                 }
             },
