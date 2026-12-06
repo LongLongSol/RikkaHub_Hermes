@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -17,7 +16,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,7 +43,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.Message01
@@ -69,9 +66,7 @@ internal fun RightBrowserBtwSection(
     isHermes: Boolean,
     isSideQuestion: Boolean,
     sideQuestions: List<HermesSideQuestion>,
-    busy: Boolean,
     error: String?,
-    onCreate: () -> Unit,
     onOpen: (HermesSideQuestion) -> Unit,
     onRename: (HermesSideQuestion, String) -> Unit,
     onPromote: (HermesSideQuestion) -> Unit,
@@ -88,41 +83,6 @@ internal fun RightBrowserBtwSection(
             .fillMaxSize()
             .imePadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 28.dp)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.End,
-        ) {
-            // 侧问里没有「新建侧问」入口（禁止套娃）。
-            if (!isSideQuestion) {
-                TextButton(
-                    onClick = onCreate,
-                    enabled = isHermes && !busy,
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = HugeIcons.Add01,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Text(
-                        text = "新建侧问",
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(start = 4.dp),
-                    )
-                }
-            }
-        }
-
         if (error != null) {
             Surface(
                 modifier = Modifier

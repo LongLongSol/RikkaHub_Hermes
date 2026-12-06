@@ -2006,4 +2006,14 @@
   <string name="hermes_reasoning_unsupported">Not supported by current model</string>
   <string name="chat_input_hermes_palette_unavailable">Command palette unavailable: Hermes is not ready</string>
   <string name="chat_input_hermes_palette_loading">Loading…</string>
+  <string name="right_browser_tab_start">Start</string>
+  <string name="right_browser_tab_browser">Browser</string>
+  <string name="right_browser_tab_browser_subtitle">Web browsing</string>
+  <string name="right_browser_tab_changes">Changes</string>
+  <string name="right_browser_tab_files">Deliverables</string>
+  <string name="right_browser_tab_btw">Side questions</string>
+  <string name="right_browser_browser_placeholder">Browser is not yet connected.</string>
+  <string name="right_browser_action_new_side_question">New side question</string>
+  <string name="right_browser_side_question_tab_limit">You can open up to %1$d side question tabs at once. Close one first.</string>
+  <string name="right_browser_btw_hermes_disconnected">Current conversation is not connected to Hermes</string>
 </resources>

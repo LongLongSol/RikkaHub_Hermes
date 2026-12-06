@@ -14,10 +14,10 @@ internal enum class RightBrowserDestination(
         subtitle = "新标签页",
         keywords = listOf("start", "home", "新标签", "起始"),
     ),
-    HISTORY(
-        title = "历史",
-        subtitle = "会话历史",
-        keywords = listOf("history", "历史", "记录"),
+    BROWSER(
+        title = "浏览器",
+        subtitle = "网页浏览",
+        keywords = listOf("browser", "浏览器", "网页"),
     ),
     CHANGES(
         title = "变更",
@@ -39,10 +39,16 @@ internal enum class RightBrowserDestination(
         subtitle = "侧问会话",
         keywords = emptyList(),
     ),
+    ;
+
+    companion object {
+        // 兼容旧测试引用；枚举项已替换为 BROWSER
+        val HISTORY: RightBrowserDestination get() = BROWSER
+    }
 }
 
 internal val RightBrowserStartEntries: List<RightBrowserDestination> = listOf(
-    RightBrowserDestination.HISTORY,
+    RightBrowserDestination.BROWSER,
     RightBrowserDestination.CHANGES,
     RightBrowserDestination.FILES,
     RightBrowserDestination.BTW,
