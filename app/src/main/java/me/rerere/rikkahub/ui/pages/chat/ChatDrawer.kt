@@ -2,7 +2,6 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -283,6 +281,8 @@ fun ChatDrawerContent(
                         scope.launch { conversationListState.scrollToItem(0) }
                     },
                     onCreate = { showCreateFolderDialog = true },
+                    onRename = { folderToRename = it },
+                    onDelete = { folderToDelete = it },
                     modifier = Modifier.weight(1f),
                 )
 
@@ -302,20 +302,6 @@ fun ChatDrawerContent(
                 )
             }
 
-            FolderBar(
-                folders = folders,
-                selectedFolderId = selectedFolderId,
-                onSelect = { folderId ->
-                    drawerVm.selectFolder(folderId)
-                    scope.launch { conversationListState.scrollToItem(0) }
-                },
-                onCreate = { showCreateFolderDialog = true },
-                onRename = { folderToRename = it },
-                onDelete = { folderToDelete = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-            )
         }
     }
 
@@ -956,9 +942,13 @@ private fun ProjectSwitcher(
     selectedFolderId: Uuid?,
     onSelect: (Uuid?) -> Unit,
     onCreate: () -> Unit,
+    onRename: (Folder) -> Unit,
+    onDelete: (Folder) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // 重命名/删除挂在这里，不再单独留一条横向项目栏
+    var actionTarget by remember { mutableStateOf<Folder?>(null) }
     val selectedFolder = remember(folders, selectedFolderId) {
         folders.firstOrNull { it.id == selectedFolderId }
     }
@@ -1025,25 +1015,64 @@ private fun ProjectSwitcher(
                 },
             )
             folders.forEach { folder ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = folder.name,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                Box {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DropdownMenuItem(
+                            modifier = Modifier.weight(1f),
+                            text = {
+                                Text(
+                                    text = folder.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            leadingIcon = { Icon(HugeIcons.Folder01, null, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                if (selectedFolderId == folder.id) {
+                                    Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
+                                }
+                            },
+                            onClick = {
+                                expanded = false
+                                onSelect(folder.id)
+                            },
                         )
-                    },
-                    leadingIcon = { Icon(HugeIcons.Folder01, null, modifier = Modifier.size(18.dp)) },
-                    trailingIcon = {
-                        if (selectedFolderId == folder.id) {
-                            Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
+                        // 重命名/删除：原来的横向项目栏删掉后，收进这个菜单里，仍只有项目选择器一个入口
+                        IconButton(
+                            onClick = { actionTarget = folder },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.MoreVertical,
+                                contentDescription = stringResource(R.string.chat_page_folder_actions),
+                                modifier = Modifier.size(16.dp),
+                            )
                         }
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(folder.id)
-                    },
-                )
+                    }
+                    DropdownMenu(
+                        expanded = actionTarget?.id == folder.id,
+                        onDismissRequest = { actionTarget = null },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_page_rename)) },
+                            leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
+                            onClick = {
+                                actionTarget = null
+                                expanded = false
+                                onRename(folder)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_page_delete)) },
+                            leadingIcon = { Icon(HugeIcons.Delete01, null) },
+                            onClick = {
+                                actionTarget = null
+                                expanded = false
+                                onDelete(folder)
+                            },
+                        )
+                    }
+                }
             }
             HorizontalDivider()
             DropdownMenuItem(
@@ -1053,74 +1082,6 @@ private fun ProjectSwitcher(
                     expanded = false
                     onCreate()
                 },
-            )
-        }
-    }
-}
-
-@Composable
-private fun FolderBar(
-    folders: List<Folder>,
-    selectedFolderId: Uuid?,
-    onSelect: (Uuid?) -> Unit,
-    onCreate: () -> Unit,
-    onRename: (Folder) -> Unit,
-    onDelete: (Folder) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        item {
-            FolderChip(
-                label = stringResource(R.string.chat_page_folder_default),
-                selected = selectedFolderId == null,
-                onClick = { onSelect(null) },
-                onLongClick = {},
-            )
-        }
-        items(folders) { folder ->
-            var menuExpanded by remember { mutableStateOf(false) }
-            Box {
-                FolderChip(
-                    label = folder.name,
-                    icon = HugeIcons.Folder01,
-                    selected = selectedFolderId == folder.id,
-                    onClick = { onSelect(folder.id) },
-                    onLongClick = { menuExpanded = true },
-                )
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_rename)) },
-                        leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
-                        onClick = {
-                            onRename(folder)
-                            menuExpanded = false
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_delete)) },
-                        leadingIcon = { Icon(HugeIcons.Delete01, null) },
-                        onClick = {
-                            onDelete(folder)
-                            menuExpanded = false
-                        }
-                    )
-                }
-            }
-        }
-        item {
-            FolderChip(
-                label = stringResource(R.string.chat_page_folder_add),
-                icon = HugeIcons.FolderAdd,
-                selected = false,
-                onClick = onCreate,
-                onLongClick = {},
             )
         }
     }
@@ -1177,46 +1138,6 @@ private fun ConversationSortButton(
                     }
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun FolderChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    icon: ImageVector? = null,
-) {
-    Surface(
-        shape = CircleShape,
-        color = if (selected) {
-            MaterialTheme.colorScheme.secondaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        modifier = Modifier
-            .clip(CircleShape)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            )
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            if (icon != null) {
-                Icon(icon, null, modifier = Modifier.size(14.dp))
-            }
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
