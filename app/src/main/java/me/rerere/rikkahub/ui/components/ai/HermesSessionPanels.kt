@@ -85,8 +85,8 @@ internal fun resolveEffectiveRpcProfile(
 }
 
 /**
- * 嵌入官方聊天页顶部 `Scaffold.topBar` 下方的 Hermes 会话状态组：
- * 断线顶部细状态条 + 用量条（上下文占比/累计 token/缓存命中/调用次数）+ Todo 任务进度卡片。
+ * 嵌入官方聊天页顶部 `Scaffold.topBar` 下方的 Hermes 连接状态条。
+ * 用量与任务清单已合并到底部图标栏（[ChatStatusIconBar]）。
  */
 @Composable
 fun HermesSessionHeaderStrips(
@@ -101,8 +101,6 @@ fun HermesSessionHeaderStrips(
             state = connectionState,
             onRetry = onRetryConnect,
         )
-        HermesSessionUsageBar(metrics = metrics)
-        HermesTodoCard(todoState = todoState)
     }
 }
 

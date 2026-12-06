@@ -306,6 +306,15 @@ class HermesGateway internal constructor(
     private var watcherJob: Job? = null
     private val watchers = mutableSetOf<WatcherHandle>()
     private var hasConnectedOnce = false
+    data class HermesBtwResult(
+        val taskId: String,
+        val question: String,
+        val answer: String,
+    )
+
+    private val btwWaiters = mutableMapOf<String, CompletableDeferred<HermesBtwResult>>()
+    private val earlyBtwResults = LinkedHashMap<String, HermesBtwResult>()
+
     private val _connectionState = MutableStateFlow(HermesConnectionState.IDLE)
     val connectionState: StateFlow<HermesConnectionState> = _connectionState.asStateFlow()
     private val _sessionMetrics = MutableStateFlow<HermesSessionMetrics?>(null)
@@ -1881,6 +1890,32 @@ class HermesGateway internal constructor(
                     _todoState.value = mergeHermesTodoState(_todoState.value, payload)
                 }
 
+                "btw.complete" -> payload?.let {
+                    val taskId = it.string("task_id")?.trim().orEmpty()
+                    val answerText = it.string("text")?.trim().orEmpty()
+                    val questionText = it.string("question")?.trim().orEmpty()
+                    if (taskId.isNotEmpty()) {
+                        val result = HermesBtwResult(
+                            taskId = taskId,
+                            question = questionText,
+                            answer = answerText,
+                        )
+                        val waiter = btwWaiters.remove(taskId)
+                        if (waiter != null) {
+                            waiter.complete(result)
+                        } else {
+                            if (earlyBtwResults.size >= 32) {
+                                val iter = earlyBtwResults.entries.iterator()
+                                if (iter.hasNext()) {
+                                    iter.next()
+                                    iter.remove()
+                                }
+                            }
+                            earlyBtwResults[taskId] = result
+                        }
+                    }
+                }
+
                 "message.complete" -> {
                     if (payload != null && (payload["usage"] is JsonObject || payload["input_tokens"] != null || payload["total_tokens"] != null)) {
                         _sessionMetrics.value = mergeHermesSessionMetrics(_sessionMetrics.value, payload)
@@ -1975,6 +2010,10 @@ class HermesGateway internal constructor(
             approvalReplies.clear()
             replies.values.forEach { it.completeExceptionally(cause) }
             replies.clear()
+            if (wasActive) {
+                btwWaiters.values.forEach { it.completeExceptionally(cause) }
+                btwWaiters.clear()
+            }
             turn?.takeIf { it.submitConnection === this }?.submitAck?.completeExceptionally(cause)
             if (ephemeral) failTurn(cause)
             ready.completeExceptionally(cause)
@@ -1983,6 +2022,25 @@ class HermesGateway internal constructor(
             socket = null
             link?.detach(closeIfIdle = graceful)
             link = null
+        }
+
+        suspend fun btwRpc(question: String): String {
+            val response = withTimeoutOrNull(30_000L) {
+                rpc("prompt.btw", sessionParams {
+                    put("text", question)
+                })
+            } ?: throw IOException("Hermes 侧问请求超时")
+            val error = response["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException(
+                    (error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.string("message") ?: "Hermes 侧问请求失败",
+                )
+            }
+            val result = response["result"] as? JsonObject
+                ?: throw IOException("Hermes 侧问响应缺少结果")
+            return result.string("task_id")?.takeIf { it.isNotBlank() }
+                ?: throw IOException("Hermes 侧问响应缺少 task_id")
         }
 
         suspend fun attachmentRpc(method: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject {
@@ -2789,6 +2847,33 @@ class HermesGateway internal constructor(
         }
     }
 
+    /**
+     * 发起 Hermes 原生侧问（`prompt.btw`），在当前会话快照上独立回答并等待 `btw.complete` 事件返回。
+     * 不占用主对话轮次、不中断正在进行的回复、也不会写回主对话消息列表。
+     */
+    suspend fun askBtw(question: String, timeoutMs: Long = 120_000L): HermesBtwResult {
+        val cleanQuestion = question.trim()
+        require(cleanQuestion.isNotEmpty()) { "侧问内容不能为空" }
+        val current = connectIfNeeded() ?: throw IOException("Hermes 连接已关闭")
+        val taskId = current.btwRpc(cleanQuestion)
+        val deferred = synchronized(stateLock) {
+            val early = earlyBtwResults.remove(taskId)
+            if (early != null) {
+                return early.copy(question = early.question.ifBlank { cleanQuestion })
+            }
+            CompletableDeferred<HermesBtwResult>().also { btwWaiters[taskId] = it }
+        }
+        return try {
+            val completed = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                ?: throw IOException("等待 Hermes 侧问回复超时")
+            completed.copy(question = completed.question.ifBlank { cleanQuestion })
+        } finally {
+            synchronized(stateLock) {
+                btwWaiters.remove(taskId)
+            }
+        }
+    }
+
     suspend fun interrupt() {
         val active = synchronized(stateLock) { turn } ?: return
         interruptTurn(active)
@@ -2861,6 +2946,9 @@ class HermesGateway internal constructor(
             val job = watcherJob
             watcherJob = null
             connection?.disconnect(cause, graceful = true)
+            btwWaiters.values.forEach { it.completeExceptionally(cause) }
+            btwWaiters.clear()
+            earlyBtwResults.clear()
             failTurn(cause)
             recoveryEventsChannel.close()
             job

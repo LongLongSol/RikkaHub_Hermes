@@ -59,6 +59,7 @@ import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.rikkahub.data.hermes.HermesBtwEntry
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
@@ -66,6 +67,10 @@ import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationD
 @Composable
 internal fun RightBrowserScreen(
     conversation: Conversation,
+    isHermes: Boolean,
+    btwEntries: List<HermesBtwEntry>,
+    onAskBtw: (String) -> Unit,
+    onClearBtw: () -> Unit,
     state: RightBrowserState,
     onStateChange: (RightBrowserState) -> Unit,
     onExitRightScreen: () -> Unit,
@@ -74,7 +79,11 @@ internal fun RightBrowserScreen(
     val recentDiffs = remember(conversation.messageNodes) {
         extractRecentConversationDiffs(conversation)
     }
+    val deliverables = remember(conversation.messageNodes) {
+        extractConversationDeliverables(conversation)
+    }
     var selectedDiff by remember(conversation.id) { mutableStateOf<ConversationDiffEntry?>(null) }
+    var selectedDeliverable by remember(conversation.id) { mutableStateOf<ConversationDeliverable?>(null) }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -116,6 +125,8 @@ internal fun RightBrowserScreen(
                     RightBrowserDestination.START -> {
                         RightBrowserStartPage(
                             changesCount = recentDiffs.size,
+                            deliverablesCount = deliverables.size,
+                            btwCount = btwEntries.size,
                             onOpenDestination = { destination ->
                                 onStateChange(state.openNewTab(destination))
                             },
@@ -139,13 +150,21 @@ internal fun RightBrowserScreen(
                     }
 
                     RightBrowserDestination.FILES -> {
-                        ChatDrawerDeliverablesPlaceholder(
-                            modifier = Modifier.fillMaxSize(),
+                        RightBrowserDeliverablesSection(
+                            deliverables = deliverables,
+                            onSelectDeliverable = { selectedDeliverable = it },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                         )
                     }
 
                     RightBrowserDestination.BTW -> {
-                        ChatDrawerBtwPlaceholder(
+                        RightBrowserBtwSection(
+                            isHermes = isHermes,
+                            entries = btwEntries,
+                            onAskBtw = onAskBtw,
+                            onClearBtw = onClearBtw,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -158,6 +177,13 @@ internal fun RightBrowserScreen(
         DrawerDiffDetailSheet(
             entry = entry,
             onDismissRequest = { selectedDiff = null },
+        )
+    }
+
+    selectedDeliverable?.let { entry ->
+        DeliverablePreviewSheet(
+            entry = entry,
+            onDismissRequest = { selectedDeliverable = null },
         )
     }
 }
@@ -382,6 +408,8 @@ private fun RightBrowserTabChip(
 @Composable
 private fun RightBrowserStartPage(
     changesCount: Int,
+    deliverablesCount: Int,
+    btwCount: Int,
     onOpenDestination: (RightBrowserDestination) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -500,10 +528,11 @@ private fun RightBrowserStartPage(
                         rowEntries.forEach { destination ->
                             RightBrowserGridCard(
                                 destination = destination,
-                                badgeCount = if (destination == RightBrowserDestination.CHANGES) {
-                                    changesCount
-                                } else {
-                                    0
+                                badgeCount = when (destination) {
+                                    RightBrowserDestination.CHANGES -> changesCount
+                                    RightBrowserDestination.FILES -> deliverablesCount
+                                    RightBrowserDestination.BTW -> btwCount
+                                    else -> 0
                                 },
                                 onClick = { onOpenDestination(destination) },
                                 modifier = Modifier.weight(1f),
@@ -584,10 +613,14 @@ private fun RightBrowserGridCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (destination == RightBrowserDestination.CHANGES && badgeCount > 0) {
-                        "最近 $badgeCount 条改动"
-                    } else {
-                        destination.subtitle
+                    text = when {
+                        destination == RightBrowserDestination.CHANGES && badgeCount > 0 ->
+                            "最近 $badgeCount 条改动"
+                        destination == RightBrowserDestination.FILES && badgeCount > 0 ->
+                            "共 $badgeCount 个文件"
+                        destination == RightBrowserDestination.BTW && badgeCount > 0 ->
+                            "已问 $badgeCount 条"
+                        else -> destination.subtitle
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

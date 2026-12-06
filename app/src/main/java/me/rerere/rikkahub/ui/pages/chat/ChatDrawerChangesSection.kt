@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.widget.Toast
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,7 +27,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
@@ -38,9 +36,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
-import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileEdit
-import me.rerere.hugeicons.stroke.Message01
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.formatDiffEntryTime
 import me.rerere.rikkahub.utils.writeClipboardText
@@ -48,77 +44,6 @@ import me.rerere.ui.richtext.DiffAddedColor
 import me.rerere.ui.richtext.DiffRemovedColor
 import me.rerere.ui.richtext.DiffView
 import kotlin.time.Clock
-
-internal enum class ChatDrawerSection(val label: String) {
-    HISTORY("历史"),
-    CHANGES("变更"),
-    DELIVERABLES("文件交付"),
-    BTW("侧问"),
-}
-
-@Composable
-internal fun ChatDrawerSectionBar(
-    selected: ChatDrawerSection,
-    changesCount: Int,
-    onSelect: (ChatDrawerSection) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ChatDrawerSection.entries.forEach { section ->
-                val active = section == selected
-                val label = if (section == ChatDrawerSection.CHANGES && changesCount > 0) {
-                    "${section.label} $changesCount"
-                } else {
-                    section.label
-                }
-                Surface(
-                    modifier = Modifier
-                        .weight(if (section == ChatDrawerSection.DELIVERABLES) 1.3f else 1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onSelect(section) },
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (active) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    contentColor = if (active) {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = if (active) {
-                                MaterialTheme.typography.labelMedium
-                            } else {
-                                MaterialTheme.typography.labelSmall
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
 
 @Composable
 internal fun ChatDrawerChangesSection(
@@ -231,26 +156,6 @@ internal fun ChatDrawerChangesSection(
             }
         }
     }
-}
-
-@Composable
-internal fun ChatDrawerDeliverablesPlaceholder(modifier: Modifier = Modifier) {
-    ChatDrawerPlaceholderSection(
-        icon = HugeIcons.File02,
-        title = "文件交付",
-        subtitle = "即将上线，将集中列出本会话交付的文件。",
-        modifier = modifier,
-    )
-}
-
-@Composable
-internal fun ChatDrawerBtwPlaceholder(modifier: Modifier = Modifier) {
-    ChatDrawerPlaceholderSection(
-        icon = HugeIcons.Message01,
-        title = "侧问（btw）",
-        subtitle = "即将上线，支持不打断主线的临时提问。",
-        modifier = modifier,
-    )
 }
 
 @Composable

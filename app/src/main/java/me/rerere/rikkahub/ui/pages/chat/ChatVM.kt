@@ -45,6 +45,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.hermes.HermesBtwEntry
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesTarget
@@ -114,6 +115,9 @@ class ChatVM(
 
     val hermesHistoryState: StateFlow<HermesHistoryState> =
         hermesSessionHub.observeHistoryState(_conversationId)
+
+    val hermesBtwEntries: StateFlow<List<HermesBtwEntry>> =
+        hermesSessionHub.observeBtwEntries(_conversationId)
 
     val hermesError: StateFlow<Throwable?> =
         hermesSessionHub.observeError(_conversationId)
@@ -541,6 +545,15 @@ class ChatVM(
         viewModelScope.launch {
             chatService.updateWorkspaceCwd(_conversationId, workspaceCwd)
         }
+    }
+
+    fun askHermesBtw(question: String) {
+        val target = hermesTarget.value ?: return
+        hermesSessionHub.askBtw(_conversationId, target, question)
+    }
+
+    fun clearHermesBtw() {
+        hermesSessionHub.clearBtwEntries(_conversationId)
     }
 
     fun toggleMessageFavorite(node: MessageNode) {

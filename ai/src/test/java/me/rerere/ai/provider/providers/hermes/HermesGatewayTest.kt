@@ -2034,6 +2034,54 @@ class HermesGatewayTest {
         Unit
     }
 
+    @Test
+    fun `askBtw calls prompt btw RPC and resolves on btw complete without disrupting main turn`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitEvent("gateway.ready", null, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("client.capabilities").id, buildJsonObject {})
+            ws.replyResult(ws.awaitClientMethod("session.create").id, buildJsonObject {
+                put("session_id", "rt-btw")
+                put("stored_session_id", "st-btw")
+            })
+            connecting.await()
+
+            // Start a main turn first to ensure prompt.btw does NOT block or pollute it
+            val mainChunks = async { gateway.submit("主线任务").toList() }
+            val submitFrame = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitFrame.id, buildJsonObject { put("status", "started") })
+
+            val btwJob = async { gateway.askBtw("刚才改了哪个文件？") }
+            val btwFrame = ws.awaitClientMethod("prompt.btw")
+            assertEquals("rt-btw", btwFrame.params.string("session_id"))
+            assertEquals("刚才改了哪个文件？", btwFrame.params.string("text"))
+            ws.replyResult(btwFrame.id, buildJsonObject { put("task_id", "btw_001") })
+
+            ws.emitEvent("btw.complete", "rt-btw", buildJsonObject {
+                put("task_id", "btw_001")
+                put("question", "刚才改了哪个文件？")
+                put("text", "刚才修改了 drawer-diff-two.md")
+            })
+
+            val btwResult = btwJob.await()
+            assertEquals("btw_001", btwResult.taskId)
+            assertEquals("刚才改了哪个文件？", btwResult.question)
+            assertEquals("刚才修改了 drawer-diff-two.md", btwResult.answer)
+
+            // Main turn still finishes cleanly with its own text only
+            ws.emitEvent("message.complete", "rt-btw", buildJsonObject { put("text", "主线完成") })
+            val collected = mainChunks.await()
+            val mainText = collected.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+            assertEquals("主线完成", mainText)
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =

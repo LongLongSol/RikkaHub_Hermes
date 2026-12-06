@@ -3,6 +3,9 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -105,7 +109,10 @@ import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
+import me.rerere.rikkahub.ui.components.ai.ChatStatusIconBar
+import me.rerere.rikkahub.ui.components.ai.ChatStatusPanel
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
+import me.rerere.rikkahub.ui.components.ai.extractRunningSubagents
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
@@ -310,7 +317,13 @@ private fun ChatPageContent(
     val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
     val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
+    val hermesBtwEntries by vm.hermesBtwEntries.collectAsStateWithLifecycle()
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
+    val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
+    val runningSubagents = remember(conversation.messageNodes) {
+        extractRunningSubagents(conversation)
+    }
+    var expandedStatusPanel by remember(conversation.id) { mutableStateOf<ChatStatusPanel?>(null) }
 
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
@@ -457,7 +470,6 @@ private fun ChatPageContent(
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
-                val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
                 var showBackgroundTasks by remember { mutableStateOf(false) }
                 if (showBackgroundTasks) {
                     BackgroundTasksSheet(
@@ -523,6 +535,16 @@ private fun ChatPageContent(
                             }
                             HermesRequestPanel(hermesProvider, conversation.id.toString())
                         }
+                        ChatStatusIconBar(
+                            todoState = if (isHermes) hermesTodoState else null,
+                            backgroundTasks = backgroundTasks,
+                            runningSubagents = if (isHermes) runningSubagents else emptyList(),
+                            metrics = if (isHermes) hermesSessionMetrics else null,
+                            expandedPanel = expandedStatusPanel,
+                            onExpandedPanelChange = { expandedStatusPanel = it },
+                            onStopBackgroundTask = vm::stopBackgroundTask,
+                            onOpenBackgroundTasksSheet = { showBackgroundTasks = true },
+                        )
                     },
                     hermesDictationEnabled = isHermes,
                     sendBlocked = importingAttachments,
@@ -536,7 +558,7 @@ private fun ChatPageContent(
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
                     onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                     onResumeMessageQueue = vm::resumeMessageQueue,
-                    runningBackgroundTasks = backgroundTasks.count { it.status == BackgroundShellStatus.RUNNING },
+                    runningBackgroundTasks = 0,
                     onShowBackgroundTasks = { showBackgroundTasks = true },
                     loading = loadingJob != null,
                     settings = setting,
@@ -583,7 +605,8 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
-            ChatList(
+            Box(modifier = Modifier.fillMaxSize()) {
+                ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
@@ -648,6 +671,22 @@ private fun ChatPageContent(
                 chatListInitialized = vm.chatListInitialized,
                 onLoadOlderMessages = vm::loadOlderHermesMessages,
             )
+                if (expandedStatusPanel != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    val up = waitForUpOrCancellation()
+                                    if (up != null) {
+                                        expandedStatusPanel = null
+                                    }
+                                }
+                            },
+                    )
+                }
+            }
         }
             }
 
@@ -663,6 +702,10 @@ private fun ChatPageContent(
                 ) {
                     RightBrowserScreen(
                         conversation = conversation,
+                        isHermes = isHermes,
+                        btwEntries = hermesBtwEntries,
+                        onAskBtw = vm::askHermesBtw,
+                        onClearBtw = vm::clearHermesBtw,
                         state = rightBrowserState,
                         onStateChange = { rightBrowserState = it },
                         onExitRightScreen = { previewMode = false },

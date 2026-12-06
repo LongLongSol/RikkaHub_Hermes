@@ -84,8 +84,6 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
-import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
-import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
@@ -173,11 +171,6 @@ fun ChatDrawerContent(
 
     // Menu popup 状态
     var showMenuPopup by remember { mutableStateOf(false) }
-
-    // 侧栏分区（历史 / 变更 / 文件交付 / 侧问）与 Diff 详情弹窗状态
-    var selectedSection by remember(current.id) { mutableStateOf(ChatDrawerSection.HISTORY) }
-    val recentDiffs = remember(current.messageNodes) { extractRecentConversationDiffs(current) }
-    var selectedDiffEntry by remember { mutableStateOf<ConversationDiffEntry?>(null) }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -315,253 +308,210 @@ fun ChatDrawerContent(
             modifier = Modifier.padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ChatDrawerSectionBar(
-                selected = selectedSection,
-                changesCount = recentDiffs.size,
-                onSelect = { selectedSection = it },
-            )
+            if (!scrollableHeader) {
+                drawerHeader()
+            }
 
-            when (selectedSection) {
-                ChatDrawerSection.HISTORY -> {
-                    if (!scrollableHeader) {
-                        drawerHeader()
-                    }
-
-                    if (isHermesAssistant && (hermesSyncing || hermesSyncError != null)) {
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (hermesSyncError != null) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                if (hermesSyncing) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 2.dp,
-                                    )
-                                }
-                                Text(
-                                    text = hermesSyncError ?: "正在同步 Hermes 会话…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (hermesSyncError != null) {
-                                        MaterialTheme.colorScheme.onErrorContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    },
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (hermesSyncError != null && !hermesSyncing) {
-                                    TextButton(onClick = { drawerVm.refreshHermes(includeProfiles = true) }) {
-                                        Text("重试")
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    ConversationList(
-                        current = current,
-                        conversations = conversations,
-                        conversationJobs = conversationJobs.keys,
-                        listState = conversationListState,
-                        header = if (scrollableHeader) drawerHeader else null,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        onClick = {
-                            navigateToChatPage(navController, it.id)
-                        },
-                        onRegenerateTitle = {
-                            vm.generateTitle(it, true)
-                        },
-                        onDelete = {
-                            scope.launch {
-                                val deleted = vm.deleteConversationAndCheck(it)
-                                conversations.refresh()
-                                if (deleted && it.id == current.id) {
-                                    navigateToChatPage(navController)
-                                }
-                            }
-                        },
-                        onPin = {
-                            vm.updatePinnedStatus(it)
-                        },
-                        onMoveToAssistant = {
-                            conversationToMove = it
-                            showMoveToAssistantSheet = true
-                        },
-                        onMoveToFolder = {
-                            conversationToMoveFolder = it
-                            showMoveToFolderSheet = true
-                        }
-                    )
-
-                    if (memoryDreaming) {
-                        MemoryDreamingEntry(
-                            onClick = { navController.navigate(Screen.AssistantMemory(settings.assistantId.toString())) },
-                        )
-                    }
-
-                    // 助手选择器
-                    AssistantPicker(
-                        settings = settings,
-                        onSelectAssistant = { assistant ->
-                            val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
-                            scope.launch {
-                                updateJob.join()
-                                val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                                    Uuid.random()
-                                } else {
-                                    repo.getConversationsOfAssistant(assistant.id)
-                                        .first()
-                                        .firstOrNull()
-                                        ?.id ?: Uuid.random()
-                                }
-                                navigateToChatPage(navigator = navController, chatId = id)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        onClickSetting = {
-                            val currentAssistantId = settings.assistantId
-                            navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
-                        }
-                    )
-
+            if (isHermesAssistant && (hermesSyncing || hermesSyncError != null)) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (hermesSyncError != null) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                ) {
                     Row(
-                        horizontalArrangement = Arrangement.SpaceAround,
-                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        DrawerAction(
-                            icon = {
-                                Icon(
-                                    imageVector = HugeIcons.LookTop,
-                                    contentDescription = stringResource(R.string.assistant_page_title)
-                                )
-                            },
-                            label = {
-                                Text(stringResource(R.string.assistant_page_title))
-                            },
-                            onClick = {
-                                navController.navigate(Screen.Assistant)
-                            },
-                        )
-
-                        Box {
-                            DrawerAction(
-                                icon = {
-                                    Icon(HugeIcons.Sparkles, "Menu")
-                                },
-                                label = {
-                                    Text(stringResource(R.string.menu))
-                                },
-                                onClick = {
-                                    showMenuPopup = true
-                                },
+                        if (hermesSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
                             )
-                            DropdownMenu(
-                                expanded = showMenuPopup,
-                                onDismissRequest = { showMenuPopup = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.chat_page_menu_image_generation)) },
-                                    leadingIcon = { Icon(HugeIcons.Image02, null) },
-                                    onClick = {
-                                        showMenuPopup = false
-                                        navController.navigate(Screen.ImageGen)
-                                    }
-                                )
+                        }
+                        Text(
+                            text = hermesSyncError ?: "正在同步 Hermes 会话…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hermesSyncError != null) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (hermesSyncError != null && !hermesSyncing) {
+                            TextButton(onClick = { drawerVm.refreshHermes(includeProfiles = true) }) {
+                                Text("重试")
                             }
                         }
-
-                        DrawerAction(
-                            icon = {
-                                Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
-                            },
-                            label = {
-                                Text(stringResource(R.string.favorite_page_title))
-                            },
-                            onClick = {
-                                navController.navigate(Screen.Favorite)
-                            },
-                        )
-
-                        DrawerAction(
-                            icon = {
-                                Icon(HugeIcons.ChartColumn, "统计数据")
-                            },
-                            label = {
-                                Text("统计数据")
-                            },
-                            onClick = {
-                                navController.navigate(Screen.Stats)
-                            },
-                        )
-
-                        Spacer(Modifier.weight(1f))
-
-                        DrawerAction(
-                            icon = {
-                                Icon(HugeIcons.Settings03, null)
-                            },
-                            label = { Text(stringResource(R.string.settings)) },
-                            onClick = {
-                                navController.navigate(Screen.Setting)
-                            },
-                        )
                     }
-                }
-
-                ChatDrawerSection.CHANGES -> {
-                    ChatDrawerChangesSection(
-                        entries = recentDiffs,
-                        onSelectEntry = { selectedDiffEntry = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                    )
-                }
-
-                ChatDrawerSection.DELIVERABLES -> {
-                    ChatDrawerDeliverablesPlaceholder(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                    )
-                }
-
-                ChatDrawerSection.BTW -> {
-                    ChatDrawerBtwPlaceholder(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                    )
                 }
             }
-        }
-    }
 
-    selectedDiffEntry?.let { entry ->
-        DrawerDiffDetailSheet(
-            entry = entry,
-            onDismissRequest = { selectedDiffEntry = null },
-        )
+            ConversationList(
+                current = current,
+                conversations = conversations,
+                conversationJobs = conversationJobs.keys,
+                listState = conversationListState,
+                header = if (scrollableHeader) drawerHeader else null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                onClick = {
+                    navigateToChatPage(navController, it.id)
+                },
+                onRegenerateTitle = {
+                    vm.generateTitle(it, true)
+                },
+                onDelete = {
+                    scope.launch {
+                        val deleted = vm.deleteConversationAndCheck(it)
+                        conversations.refresh()
+                        if (deleted && it.id == current.id) {
+                            navigateToChatPage(navController)
+                        }
+                    }
+                },
+                onPin = {
+                    vm.updatePinnedStatus(it)
+                },
+                onMoveToAssistant = {
+                    conversationToMove = it
+                    showMoveToAssistantSheet = true
+                },
+                onMoveToFolder = {
+                    conversationToMoveFolder = it
+                    showMoveToFolderSheet = true
+                }
+            )
+
+            if (memoryDreaming) {
+                MemoryDreamingEntry(
+                    onClick = { navController.navigate(Screen.AssistantMemory(settings.assistantId.toString())) },
+                )
+            }
+
+            // 助手选择器
+            AssistantPicker(
+                settings = settings,
+                onSelectAssistant = { assistant ->
+                    val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
+                    scope.launch {
+                        updateJob.join()
+                        val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                            Uuid.random()
+                        } else {
+                            repo.getConversationsOfAssistant(assistant.id)
+                                .first()
+                                .firstOrNull()
+                                ?.id ?: Uuid.random()
+                        }
+                        navigateToChatPage(navigator = navController, chatId = id)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                onClickSetting = {
+                    val currentAssistantId = settings.assistantId
+                    navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
+                }
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp)
+            ) {
+                DrawerAction(
+                    icon = {
+                        Icon(
+                            imageVector = HugeIcons.LookTop,
+                            contentDescription = stringResource(R.string.assistant_page_title)
+                        )
+                    },
+                    label = {
+                        Text(stringResource(R.string.assistant_page_title))
+                    },
+                    onClick = {
+                        navController.navigate(Screen.Assistant)
+                    },
+                )
+
+                Box {
+                    DrawerAction(
+                        icon = {
+                            Icon(HugeIcons.Sparkles, "Menu")
+                        },
+                        label = {
+                            Text(stringResource(R.string.menu))
+                        },
+                        onClick = {
+                            showMenuPopup = true
+                        },
+                    )
+                    DropdownMenu(
+                        expanded = showMenuPopup,
+                        onDismissRequest = { showMenuPopup = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_page_menu_image_generation)) },
+                            leadingIcon = { Icon(HugeIcons.Image02, null) },
+                            onClick = {
+                                showMenuPopup = false
+                                navController.navigate(Screen.ImageGen)
+                            }
+                        )
+                    }
+                }
+
+                DrawerAction(
+                    icon = {
+                        Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
+                    },
+                    label = {
+                        Text(stringResource(R.string.favorite_page_title))
+                    },
+                    onClick = {
+                        navController.navigate(Screen.Favorite)
+                    },
+                )
+
+                DrawerAction(
+                    icon = {
+                        Icon(HugeIcons.ChartColumn, "统计数据")
+                    },
+                    label = {
+                        Text("统计数据")
+                    },
+                    onClick = {
+                        navController.navigate(Screen.Stats)
+                    },
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                DrawerAction(
+                    icon = {
+                        Icon(HugeIcons.Settings03, null)
+                    },
+                    label = { Text(stringResource(R.string.settings)) },
+                    onClick = {
+                        navController.navigate(Screen.Setting)
+                    },
+                )
+            }
+        }
     }
 
     // 昵称编辑对话框

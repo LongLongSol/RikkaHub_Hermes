@@ -82,6 +82,22 @@ data class HermesHistoryState(
     val prependedEvent: HermesPrependedEvent? = null,
 )
 
+enum class HermesBtwStatus {
+    PENDING,
+    COMPLETED,
+    FAILED,
+}
+
+data class HermesBtwEntry(
+    val id: String,
+    val question: String,
+    val answer: String = "",
+    val taskId: String? = null,
+    val status: HermesBtwStatus = HermesBtwStatus.PENDING,
+    val errorMessage: String? = null,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
 interface HermesConversationCallbacks {
     suspend fun applyHermesHistory(
         conversationId: Uuid,
@@ -347,6 +363,20 @@ class HermesSessionHub(
     fun observeHistoryState(conversationId: Uuid): StateFlow<HermesHistoryState> =
         getOrCreateHandle(conversationId).historyState
 
+    fun observeBtwEntries(conversationId: Uuid): StateFlow<List<HermesBtwEntry>> =
+        getOrCreateHandle(conversationId).btwEntries
+
+    fun askBtw(conversationId: Uuid, target: HermesTarget, question: String) {
+        if (!hasCredentials(target.provider)) return
+        val handle = getOrCreateHandle(conversationId)
+        handle.ensureTarget(target)
+        handle.askBtw(target, question)
+    }
+
+    fun clearBtwEntries(conversationId: Uuid) {
+        handles[conversationId]?.clearBtwEntries()
+    }
+
     fun observeError(conversationId: Uuid): StateFlow<Throwable?> =
         getOrCreateHandle(conversationId).error
 
@@ -526,6 +556,10 @@ class HermesSessionHub(
         private val _historyState = MutableStateFlow(HermesHistoryState())
         val historyState: StateFlow<HermesHistoryState> = _historyState.asStateFlow()
 
+        private val _btwEntries = MutableStateFlow<List<HermesBtwEntry>>(emptyList())
+        val btwEntries: StateFlow<List<HermesBtwEntry>> = _btwEntries.asStateFlow()
+        private val btwSeq = AtomicLong(1L)
+
         private val _error = MutableStateFlow<Throwable?>(null)
         val error: StateFlow<Throwable?> = _error.asStateFlow()
 
@@ -585,6 +619,59 @@ class HermesSessionHub(
             } else {
                 val gw = synchronized(attachLock) { gateway } ?: return
                 startWatchLoop(gw, target, bindingServerId = gw.currentStoredSessionId)
+            }
+        }
+
+        fun clearBtwEntries() {
+            _btwEntries.value = emptyList()
+        }
+
+        fun askBtw(target: HermesTarget, question: String) {
+            val clean = question.trim()
+            if (clean.isEmpty()) return
+            val entryId = "btw-${System.currentTimeMillis()}-${btwSeq.getAndIncrement()}"
+            _btwEntries.update { list ->
+                list + HermesBtwEntry(
+                    id = entryId,
+                    question = clean,
+                    status = HermesBtwStatus.PENDING,
+                )
+            }
+            scope.launch {
+                try {
+                    val gw = ensureGatewayForTurn(target)
+                    val result = gw.askBtw(clean)
+                    _btwEntries.update { list ->
+                        list.map { item ->
+                            if (item.id == entryId) {
+                                item.copy(
+                                    taskId = result.taskId,
+                                    answer = result.answer.ifBlank { "（无回复内容）" },
+                                    status = HermesBtwStatus.COMPLETED,
+                                    errorMessage = null,
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "askBtw failed for $conversationId", e)
+                    _btwEntries.update { list ->
+                        list.map { item ->
+                            if (item.id == entryId) {
+                                item.copy(
+                                    status = HermesBtwStatus.FAILED,
+                                    errorMessage = e.message?.takeIf { it.isNotBlank() } ?: "侧问请求失败",
+                                )
+                            } else {
+                                item
+                            }
+                        }
+                    }
+                }
             }
         }
 
