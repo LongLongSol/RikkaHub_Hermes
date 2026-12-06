@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.hermes
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -40,6 +41,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
@@ -49,6 +51,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.Closeable
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
@@ -211,6 +214,44 @@ class HermesGateway internal constructor(
     )
 
     data class RequestKey(val connectionKey: String, val conversationId: String, val id: JsonPrimitive)
+
+    /** Cron jobs belong to a profile and do not require a chat session. */
+    class Cron(
+        context: Context,
+        provider: ProviderSetting.Hermes,
+        client: OkHttpClient,
+        private val profile: String?,
+    ) : Closeable {
+        class JobSavedException(message: String) : IOException(message)
+
+        private val socket = HermesSessionSocket(
+            base = provider.baseUrl.trimEnd('/'),
+            token = provider.apiKey,
+            client = client,
+            tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+        )
+
+        suspend fun manage(action: String, fields: JsonObjectBuilder.() -> Unit): JsonObject {
+            val result = socket.connect().rpc("cron.manage", buildJsonObject {
+                put("action", action)
+                profile?.let { put("profile", it) }
+                fields()
+            })
+            if ((result["success"] as? JsonPrimitive)?.booleanOrNull != true) {
+                val message = result.string("error") ?: "Hermes cron.manage failed"
+                if (action == "add" && (result["job_saved"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    throw JobSavedException(message)
+                }
+                throw IOException(message)
+            }
+            if (action == "list" && profile != null && result.string("scoped") != profile) {
+                throw IOException("Hermes did not confirm the cron profile: $profile")
+            }
+            return result
+        }
+
+        override fun close() = socket.close()
+    }
 
     companion object {
         private const val TAG = "HermesGateway"

@@ -1953,4 +1953,25 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_password">密码</string>
   <string name="setting_provider_hermes">Hermes</string>
   <string name="setting_provider_hermes_desc">连接你自己的 Hermes 服务器（填写地址与账号密码连接）</string>
+  <string name="hermes_cron_page_title">定时任务</string>
+  <string name="hermes_cron_page_requires_hermes">切换到使用 Hermes 的助手后即可管理定时任务。</string>
+  <string name="hermes_cron_page_loading">正在加载定时任务…</string>
+  <string name="hermes_cron_page_empty">暂无定时任务。</string>
+  <string name="hermes_cron_page_load_failed">无法加载定时任务。</string>
+  <string name="hermes_cron_page_action_failed">无法更新定时任务。</string>
+  <string name="hermes_cron_page_retry">重试</string>
+  <string name="hermes_cron_page_create">新建定时任务</string>
+  <string name="hermes_cron_page_name">任务名称</string>
+  <string name="hermes_cron_page_schedule">调度</string>
+  <string name="hermes_cron_page_schedule_example">例如 every 30m 或 in 30m</string>
+  <string name="hermes_cron_page_prompt">任务内容</string>
+  <string name="hermes_cron_page_next_run">下次运行 · %1$s</string>
+  <string name="hermes_cron_page_enabled">已启用</string>
+  <string name="hermes_cron_page_paused">已暂停</string>
+  <string name="hermes_cron_page_completed">已完成</string>
+  <string name="hermes_cron_page_error">异常</string>
+  <string name="hermes_cron_page_pause">暂停</string>
+  <string name="hermes_cron_page_resume">恢复</string>
+  <string name="hermes_cron_page_delete_title">删除定时任务？</string>
+  <string name="hermes_cron_page_delete_message">确定从 Hermes 删除「%1$s」吗？</string>
 </resources>

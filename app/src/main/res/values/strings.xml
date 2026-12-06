@@ -1951,4 +1951,25 @@
   <string name="hermes_password">Password</string>
   <string name="setting_provider_hermes">Hermes</string>
   <string name="setting_provider_hermes_desc">Connect to your own Hermes server with username and password</string>
+  <string name="hermes_cron_page_title">Scheduled tasks</string>
+  <string name="hermes_cron_page_requires_hermes">Select an assistant that uses Hermes to manage scheduled tasks.</string>
+  <string name="hermes_cron_page_loading">Loading scheduled tasks…</string>
+  <string name="hermes_cron_page_empty">No scheduled tasks yet.</string>
+  <string name="hermes_cron_page_load_failed">Could not load scheduled tasks.</string>
+  <string name="hermes_cron_page_action_failed">Could not update the scheduled task.</string>
+  <string name="hermes_cron_page_retry">Retry</string>
+  <string name="hermes_cron_page_create">New scheduled task</string>
+  <string name="hermes_cron_page_name">Task name</string>
+  <string name="hermes_cron_page_schedule">Schedule</string>
+  <string name="hermes_cron_page_schedule_example">For example, every 30m or in 30m</string>
+  <string name="hermes_cron_page_prompt">Task instructions</string>
+  <string name="hermes_cron_page_next_run">Next run · %1$s</string>
+  <string name="hermes_cron_page_enabled">Enabled</string>
+  <string name="hermes_cron_page_paused">Paused</string>
+  <string name="hermes_cron_page_completed">Completed</string>
+  <string name="hermes_cron_page_error">Error</string>
+  <string name="hermes_cron_page_pause">Pause</string>
+  <string name="hermes_cron_page_resume">Resume</string>
+  <string name="hermes_cron_page_delete_title">Delete scheduled task?</string>
+  <string name="hermes_cron_page_delete_message">Delete “%1$s” from Hermes?</string>
 </resources>
