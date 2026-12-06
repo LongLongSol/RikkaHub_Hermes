@@ -76,6 +76,7 @@ internal data class RightBrowserState(
     val activeTabId: String = "tab-1",
     val nextTabNumber: Int = 2,
     val tabHistory: List<String> = emptyList(),
+    val deletingSideQuestionId: String? = null,
 ) {
     val activeTab: RightBrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -88,6 +89,11 @@ internal data class RightBrowserState(
         if (existing != null) return selectTab(existing.id)
         if (!canOpenSideQuestionTab) return null
         return appendTab(RightBrowserDestination.SIDE_QUESTION, entry)
+    }
+
+    fun closeSideQuestionTab(conversationId: String): RightBrowserState {
+        val tab = tabs.firstOrNull { it.sideQuestion?.conversationId == conversationId } ?: return this
+        return closeTab(tab.id)
     }
 
     fun openNewTab(destination: RightBrowserDestination = RightBrowserDestination.START): RightBrowserState =
