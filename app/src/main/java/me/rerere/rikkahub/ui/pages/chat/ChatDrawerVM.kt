@@ -2,6 +2,8 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,8 +12,13 @@ import androidx.paging.cachedIn
 import androidx.paging.filter
 import androidx.paging.insertSeparators
 import androidx.paging.map
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,6 +31,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -40,6 +48,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
@@ -48,23 +57,28 @@ import me.rerere.ai.provider.providers.hermes.HermesSessions
 import me.rerere.ai.provider.providers.hermes.parseHermesSessionSummary
 import me.rerere.common.http.await
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.conversationIntent
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.SideQuestionListFilter
 import me.rerere.rikkahub.data.hermes.hermesConversationId
-import me.rerere.rikkahub.data.hermes.toNativeConversationStub
+import me.rerere.rikkahub.data.hermes.hermesProfileKey
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
+import me.rerere.rikkahub.data.hermes.toNativeConversationStub
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.utils.toLocalString
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -77,12 +91,18 @@ import okhttp3.logging.HttpLoggingInterceptor
 import java.io.IOException
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
+private const val TAG = "ChatDrawerVM"
 private const val BOT_CHAT_TITLE = "Bot Chat"
 private const val BOT_CHAT_SOURCE = "bot-chat"
 private const val BOT_CHAT_IDS = "conversation_ids"
+private const val LAST_CONVERSATION_ID_PREF = "lastConversationId"
+private const val BOT_CHAT_ATTACH_WATCH_TIMEOUT_MS = 15_000L
+private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
 
 class ChatDrawerVM(
     private val context: Application,
@@ -101,8 +121,30 @@ class ChatDrawerVM(
         .distinctUntilChanged()
 
     private val botChatMutex = Mutex()
+    private val botChatIdsLock = Any()
     private val botChatPrefs = context.getSharedPreferences("hermes_bot_chat", Context.MODE_PRIVATE)
     private val botChatIds = MutableStateFlow(botChatPrefs.getStringSet(BOT_CHAT_IDS, emptySet()).orEmpty().toSet())
+    private val knownLocalBotChatStubs = ConcurrentHashMap.newKeySet<Uuid>()
+    private val botChatVerifyLock = Any()
+    private var botChatVerifyJob: Job? = null
+    private val botChatVerifySeq = AtomicLong(0L)
+
+    private data class CachedBotChatCandidate(
+        val serverSessionId: String,
+        val conversationId: Uuid,
+        val fromSettingsCache: Boolean,
+    )
+
+    private sealed interface CachedBotChatCheck {
+        data object Valid : CachedBotChatCheck
+        data class Invalid(val reason: String) : CachedBotChatCheck
+        data class TransientError(val error: Throwable) : CachedBotChatCheck
+    }
+
+    private sealed interface AttachOutcome {
+        data object Connected : AttachOutcome
+        data class Error(val error: Throwable) : AttachOutcome
+    }
 
     private val sortOrderFlow = settingsStore.settingsFlow
         .map { it.displaySetting.conversationSortOrder }
@@ -240,14 +282,491 @@ class ChatDrawerVM(
         }
     }
 
-    internal suspend fun openHermesBotChat(assistantId: Uuid?): Uuid = botChatMutex.withLock {
-        val settings = settingsStore.awaitLoaded()
+    internal suspend fun openHermesBotChat(assistantId: Uuid?): Uuid {
+        val settings = settingsStore.settingsFlow.value.takeUnless { it.init }
+            ?: settingsStore.awaitLoaded()
         val assistant = assistantId?.let { settings.getAssistantById(it) }
             ?: throw IOException("Missing Hermes Bot Chat assistant")
         val target = settings.resolveHermesTarget(assistant)
             ?: throw IOException("Missing Hermes Bot Chat provider")
         if (!hermesSessionHub.hasCredentials(target.provider)) throw IOException("Missing Hermes credentials")
 
+        val cacheKey = botChatProfileCacheKey(target.provider.id, target.profileName)
+        val localCandidate = findLocalBotChatCandidate(
+            settings = settings,
+            assistantId = assistant.id,
+            target = target,
+            cacheKey = cacheKey,
+        )
+        if (localCandidate != null) {
+            return openCachedBotChatOptimistically(
+                assistantId = assistant.id,
+                target = target,
+                cacheKey = cacheKey,
+                candidate = localCandidate,
+            )
+        }
+
+        return botChatMutex.withLock {
+            val latestSettings = settingsStore.settingsFlow.value.takeUnless { it.init }
+                ?: settingsStore.awaitLoaded()
+            val latestAssistant = assistantId?.let { latestSettings.getAssistantById(it) }
+                ?: throw IOException("Missing Hermes Bot Chat assistant")
+            val latestTarget = latestSettings.resolveHermesTarget(latestAssistant)
+                ?: throw IOException("Missing Hermes Bot Chat provider")
+            if (!hermesSessionHub.hasCredentials(latestTarget.provider)) {
+                throw IOException("Missing Hermes credentials")
+            }
+            val latestCacheKey = botChatProfileCacheKey(latestTarget.provider.id, latestTarget.profileName)
+            val rechecked = findLocalBotChatCandidate(
+                settings = latestSettings,
+                assistantId = latestAssistant.id,
+                target = latestTarget,
+                cacheKey = latestCacheKey,
+            )
+            if (rechecked != null) {
+                return@withLock openCachedBotChatOptimistically(
+                    assistantId = latestAssistant.id,
+                    target = latestTarget,
+                    cacheKey = latestCacheKey,
+                    candidate = rechecked,
+                )
+            }
+            resolveAndPersistRemoteBotChat(
+                assistantId = latestAssistant.id,
+                target = latestTarget,
+                cacheKey = latestCacheKey,
+            )
+        }
+    }
+
+    private suspend fun openCachedBotChatOptimistically(
+        assistantId: Uuid,
+        target: HermesTarget,
+        cacheKey: String,
+        candidate: CachedBotChatCandidate,
+    ): Uuid {
+        ensureLocalBotChatReady(
+            conversationId = candidate.conversationId,
+            serverSessionId = candidate.serverSessionId,
+            assistantId = assistantId,
+            target = target,
+        )
+        val previousLastConversationId = context.readStringPreference(LAST_CONVERSATION_ID_PREF)
+        launchBotChatVerification(
+            assistantId = assistantId,
+            cacheKey = cacheKey,
+            candidate = candidate,
+            previousLastConversationId = previousLastConversationId,
+        )
+        return candidate.conversationId
+    }
+
+    private suspend fun findLocalBotChatCandidate(
+        settings: Settings,
+        assistantId: Uuid,
+        target: HermesTarget,
+        cacheKey: String,
+    ): CachedBotChatCandidate? {
+        val registry = hermesSessionHub.registry
+        val providerIdText = target.provider.id.toString()
+
+        // 1. 首选持久化在 Settings DataStore 的 profile 级缓存
+        val cachedServerId = settings.hermesBotChatSessions
+            ?.get(cacheKey)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (cachedServerId != null) {
+            val conversationId = registry.findConversationId(target.provider.id, target.profileKey, cachedServerId)
+                ?: hermesConversationId(target.provider.id, target.profileKey, cachedServerId)
+            return CachedBotChatCandidate(
+                serverSessionId = cachedServerId,
+                conversationId = conversationId,
+                fromSettingsCache = true,
+            )
+        }
+
+        // 2. 兼容老版本已有 Bot Chat 绑定（botChatIds + HermesSessionRegistry），升级后不丢绑定
+        val legacyCandidates = botChatIds.value.mapNotNull { rawId ->
+            val convId = runCatching { Uuid.parse(rawId) }.getOrNull() ?: return@mapNotNull null
+            val binding = registry.getByConversationId(convId) ?: return@mapNotNull null
+            if (binding.providerId == providerIdText &&
+                binding.profileKey == target.profileKey &&
+                binding.serverSessionId.isNotBlank()
+            ) {
+                CachedBotChatCandidate(
+                    serverSessionId = binding.serverSessionId,
+                    conversationId = convId,
+                    fromSettingsCache = false,
+                )
+            } else {
+                null
+            }
+        }
+        if (legacyCandidates.size == 1) {
+            return legacyCandidates.first()
+        }
+        if (legacyCandidates.size > 1) {
+            val bestLegacy = legacyCandidates
+                .map { candidate ->
+                    val updatedAt = conversationRepo.getConversationById(candidate.conversationId)
+                        ?.updateAt
+                        ?.toEpochMilli() ?: Long.MIN_VALUE
+                    candidate to updatedAt
+                }
+                .maxByOrNull { it.second }
+                ?.first
+            if (bestLegacy != null) return bestLegacy
+        }
+
+        // 3. 首次无缓存时复用抽屉已同步落库的会话列表，避免在已有列表的情况下重复拉取 session.list
+        val syncedConversations = conversationRepo
+            .searchConversationsOfAssistant(assistantId, BOT_CHAT_TITLE)
+            .first()
+        for (conversation in syncedConversations) {
+            if (conversation.title != BOT_CHAT_TITLE) continue
+            val binding = registry.getByConversationId(conversation.id) ?: continue
+            if (binding.providerId == providerIdText &&
+                binding.profileKey == target.profileKey &&
+                binding.serverSessionId.isNotBlank()
+            ) {
+                knownLocalBotChatStubs.add(conversation.id)
+                return CachedBotChatCandidate(
+                    serverSessionId = binding.serverSessionId,
+                    conversationId = conversation.id,
+                    fromSettingsCache = false,
+                )
+            }
+        }
+        return null
+    }
+
+    private suspend fun ensureLocalBotChatReady(
+        conversationId: Uuid,
+        serverSessionId: String,
+        assistantId: Uuid,
+        target: HermesTarget,
+    ) {
+        val registry = hermesSessionHub.registry
+        val existingBinding = registry.getByConversationId(conversationId)
+        val providerIdText = target.provider.id.toString()
+        if (existingBinding == null ||
+            existingBinding.providerId != providerIdText ||
+            existingBinding.profileKey != target.profileKey ||
+            existingBinding.serverSessionId != serverSessionId
+        ) {
+            registry.bind(conversationId, target.provider.id, target.profileKey, serverSessionId)
+        }
+        rememberBotChatConversationId(conversationId)
+        if (conversationId !in knownLocalBotChatStubs) {
+            if (!conversationRepo.existsConversationById(conversationId)) {
+                conversationRepo.upsertRemoteSummary(
+                    HermesSessionSummary(
+                        id = serverSessionId,
+                        title = BOT_CHAT_TITLE,
+                        preview = "",
+                        startedAt = 0.0,
+                        messageCount = 0,
+                        source = BOT_CHAT_SOURCE,
+                    ).toNativeConversationStub(
+                        conversationId = conversationId,
+                        assistantId = assistantId,
+                        modelId = target.model.id,
+                    ),
+                )
+            }
+            knownLocalBotChatStubs.add(conversationId)
+        }
+    }
+
+    private fun launchBotChatVerification(
+        assistantId: Uuid,
+        cacheKey: String,
+        candidate: CachedBotChatCandidate,
+        previousLastConversationId: String?,
+    ) {
+        val generation = botChatVerifySeq.incrementAndGet()
+        synchronized(botChatVerifyLock) {
+            botChatVerifyJob?.cancel()
+            botChatVerifyJob = viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    verifyCachedBotChatInBackground(
+                        generation = generation,
+                        assistantId = assistantId,
+                        expectedCacheKey = cacheKey,
+                        candidate = candidate,
+                        previousLastConversationId = previousLastConversationId,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Background Hermes Bot Chat verification failed unexpectedly", e)
+                }
+            }
+        }
+    }
+
+    private suspend fun verifyCachedBotChatInBackground(
+        generation: Long,
+        assistantId: Uuid,
+        expectedCacheKey: String,
+        candidate: CachedBotChatCandidate,
+        previousLastConversationId: String?,
+    ) {
+        val latestSettings = settingsStore.awaitLoaded()
+        val latestAssistant = latestSettings.getAssistantById(assistantId) ?: return
+        val latestTarget = latestSettings.resolveHermesTarget(latestAssistant) ?: return
+        if (!hermesSessionHub.hasCredentials(latestTarget.provider)) return
+
+        val latestCacheKey = botChatProfileCacheKey(latestTarget.provider.id, latestTarget.profileName)
+        if (latestCacheKey != expectedCacheKey) {
+            // profile 变更：不删旧 profile 缓存，直接为新 profile 走远端查找/创建并切换
+            recoverBotChatInBackground(
+                generation = generation,
+                assistantId = assistantId,
+                staleCacheKey = null,
+                staleConversationId = candidate.conversationId,
+                staleServerSessionId = candidate.serverSessionId,
+                previousLastConversationId = previousLastConversationId,
+                reason = "profile_changed",
+            )
+            return
+        }
+
+        when (val check = checkCachedServerSession(latestTarget, candidate.serverSessionId)) {
+            is CachedBotChatCheck.Invalid -> {
+                recoverBotChatInBackground(
+                    generation = generation,
+                    assistantId = assistantId,
+                    staleCacheKey = expectedCacheKey,
+                    staleConversationId = candidate.conversationId,
+                    staleServerSessionId = candidate.serverSessionId,
+                    previousLastConversationId = previousLastConversationId,
+                    reason = check.reason,
+                )
+            }
+
+            CachedBotChatCheck.Valid -> {
+                if (!candidate.fromSettingsCache) {
+                    settingsStore.updateHermesBotChatSession(expectedCacheKey, candidate.serverSessionId)
+                }
+                // 缓存仅用于提前渲染，仍继续监听本次挂载连接结果，防止 REST 200 但 WS session.resume 报失效
+                if (isStillViewingConversation(candidate.conversationId, previousLastConversationId, generation)) {
+                    val attachError = awaitAttachOutcome(candidate.conversationId)
+                    if (attachError != null && isSessionInvalidatedError(attachError)) {
+                        recoverBotChatInBackground(
+                            generation = generation,
+                            assistantId = assistantId,
+                            staleCacheKey = expectedCacheKey,
+                            staleConversationId = candidate.conversationId,
+                            staleServerSessionId = candidate.serverSessionId,
+                            previousLastConversationId = previousLastConversationId,
+                            reason = "attach_invalidated:${attachError.message}",
+                        )
+                    }
+                }
+            }
+
+            is CachedBotChatCheck.TransientError -> {
+                Log.w(TAG, "Transient error verifying cached Bot Chat ${candidate.serverSessionId}", check.error)
+                if (isStillViewingConversation(candidate.conversationId, previousLastConversationId, generation)) {
+                    val attachError = awaitAttachOutcome(candidate.conversationId)
+                    if (attachError != null && isSessionInvalidatedError(attachError)) {
+                        recoverBotChatInBackground(
+                            generation = generation,
+                            assistantId = assistantId,
+                            staleCacheKey = expectedCacheKey,
+                            staleConversationId = candidate.conversationId,
+                            staleServerSessionId = candidate.serverSessionId,
+                            previousLastConversationId = previousLastConversationId,
+                            reason = "attach_invalidated_after_transient:${attachError.message}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun checkCachedServerSession(
+        target: HermesTarget,
+        serverSessionId: String,
+    ): CachedBotChatCheck {
+        return try {
+            HermesSessions(context, target.provider, httpClient).use { sessions ->
+                try {
+                    val page = sessions.fetchMessagesPage(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        limit = 1,
+                    )
+                    if (page.notFound) {
+                        CachedBotChatCheck.Invalid("rest_not_found")
+                    } else {
+                        CachedBotChatCheck.Valid
+                    }
+                } catch (_: HermesRestUnsupportedException) {
+                    val found = BotChatRpc(context, target.provider, httpClient).use { rpc ->
+                        rpc.find(target.profileName)
+                    }
+                    if (found?.id == serverSessionId) {
+                        CachedBotChatCheck.Valid
+                    } else {
+                        CachedBotChatCheck.Invalid("rpc_missing_or_mismatch")
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (isSessionInvalidatedError(e)) {
+                CachedBotChatCheck.Invalid("verify_error:${e.message}")
+            } else {
+                CachedBotChatCheck.TransientError(e)
+            }
+        }
+    }
+
+    private suspend fun awaitAttachOutcome(conversationId: Uuid): Throwable? {
+        val connectionFlow = hermesSessionHub.observeConnectionState(conversationId)
+        val errorFlow = hermesSessionHub.observeError(conversationId)
+        val outcome = withTimeoutOrNull(BOT_CHAT_ATTACH_WATCH_TIMEOUT_MS) {
+            combine(connectionFlow, errorFlow) { state, error -> state to error }
+                .mapNotNull { (state, error) ->
+                    when {
+                        error != null -> AttachOutcome.Error(error)
+                        state == HermesConnectionState.CONNECTED -> AttachOutcome.Connected
+                        else -> null
+                    }
+                }
+                .first()
+        }
+        return when (outcome) {
+            is AttachOutcome.Error -> outcome.error
+            AttachOutcome.Connected, null -> null
+        }
+    }
+
+    private suspend fun recoverBotChatInBackground(
+        generation: Long,
+        assistantId: Uuid,
+        staleCacheKey: String?,
+        staleConversationId: Uuid,
+        staleServerSessionId: String,
+        previousLastConversationId: String?,
+        reason: String,
+    ) {
+        Log.i(TAG, "Cached Hermes Bot Chat invalidated ($reason), falling back to remote lookup")
+        if (staleCacheKey != null) {
+            settingsStore.clearHermesBotChatSessionIfMatches(staleCacheKey, staleServerSessionId)
+            knownLocalBotChatStubs.remove(staleConversationId)
+        }
+
+        val resolvedConversationId = try {
+            botChatMutex.withLock {
+                val latestSettings = settingsStore.awaitLoaded()
+                val latestAssistant = latestSettings.getAssistantById(assistantId)
+                    ?: throw IOException("Missing Hermes Bot Chat assistant")
+                val latestTarget = latestSettings.resolveHermesTarget(latestAssistant)
+                    ?: throw IOException("Missing Hermes Bot Chat provider")
+                if (!hermesSessionHub.hasCredentials(latestTarget.provider)) {
+                    throw IOException("Missing Hermes credentials")
+                }
+                val latestCacheKey = botChatProfileCacheKey(latestTarget.provider.id, latestTarget.profileName)
+                resolveAndPersistRemoteBotChat(
+                    assistantId = latestAssistant.id,
+                    target = latestTarget,
+                    cacheKey = latestCacheKey,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Fallback Hermes Bot Chat lookup failed", e)
+            if (isStillViewingConversation(staleConversationId, previousLastConversationId, generation)) {
+                chatService.addError(
+                    error = e,
+                    conversationId = staleConversationId,
+                    title = context.getString(R.string.chat_page_drawer_hermes_failed),
+                )
+            }
+            return
+        }
+
+        if (staleCacheKey != null && resolvedConversationId != staleConversationId) {
+            cleanupStaleBotChatLocalState(
+                staleConversationId = staleConversationId,
+                staleServerSessionId = staleServerSessionId,
+            )
+        }
+
+        if (resolvedConversationId == staleConversationId) {
+            hermesSessionHub.clearError(staleConversationId)
+            hermesSessionHub.retryConnect(staleConversationId)
+        } else if (isStillViewingConversation(staleConversationId, previousLastConversationId, generation)) {
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    context.startActivity(
+                        conversationIntent(context, resolvedConversationId.toString())
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed to switch UI to fallback Bot Chat $resolvedConversationId", err)
+                    chatService.addError(
+                        error = err,
+                        conversationId = staleConversationId,
+                        title = context.getString(R.string.chat_page_drawer_hermes_failed),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun cleanupStaleBotChatLocalState(
+        staleConversationId: Uuid,
+        staleServerSessionId: String,
+    ) {
+        val generating = runCatching {
+            chatService.getGenerationJobStateFlow(staleConversationId).first()?.isActive == true
+        }.getOrDefault(false)
+        if (generating) return
+
+        val binding = hermesSessionHub.registry.getByConversationId(staleConversationId)
+        if (binding?.serverSessionId == staleServerSessionId) {
+            hermesSessionHub.registry.removeByConversationId(staleConversationId)
+        }
+        forgetBotChatConversationId(staleConversationId)
+        knownLocalBotChatStubs.remove(staleConversationId)
+        runCatching {
+            conversationRepo.deleteMetadataOnly(staleConversationId)
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "Failed to delete stale Bot Chat stub $staleConversationId", err)
+        }
+    }
+
+    private suspend fun isStillViewingConversation(
+        conversationId: Uuid,
+        previousLastConversationId: String?,
+        generation: Long,
+    ): Boolean {
+        if (botChatVerifySeq.get() != generation) return false
+        val targetId = conversationId.toString()
+        val current = context.readStringPreference(LAST_CONVERSATION_ID_PREF)
+        if (current == targetId) return true
+        // 缓存校验可能先于 ChatVM.init 写入 lastConversationId 完成，给一帧短窗口避免误判已离开
+        if (current == previousLastConversationId) {
+            delay(BOT_CHAT_VIEW_CHECK_GRACE_MS)
+            if (botChatVerifySeq.get() != generation) return false
+            return context.readStringPreference(LAST_CONVERSATION_ID_PREF) == targetId
+        }
+        return false
+    }
+
+    private suspend fun resolveAndPersistRemoteBotChat(
+        assistantId: Uuid,
+        target: HermesTarget,
+        cacheKey: String,
+    ): Uuid {
         val botChat = BotChatRpc(context, target.provider, httpClient).use { rpc ->
             rpc.find(target.profileName) ?: rpc.create(target.profileName)
         }
@@ -255,44 +774,120 @@ class ChatDrawerVM(
         val conversationId = registry.findConversationId(target.provider.id, target.profileKey, botChat.id)
             ?: hermesConversationId(target.provider.id, target.profileKey, botChat.id)
 
-        // Check the exact stored session before the chat route can replace the current conversation.
-        HermesSessions(context, target.provider, httpClient).use { sessions ->
-            val restHistory = try {
-                val page = sessions.fetchMessagesPage(botChat.id, profile = target.profileName, limit = 1)
-                if (page.notFound) throw IOException("Hermes Bot Chat disappeared before opening")
-                true
-            } catch (_: HermesRestUnsupportedException) {
-                false
-            }
-            val gateway = sessions.gateway(
-                id = botChat.id,
-                profile = target.profileName,
-                requestScopeOverride = conversationId.toString(),
-                deferInitialHistory = restHistory,
-            )
-            try {
-                gateway.ensureConnected()
-                if (gateway.currentStoredSessionId != botChat.id) {
-                    throw IOException("Hermes resumed a different stored session")
-                }
-            } finally {
-                gateway.close()
-            }
-        }
+        verifyStoredBotChatSession(target, conversationId, botChat.id)
 
         // Exact-title lookups also return hidden sessions. Don't mark a new binding as synced from the ordinary list.
         registry.bind(conversationId, target.provider.id, target.profileKey, botChat.id)
-        val ids = botChatIds.value + conversationId.toString()
-        botChatPrefs.edit().putStringSet(BOT_CHAT_IDS, ids).apply()
-        botChatIds.value = ids
+        rememberBotChatConversationId(conversationId)
         conversationRepo.upsertRemoteSummary(
             botChat.copy(title = BOT_CHAT_TITLE).toNativeConversationStub(
                 conversationId = conversationId,
-                assistantId = assistant.id,
+                assistantId = assistantId,
                 modelId = target.model.id,
             ),
         )
-        conversationId
+        knownLocalBotChatStubs.add(conversationId)
+        settingsStore.updateHermesBotChatSession(cacheKey, botChat.id)
+        return conversationId
+    }
+
+    private suspend fun verifyStoredBotChatSession(
+        target: HermesTarget,
+        conversationId: Uuid,
+        serverSessionId: String,
+    ) {
+        // Check the exact stored session before the chat route can replace the current conversation.
+        // Run REST check and WS resume check concurrently to reduce cold-start verification latency.
+        HermesSessions(context, target.provider, httpClient).use { sessions ->
+            coroutineScope {
+                val restCheck = async {
+                    try {
+                        val page = sessions.fetchMessagesPage(serverSessionId, profile = target.profileName, limit = 1)
+                        if (page.notFound) throw IOException("Hermes Bot Chat disappeared before opening")
+                    } catch (_: HermesRestUnsupportedException) {
+                        // Legacy gateways without REST /messages still verify via WS session.resume below.
+                    }
+                }
+                val gatewayCheck = async {
+                    val gateway = sessions.gateway(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        requestScopeOverride = conversationId.toString(),
+                        deferInitialHistory = true,
+                    )
+                    try {
+                        gateway.ensureConnected()
+                        if (gateway.currentStoredSessionId != serverSessionId) {
+                            throw IOException("Hermes resumed a different stored session")
+                        }
+                    } finally {
+                        gateway.close()
+                    }
+                }
+                restCheck.await()
+                gatewayCheck.await()
+            }
+        }
+    }
+
+    private fun rememberBotChatConversationId(conversationId: Uuid) {
+        val idText = conversationId.toString()
+        synchronized(botChatIdsLock) {
+            val current = botChatIds.value
+            if (idText in current) return
+            val updated = current + idText
+            botChatPrefs.edit().putStringSet(BOT_CHAT_IDS, updated).apply()
+            botChatIds.value = updated
+        }
+    }
+
+    private fun forgetBotChatConversationId(conversationId: Uuid) {
+        val idText = conversationId.toString()
+        synchronized(botChatIdsLock) {
+            val current = botChatIds.value
+            if (idText !in current) return
+            val updated = current - idText
+            botChatPrefs.edit().putStringSet(BOT_CHAT_IDS, updated).apply()
+            botChatIds.value = updated
+        }
+    }
+
+    private fun botChatProfileCacheKey(providerId: Uuid, profileName: String?): String =
+        "$providerId|${hermesProfileKey(profileName)}"
+
+    private fun isSessionInvalidatedError(error: Throwable): Boolean {
+        val invalidCodes = setOf<Long>(404L, 4404L, 410L, 4410L, -32004L, 4007L)
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is HermesRpcException) {
+                val code = current.code
+                if (code != null && code in invalidCodes) return true
+                if (current.reason == "not_found" || current.reason == "session_not_found") return true
+            }
+            val text = current.message?.lowercase().orEmpty()
+            if ("session_not_found" in text ||
+                "session not found" in text ||
+                "no such session" in text ||
+                "unknown session" in text ||
+                "invalid session" in text ||
+                "missing session" in text ||
+                "会话不存在" in text ||
+                "会话已失效" in text ||
+                "resumed a different stored session" in text ||
+                "disappeared before opening" in text ||
+                ("session" in text && (
+                    "not found" in text ||
+                        "does not exist" in text ||
+                        "expired" in text ||
+                        "deleted" in text ||
+                        "gone" in text
+                    ))
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     fun dismissHermesSyncError() {

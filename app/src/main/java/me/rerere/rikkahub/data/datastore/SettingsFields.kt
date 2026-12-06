@@ -179,6 +179,20 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
 
         // 赞助提醒
         plain(SPONSOR_ALERT_DISMISSED_AT, Settings::sponsorAlertDismissedAt) { copy(sponsorAlertDismissedAt = it) },
+
+        // Hermes Bot Chat 缓存
+        SettingsField(
+            HERMES_BOT_CHAT_SESSIONS,
+            Settings::hermesBotChatSessions,
+            { copy(hermesBotChatSessions = it) },
+            // 无缓存时不存这个 key
+            encode = { map -> map?.takeIf { it.isNotEmpty() }?.let { JsonInstant.encodeToString<Map<String, String>>(it) } },
+            decode = { raw ->
+                runCatching { JsonInstant.decodeFromString<Map<String, String>>(raw) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+            },
+        ),
     )
 }
 
