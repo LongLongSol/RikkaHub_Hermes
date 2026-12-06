@@ -244,7 +244,7 @@ fun ChatInput(
         .union(WindowInsets(bottom = drawerHeight))
         .only(WindowInsetsSides.Bottom)
 
-    val containerShape = MaterialTheme.shapes.largeIncreased
+    val containerShape = RoundedCornerShape(28.dp)
     fun finishInput() {
         dismissDrawerWithoutKeyboard()
         focusManager.clearFocus(force = true)
