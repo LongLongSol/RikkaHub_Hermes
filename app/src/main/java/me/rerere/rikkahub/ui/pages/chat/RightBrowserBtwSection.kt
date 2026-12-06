@@ -23,9 +23,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,15 +38,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+import me.rerere.ui.components.RikkaConfirmDialog
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -64,10 +75,13 @@ internal fun RightBrowserBtwSection(
     onOpen: (HermesSideQuestion) -> Unit,
     onRename: (HermesSideQuestion, String) -> Unit,
     onPromote: (HermesSideQuestion) -> Unit,
+    onDelete: (HermesSideQuestion) -> Unit,
+    deletingSideQuestionId: String?,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var renaming by remember { mutableStateOf<HermesSideQuestion?>(null) }
+    var confirmingDelete by remember { mutableStateOf<HermesSideQuestion?>(null) }
 
     Column(
         modifier = modifier
@@ -77,18 +91,11 @@ internal fun RightBrowserBtwSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 28.dp)
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.End,
         ) {
-            Text(
-                text = "侧问 · 开的时候冻结主对话快照，之后互不追踪",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
             // 侧问里没有「新建侧问」入口（禁止套娃）。
             if (!isSideQuestion) {
                 TextButton(
@@ -163,19 +170,9 @@ internal fun RightBrowserBtwSection(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "还没有侧问",
+                        text = if (!isHermes && !isSideQuestion) "当前会话未连接 Hermes" else "还没有侧问",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = when {
-                            isSideQuestion -> "可在所属主对话的右屏查看侧问。"
-                            isHermes -> "点右上「新建侧问」冻结当前主对话，之后可以在里面连续追问；主对话再怎么变都不会流进来。"
-                            else -> "当前会话未连接 Hermes，切换至 Hermes 会话后即可开侧问。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
                     )
                 }
             }
@@ -193,6 +190,9 @@ internal fun RightBrowserBtwSection(
                         onOpen = { onOpen(entry) },
                         onRename = { renaming = entry },
                         onPromote = { onPromote(entry) },
+                        onDelete = { confirmingDelete = entry },
+                        deleting = entry.conversationId == deletingSideQuestionId,
+                        canDelete = deletingSideQuestionId == null,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 }
@@ -210,6 +210,21 @@ internal fun RightBrowserBtwSection(
             },
         )
     }
+
+    confirmingDelete?.let { entry ->
+        RikkaConfirmDialog(
+            show = true,
+            title = "删除侧问 ${entry.label}？",
+            confirmText = stringResource(R.string.delete),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                confirmingDelete = null
+                onDelete(entry)
+            },
+            onDismiss = { confirmingDelete = null },
+            text = { Text(stringResource(R.string.chat_page_delete_conversation_confirm)) },
+        )
+    }
 }
 
 @Composable
@@ -218,9 +233,13 @@ private fun SideQuestionRow(
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onPromote: () -> Unit,
+    onDelete: () -> Unit,
+    deleting: Boolean,
+    canDelete: Boolean,
 ) {
     Surface(
         onClick = onOpen,
+        enabled = !deleting,
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
@@ -251,21 +270,51 @@ private fun SideQuestionRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onRename, modifier = Modifier.size(32.dp)) {
-                Icon(
+            Row {
+                SideQuestionAction(
                     imageVector = HugeIcons.PencilEdit01,
-                    contentDescription = "重命名侧问 ${entry.label}",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    label = "重命名侧问 ${entry.label}",
+                    onClick = onRename,
+                    enabled = !deleting,
+                )
+                SideQuestionAction(
+                    imageVector = HugeIcons.GitFork,
+                    label = "将侧问 ${entry.label} 转为主对话",
+                    onClick = onPromote,
+                    enabled = !deleting,
+                )
+                SideQuestionAction(
+                    imageVector = HugeIcons.Delete01,
+                    label = "删除侧问 ${entry.label}",
+                    onClick = onDelete,
+                    enabled = canDelete,
+                    tint = MaterialTheme.colorScheme.error,
                 )
             }
-            TextButton(
-                onClick = onPromote,
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                modifier = Modifier.heightIn(min = 32.dp),
-            ) {
-                Text("提升", style = MaterialTheme.typography.labelSmall, maxLines = 1)
-            }
+        }
+    }
+}
+
+@Composable
+private fun SideQuestionAction(
+    imageVector: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            Icon(
+                imageVector = imageVector,
+                contentDescription = label,
+                modifier = Modifier.size(20.dp),
+                tint = if (enabled) tint else tint.copy(alpha = 0.38f),
+            )
         }
     }
 }

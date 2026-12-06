@@ -53,6 +53,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -64,10 +66,20 @@ import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+import me.rerere.rikkahub.data.hermes.SideQuestionIndex
+import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
+import org.koin.compose.koinInject
+import kotlin.uuid.Uuid
 
 @Composable
 internal fun RightBrowserScreen(
@@ -88,6 +100,12 @@ internal fun RightBrowserScreen(
     onExitRightScreen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val appScope = koinInject<AppScope>()
+    val chatService = koinInject<ChatService>()
+    val settingsStore = koinInject<SettingsStore>()
+    val sessionRegistry = koinInject<HermesSessionRegistry>()
+    val sideQuestionIndex = koinInject<SideQuestionIndex>()
+    val toaster = LocalToaster.current
     val recentDiffs = remember(conversation.messageNodes) {
         extractRecentConversationDiffs(conversation)
     }
@@ -98,6 +116,54 @@ internal fun RightBrowserScreen(
     var selectedDeliverable by remember(conversation.id) { mutableStateOf<ConversationDeliverable?>(null) }
     val sideQuestionsById = remember(sideQuestions) { sideQuestions.associateBy { it.conversationId } }
     val activeTab = state.activeTab
+
+    fun deleteSideQuestion(entry: HermesSideQuestion) {
+        var started = false
+        onStateChange { latest ->
+            if (latest.deletingSideQuestionId != null) {
+                latest
+            } else {
+                started = true
+                latest.copy(deletingSideQuestionId = entry.conversationId)
+            }
+        }
+        if (!started) return
+
+        appScope.launch {
+            val failureMessage = "删除侧问 ${entry.label} 失败"
+            try {
+                val id = Uuid.parse(entry.conversationId)
+                val settings = settingsStore.awaitLoaded()
+                val target = chatService.getConversation(id)?.let { settings.resolveHermesTarget(it) }
+                val binding = sessionRegistry.getByConversationId(id)
+                // ChatService can delete local metadata alone when the Hermes target or binding is missing.
+                check(
+                    sideQuestionIndex.byConversationId(entry.conversationId)?.serverSessionId == entry.serverSessionId &&
+                        target != null && binding != null && binding.serverSessionId == entry.serverSessionId &&
+                        binding.providerId == target.provider.id.toString() && binding.profileKey == target.profileKey,
+                ) { "找不到匹配的 Hermes 会话" }
+                val deleted = chatService.deleteConversation(id)
+                if (!deleted || sideQuestionIndex.byConversationId(entry.conversationId) != null) {
+                    toaster.show(failureMessage, type = ToastType.Error)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = e.message?.takeIf { it.isNotBlank() }
+                val message = if (reason == null) failureMessage else "$failureMessage：$reason"
+                toaster.show(message, type = ToastType.Error)
+            } finally {
+                onStateChange { latest ->
+                    val updated = latest.copy(deletingSideQuestionId = null)
+                    if (sideQuestionIndex.byConversationId(entry.conversationId) == null) {
+                        updated.closeSideQuestionTab(entry.conversationId)
+                    } else {
+                        updated
+                    }
+                }
+            }
+        }
+    }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -187,6 +253,8 @@ internal fun RightBrowserScreen(
                             onOpen = onOpenSideQuestion,
                             onRename = onRenameSideQuestion,
                             onPromote = onPromoteSideQuestion,
+                            onDelete = ::deleteSideQuestion,
+                            deletingSideQuestionId = state.deletingSideQuestionId,
                             onDismissError = onDismissSideQuestionError,
                             modifier = Modifier.fillMaxSize(),
                         )
