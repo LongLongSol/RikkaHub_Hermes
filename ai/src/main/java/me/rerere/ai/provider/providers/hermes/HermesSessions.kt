@@ -526,10 +526,15 @@ class HermesSessions(
             put("defer_history", true)
             profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
         })
-        val revision = (handle["revision"] as? JsonPrimitive)?.intOrNull
-            ?: throw IOException("Hermes 未返回会话 revision，无法分支")
-        val generation = (handle["execution_generation"] as? JsonPrimitive)?.intOrNull
-            ?: throw IOException("Hermes 未返回 execution_generation，无法分支")
+        // 栅栏值优先取 resume 回包里的 handle；已订阅的会话回包可能不带这两个键，
+        // 那就先用 0 猜一次，让 [mutate] 的 revision_conflict / stale_generation 重试从服务端
+        // 拿回真实值再打第二次 —— 栅栏值的权威始终在服务端。
+        val nested = handle["handle"] as? JsonObject ?: handle["session"] as? JsonObject
+        fun fence(key: String): Int? =
+            (handle[key] as? JsonPrimitive)?.intOrNull
+                ?: (nested?.get(key) as? JsonPrimitive)?.intOrNull
+        val revision = fence("revision") ?: 0
+        val generation = fence("execution_generation") ?: 0
         val result = mutate(
             id = parentId,
             operation = "branch",
