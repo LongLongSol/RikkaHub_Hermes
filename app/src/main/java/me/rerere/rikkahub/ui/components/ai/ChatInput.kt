@@ -82,6 +82,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -93,6 +94,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -116,6 +118,8 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
+import me.rerere.rikkahub.ui.components.ai.completion.HermesComposerPaletteRows
+import me.rerere.rikkahub.ui.components.ai.completion.rememberHermesComposerPalette
 import me.rerere.rikkahub.ui.components.ui.KeepScreenOn
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
@@ -162,6 +166,19 @@ fun ChatInput(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val palette = if (hermesDictationEnabled) rememberHermesComposerPalette(state, onResumeMessageQueue) else null
+    var hermesFieldFocused by remember { mutableStateOf(false) }
+    val suppressPalette = attachmentDrawerOpen || voiceState.isActive || sendBlocked
+    val paletteToken = if (suppressPalette) null else palette?.activeToken()
+    if (palette != null) {
+        LaunchedEffect(palette, hermesFieldFocused, suppressPalette) {
+            palette.onFocusChanged(hermesFieldFocused && !suppressPalette)
+        }
+        LaunchedEffect(palette, paletteToken) {
+            palette.load(paletteToken)
+        }
+    }
+    val composerBlocked = sendBlocked || palette?.busy == true
 
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
@@ -252,11 +269,26 @@ fun ChatInput(
     }
 
     fun sendMessage() {
+        if (palette?.busy == true) {
+            if (loading) onCancelClick()
+            return
+        }
+        if (!sendBlocked && !state.isEmpty() && palette != null) {
+            val preparing = palette.prepareSkillSend {
+                finishInput()
+                onSendClick()
+            }
+            if (preparing) return
+        }
         finishInput()
         if (loading && (state.isEmpty() || sendBlocked)) onCancelClick() else onSendClick()
     }
 
     fun sendMessageWithoutAnswer() {
+        if (palette?.busy == true) {
+            if (loading) onCancelClick()
+            return
+        }
         finishInput()
         if (loading && (state.isEmpty() || sendBlocked)) onCancelClick() else onLongSendClick()
     }
@@ -321,6 +353,7 @@ fun ChatInput(
                     onResume = onResumeMessageQueue,
                 )
                 aboveInput()
+                if (!suppressPalette && palette != null) HermesComposerPaletteRows(palette)
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -361,12 +394,23 @@ fun ChatInput(
                             modifier = Modifier
                                 .focusRequester(focusRequester)
                                 .onFocusChanged { focus ->
+                                    if (hermesDictationEnabled) {
+                                        hermesFieldFocused = focus.isFocused
+                                        palette?.onFocusChanged(focus.isFocused && !suppressPalette)
+                                    }
                                     if (focus.isFocused && attachmentDrawerOpen) {
                                         restoreKeyboard = true
                                         onAttachmentDrawerOpenChange(false)
                                     }
-                                },
-                            onSendMessage = { if (!sendBlocked) sendMessage() },
+                                }
+                                .then(
+                                    if (palette != null && !suppressPalette) {
+                                        Modifier.onPreviewKeyEvent(palette::onKeyEvent)
+                                    } else Modifier
+                                ),
+                            onAcceptCompletion = palette?.takeUnless { suppressPalette }?.let { it::acceptEnter },
+                            completionImeAction = paletteToken != null,
+                            onSendMessage = { if (!composerBlocked) sendMessage() },
                             leading = {
                                 IconToggleButton(
                                     checked = attachmentDrawerOpen,
@@ -427,7 +471,7 @@ fun ChatInput(
                                     SendButton(
                                         loading = loading,
                                         empty = state.isEmpty(),
-                                        blocked = sendBlocked,
+                                        blocked = composerBlocked,
                                         onClick = { sendMessage() },
                                         onLongClick = { sendMessageWithoutAnswer() },
                                         onVoiceClick = onStartVoiceMode?.takeIf {
@@ -595,6 +639,8 @@ private fun EditMessageRow(state: ChatInputState) {
 private fun ComposerField(
     state: ChatInputState,
     modifier: Modifier,
+    onAcceptCompletion: (() -> Boolean)?,
+    completionImeAction: Boolean,
     onSendMessage: () -> Unit,
     leading: @Composable () -> Unit,
     trailing: @Composable RowScope.() -> Unit,
@@ -657,10 +703,24 @@ private fun ComposerField(
                 lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 10),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.Sentences,
-                    imeAction = if (settings.displaySetting.sendOnEnter) ImeAction.Send else ImeAction.Default,
+                    imeAction = when {
+                        settings.displaySetting.sendOnEnter -> ImeAction.Send
+                        completionImeAction -> ImeAction.Done
+                        else -> ImeAction.Default
+                    },
                 ),
                 onKeyboardAction = {
-                    if (settings.displaySetting.sendOnEnter && !state.isEmpty()) onSendMessage()
+                    if (onAcceptCompletion?.invoke() != true) {
+                        if (settings.displaySetting.sendOnEnter && !state.isEmpty()) {
+                            onSendMessage()
+                        } else if (completionImeAction && !settings.displaySetting.sendOnEnter) {
+                            state.textContent.edit {
+                                val start = selection.min
+                                replace(start, selection.max, "\n")
+                                selection = TextRange(start + 1)
+                            }
+                        }
+                    }
                 },
                 decorator = { innerTextField ->
                     Box(
