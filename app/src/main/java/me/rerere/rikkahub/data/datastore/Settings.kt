@@ -86,6 +86,8 @@ data class Settings(
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val sponsorAlertDismissedAt: Int = 0,
+    // 按 Hermes profile（providerId|profileKey）缓存上次打开的 Bot Chat 服务端会话 ID
+    val hermesBotChatSessions: Map<String, String>? = null,
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储

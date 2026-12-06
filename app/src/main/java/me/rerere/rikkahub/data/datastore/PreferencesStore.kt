@@ -187,6 +187,9 @@ class SettingsStore internal constructor(
         // 赞助提醒
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
 
+        // Hermes Bot Chat 本地会话 ID 缓存（按 providerId|profileKey 映射）
+        val HERMES_BOT_CHAT_SESSIONS = stringPreferencesKey("hermes_bot_chat_sessions")
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
@@ -363,6 +366,35 @@ class SettingsStore internal constructor(
                 lorebookIds = lorebookIds,
                 quickMessageIds = quickMessageIds,
             )
+        }
+    }
+
+    /** 更新指定 Hermes profile 缓存的 Bot Chat 服务端会话 ID；[serverSessionId] 为空时移除该 profile 缓存。 */
+    suspend fun updateHermesBotChatSession(profileCacheKey: String, serverSessionId: String?) {
+        val normalizedId = serverSessionId?.trim()?.takeIf { it.isNotEmpty() }
+        update { settings ->
+            val current = settings.hermesBotChatSessions.orEmpty()
+            val updated = if (normalizedId == null) {
+                if (profileCacheKey !in current) return@update settings
+                current - profileCacheKey
+            } else {
+                if (current[profileCacheKey] == normalizedId) return@update settings
+                current + (profileCacheKey to normalizedId)
+            }
+            settings.copy(hermesBotChatSessions = updated.takeIf { it.isNotEmpty() })
+        }
+    }
+
+    /** 仅当缓存仍指向 [expectedServerSessionId] 时清理，避免旧后台任务误清刚更新的新缓存。 */
+    suspend fun clearHermesBotChatSessionIfMatches(
+        profileCacheKey: String,
+        expectedServerSessionId: String,
+    ) {
+        update { settings ->
+            val current = settings.hermesBotChatSessions ?: return@update settings
+            if (current[profileCacheKey] != expectedServerSessionId) return@update settings
+            val updated = current - profileCacheKey
+            settings.copy(hermesBotChatSessions = updated.takeIf { it.isNotEmpty() })
         }
     }
 }

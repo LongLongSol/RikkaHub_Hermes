@@ -75,6 +75,7 @@ class SettingsFieldsTest {
         assertEquals(DEFAULT_SYSTEM_TTS_ID, settings.selectedTTSProviderId)
         assertEquals(null, settings.selectedASRProviderId)
         assertEquals(null, settings.memoryModelId)
+        assertEquals(null, settings.hermesBotChatSessions)
         assertEquals(true, settings.dynamicColor)
         assertEquals(8080, settings.webServerPort)
     }
@@ -139,6 +140,16 @@ class SettingsFieldsTest {
 
         assertEquals("changed", preferences[SettingsStore.THEME_ID])
         assertEquals("on disk", preferences[SettingsStore.TITLE_PROMPT])
+    }
+
+    @Test
+    fun `clearing hermes bot chat sessions removes its key`() {
+        val preferences = mutablePreferencesOf().apply { putSettings(SAMPLE) }
+
+        preferences.putSettings(SAMPLE.copy(hermesBotChatSessions = null), persisted = SAMPLE)
+
+        assertFalse(SettingsStore.HERMES_BOT_CHAT_SESSIONS in preferences)
+        assertEquals(null, preferences.toSettings().hermesBotChatSessions)
     }
 }
 
@@ -206,6 +217,7 @@ private val SAMPLE = Settings(
     webServerLocalhostOnly = true,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
+    hermesBotChatSessions = mapOf("00000000-0000-0000-0000-000000000031|default" to "local-bot-1"),
 )
 
 private val STORED_KEYS = setOf(
@@ -261,4 +273,5 @@ private val STORED_KEYS = setOf(
     "quick_messages",
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
+    "hermes_bot_chat_sessions",
 )
