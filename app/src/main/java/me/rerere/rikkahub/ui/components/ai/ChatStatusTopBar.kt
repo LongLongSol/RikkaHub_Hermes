@@ -27,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -35,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -62,8 +64,8 @@ import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.Hourglass
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Tick01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.ui.components.DotLoading
 
@@ -141,6 +143,18 @@ fun buildChatStatusTopSlots(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
+): List<ChatStatusTopSlot> = buildStatusTopSlots(
+    metrics,
+    todoState,
+    backgroundTasks.map { BackgroundTaskUi.Local(it) },
+    runningSubagents,
+)
+
+private fun buildStatusTopSlots(
+    metrics: HermesSessionMetrics?,
+    todoState: HermesTodoState?,
+    backgroundTasks: List<BackgroundTaskUi>,
+    runningSubagents: List<ChatRunningSubagent>,
 ): List<ChatStatusTopSlot> = listOf(
     buildUsageSlot(metrics),
     buildTodoSlot(todoState),
@@ -182,8 +196,8 @@ private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
     )
 }
 
-private fun buildBackgroundSlot(tasks: List<BackgroundShellTask>): ChatStatusTopSlot {
-    val runningCount = tasks.count { it.status == BackgroundShellStatus.RUNNING }
+private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>): ChatStatusTopSlot {
+    val runningCount = tasks.count { it.status == BackgroundTaskStatus.RUNNING }
     val displayCount = if (runningCount > 0) runningCount else tasks.size
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.BACKGROUND,
@@ -209,16 +223,16 @@ private fun buildSubagentSlot(subagents: List<ChatRunningSubagent>): ChatStatusT
 fun ChatStatusTopBar(
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
-    backgroundTasks: List<BackgroundShellTask>,
+    backgroundTasks: List<BackgroundTaskUi>,
     runningSubagents: List<ChatRunningSubagent>,
     expandedPanel: ChatStatusPanel?,
     onExpandedPanelChange: (ChatStatusPanel?) -> Unit,
-    onStopBackgroundTask: suspend (String) -> Unit,
+    onStopBackgroundTask: suspend (BackgroundTaskUi) -> String?,
     onOpenBackgroundTasksSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val slots = remember(metrics, todoState, backgroundTasks, runningSubagents) {
-        buildChatStatusTopSlots(
+        buildStatusTopSlots(
             metrics = metrics,
             todoState = todoState,
             backgroundTasks = backgroundTasks,
@@ -249,7 +263,7 @@ fun ChatStatusTopBar(
             slots.forEach { slot ->
                 ChatStatusSlotChip(
                     slot = slot,
-                    selected = expandedPanel == slot.panel,
+                    selected = expandedPanel == slot.panel && (slot.panel != ChatStatusPanel.BACKGROUND || slot.enabled),
                     onClick = {
                         onExpandedPanelChange(if (expandedPanel == slot.panel) null else slot.panel)
                     },
@@ -298,9 +312,9 @@ private fun StatusPanelContent(
     panel: ChatStatusPanel,
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
-    backgroundTasks: List<BackgroundShellTask>,
+    backgroundTasks: List<BackgroundTaskUi>,
     runningSubagents: List<ChatRunningSubagent>,
-    onStopBackgroundTask: suspend (String) -> Unit,
+    onStopBackgroundTask: suspend (BackgroundTaskUi) -> String?,
     onOpenBackgroundTasksSheet: () -> Unit,
 ) {
     when (panel) {
@@ -480,18 +494,20 @@ private fun StatusTodoRow(item: HermesTodoItem) {
 
 @Composable
 private fun StatusBackgroundTasksPanelContent(
-    tasks: List<BackgroundShellTask>,
-    onStopTask: suspend (String) -> Unit,
+    tasks: List<BackgroundTaskUi>,
+    onStopTask: suspend (BackgroundTaskUi) -> String?,
     onOpenFullSheet: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val runningCount = tasks.count { it.status == BackgroundShellStatus.RUNNING }
+    val scrollState = rememberScrollState()
+    var stopError by remember { mutableStateOf<String?>(null) }
+    val runningCount = tasks.count { it.status == BackgroundTaskStatus.RUNNING }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(max = 320.dp)
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(scrollState)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -504,9 +520,19 @@ private fun StatusBackgroundTasksPanelContent(
                 text = "后台任务（运行中 $runningCount / 共 ${tasks.size}）",
                 style = MaterialTheme.typography.titleSmallEmphasized,
             )
-            TextButton(onClick = onOpenFullSheet) {
+            TextButton(onClick = onOpenFullSheet, enabled = tasks.isNotEmpty()) {
                 Text("查看日志", style = MaterialTheme.typography.labelMedium)
             }
+        }
+        stopError?.let { error ->
+            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        if (tasks.isEmpty()) {
+            Text(
+                text = stringResource(R.string.background_tasks_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         tasks.asReversed().forEach { task ->
             Surface(
@@ -521,7 +547,7 @@ private fun StatusBackgroundTasksPanelContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (task.status == BackgroundShellStatus.RUNNING) {
+                    if (task.status == BackgroundTaskStatus.RUNNING) {
                         DotLoading(size = 8.dp)
                     } else {
                         Icon(
@@ -538,9 +564,22 @@ private fun StatusBackgroundTasksPanelContent(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (task.status == BackgroundShellStatus.RUNNING) {
+                    if (task is BackgroundTaskUi.Remote) {
+                        Text(
+                            text = task.statusText(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (task.status == BackgroundTaskStatus.RUNNING) {
                         IconButton(
-                            onClick = { scope.launch { onStopTask(task.id) } },
+                            onClick = {
+                                scope.launch {
+                                    val error = onStopTask(task)
+                                    stopError = error
+                                    if (error != null) scrollState.scrollTo(0)
+                                }
+                            },
                             modifier = Modifier.size(28.dp),
                         ) {
                             Icon(

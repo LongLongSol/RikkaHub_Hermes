@@ -43,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -332,14 +333,17 @@ private fun ChatPageContent(
     }
 
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
-    val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val runningSubagents = remember(conversation.messageNodes) {
         extractRunningSubagents(conversation)
     }
-    var expandedStatusPanel by remember(conversation.id) { mutableStateOf<ChatStatusPanel?>(null) }
-
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
+    var expandedStatusPanel by remember(vm, isHermes) { mutableStateOf<ChatStatusPanel?>(null) }
+    val backgroundTasks = key(vm, isHermes) {
+        val source = if (isHermes) vm.hermesBackgroundTasks else vm.localBackgroundTasks
+        val tasks by source.collectAsStateWithLifecycle()
+        tasks
+    }
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
     var previewMode by rememberSaveable { mutableStateOf(sideQuestionRoute != null) }
@@ -382,7 +386,7 @@ private fun ChatPageContent(
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
-    var showBackgroundTasksSheet by remember { mutableStateOf(false) }
+    var showBackgroundTasksSheet by remember(vm, isHermes) { mutableStateOf(false) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var importingAttachments by remember { mutableStateOf(false) }
     var dictationStatus by remember { mutableStateOf<String?>(null) }

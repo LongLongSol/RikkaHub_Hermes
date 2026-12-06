@@ -68,25 +68,30 @@ private const val LOG_POLL_INTERVAL_MS = 1_000L
 /** 会话的后台命令：列表里看状态、终止，点进去看日志 */
 @Composable
 fun BackgroundTasksSheet(
-    tasks: List<BackgroundShellTask>,
-    onStop: suspend (String) -> Unit,
+    tasks: List<BackgroundTaskUi>,
+    onStop: suspend (BackgroundTaskUi) -> String?,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var selectedId by remember { mutableStateOf<String?>(null) }
     // 终止要等宽限期，等待期间按钮显示进行中
     var stopping by remember { mutableStateOf(emptySet<String>()) }
+    var stopError by remember { mutableStateOf<String?>(null) }
     val now by produceState(System.currentTimeMillis()) {
         while (true) {
             delay(1_000)
             value = System.currentTimeMillis()
         }
     }
-    val stop: (String) -> Unit = { id ->
-        stopping = stopping + id
+    val stop: (BackgroundTaskUi) -> Unit = { task ->
+        stopping = stopping + task.id
+        stopError = null
         scope.launch {
-            onStop(id)
-            stopping = stopping - id
+            try {
+                stopError = onStop(task)
+            } finally {
+                stopping = stopping - task.id
+            }
         }
     }
     val selected = tasks.find { it.id == selectedId }
@@ -103,6 +108,9 @@ fun BackgroundTasksSheet(
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            stopError?.let { error ->
+                Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             if (selected != null) {
                 BackHandler { selectedId = null }
                 TaskDetail(
@@ -110,7 +118,7 @@ fun BackgroundTasksSheet(
                     now = now,
                     stopping = selected.id in stopping,
                     onBack = { selectedId = null },
-                    onStop = { stop(selected.id) },
+                    onStop = { stop(selected) },
                 )
             } else {
                 TaskList(
@@ -127,11 +135,11 @@ fun BackgroundTasksSheet(
 
 @Composable
 private fun TaskList(
-    tasks: List<BackgroundShellTask>,
+    tasks: List<BackgroundTaskUi>,
     now: Long,
     stopping: Set<String>,
     onSelect: (String) -> Unit,
-    onStop: (String) -> Unit,
+    onStop: (BackgroundTaskUi) -> Unit,
 ) {
     Text(text = stringResource(R.string.background_tasks_title), style = MaterialTheme.typography.titleMedium)
     if (tasks.isEmpty()) {
@@ -154,8 +162,8 @@ private fun TaskList(
                     onClick = { onSelect(task.id) },
                     leadingContent = { TaskStatusIcon(task) },
                     supportingContent = { Text(task.statusText(now)) },
-                    trailingContent = if (task.status == BackgroundShellStatus.RUNNING) {
-                        { StopButton(stopping = task.id in stopping, onClick = { onStop(task.id) }) }
+                    trailingContent = if (task.status == BackgroundTaskStatus.RUNNING) {
+                        { StopButton(stopping = task.id in stopping, onClick = { onStop(task) }) }
                     } else {
                         null
                     },
@@ -175,7 +183,7 @@ private fun TaskList(
 
 @Composable
 private fun ColumnScope.TaskDetail(
-    task: BackgroundShellTask,
+    task: BackgroundTaskUi,
     now: Long,
     stopping: Boolean,
     onBack: () -> Unit,
@@ -196,7 +204,7 @@ private fun ColumnScope.TaskDetail(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (task.status == BackgroundShellStatus.RUNNING) {
+        if (task.status == BackgroundTaskStatus.RUNNING) {
             FilledTonalButton(onClick = onStop, enabled = !stopping) {
                 Text(stringResource(if (stopping) R.string.background_tasks_stopping else R.string.stop))
             }
@@ -223,27 +231,33 @@ private fun ColumnScope.TaskDetail(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            BackgroundTaskLog(
-                task = task,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
+            val logModifier = Modifier.fillMaxWidth().weight(1f)
+            when (task) {
+                is BackgroundTaskUi.Local -> BackgroundTaskLog(task = task.task, modifier = logModifier)
+                is BackgroundTaskUi.Remote -> TaskLogContent(
+                    text = task.outputTail.orEmpty(),
+                    running = task.status == BackgroundTaskStatus.RUNNING,
+                    modifier = logModifier,
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun TaskStatusIcon(task: BackgroundShellTask) {
+private fun TaskStatusIcon(task: BackgroundTaskUi) {
     val colors = MaterialTheme.colorScheme
     val (icon, container, content) = when {
-        task.status == BackgroundShellStatus.RUNNING ->
+        task.status == BackgroundTaskStatus.RUNNING ->
             Triple(HugeIcons.ComputerTerminal01, colors.primaryContainer, colors.onPrimaryContainer)
 
-        task.status == BackgroundShellStatus.KILLED ->
+        task.status == BackgroundTaskStatus.KILLED ->
             Triple(HugeIcons.Cancel01, colors.surfaceContainerHighest, colors.onSurfaceVariant)
 
-        task.exitCode == 0 ->
+        task is BackgroundTaskUi.Remote ->
+            Triple(HugeIcons.ComputerTerminal01, colors.surfaceContainerHighest, colors.onSurfaceVariant)
+
+        task is BackgroundTaskUi.Local && task.task.exitCode == 0 ->
             Triple(HugeIcons.Tick01, colors.secondaryContainer, colors.onSecondaryContainer)
 
         else -> Triple(HugeIcons.Alert01, colors.errorContainer, colors.onErrorContainer)
@@ -283,6 +297,21 @@ fun BackgroundTaskLog(
             delay(LOG_POLL_INTERVAL_MS)
         }
     }
+    TaskLogContent(
+        text = log?.text.orEmpty(),
+        running = running,
+        modifier = modifier,
+        fullLogPath = task.logPath.takeIf { log?.truncated == true },
+    )
+}
+
+@Composable
+private fun TaskLogContent(
+    text: String,
+    running: Boolean,
+    modifier: Modifier,
+    fullLogPath: String? = null,
+) {
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.large,
@@ -295,14 +324,13 @@ fun BackgroundTaskLog(
                 .padding(12.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (log?.truncated == true) {
+                if (fullLogPath != null) {
                     Text(
-                        text = stringResource(R.string.background_tasks_log_truncated, task.logPath),
+                        text = stringResource(R.string.background_tasks_log_truncated, fullLogPath),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                val text = log?.text.orEmpty()
                 if (text.isEmpty()) {
                     Text(
                         text = stringResource(if (running) R.string.background_tasks_no_output_yet else R.string.background_tasks_no_output),
@@ -322,6 +350,12 @@ fun BackgroundTaskLog(
             }
         }
     }
+}
+
+@Composable
+private fun BackgroundTaskUi.statusText(now: Long): String = when (this) {
+    is BackgroundTaskUi.Local -> task.statusText(now)
+    is BackgroundTaskUi.Remote -> statusText()
 }
 
 @Composable
