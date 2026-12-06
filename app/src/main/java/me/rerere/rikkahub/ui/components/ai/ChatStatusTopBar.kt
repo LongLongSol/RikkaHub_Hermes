@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -26,8 +27,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -46,7 +49,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.providers.hermes.HermesProcess
+import me.rerere.ai.provider.providers.hermes.HermesProcessStatus
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesSubagentInfo
 import me.rerere.ai.provider.providers.hermes.HermesTodoItem
@@ -107,6 +113,12 @@ data class ChatRunningSubagent(
     val info: HermesSubagentInfo,
 )
 
+data class ExternalAgentProcess(
+    val process: HermesProcess,
+    val uptimeSeconds: Long?,
+    val sampledAtMillis: Long?,
+)
+
 private val RUNNING_SUBAGENT_STATUSES = setOf("running", "queued", "in_progress", "starting")
 
 /**
@@ -155,11 +167,13 @@ private fun buildStatusTopSlots(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundTaskUi>,
     runningSubagents: List<ChatRunningSubagent>,
+    externalAgents: List<ExternalAgentProcess> = emptyList(),
+    countAllBackgroundTasks: Boolean = false,
 ): List<ChatStatusTopSlot> = listOf(
     buildUsageSlot(metrics),
     buildTodoSlot(todoState),
-    buildBackgroundSlot(backgroundTasks),
-    buildSubagentSlot(runningSubagents),
+    buildBackgroundSlot(backgroundTasks, countAllBackgroundTasks),
+    buildSubagentSlot(runningSubagents, externalAgents),
 )
 
 private fun buildUsageSlot(metrics: HermesSessionMetrics?): ChatStatusTopSlot {
@@ -196,9 +210,9 @@ private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
     )
 }
 
-private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>): ChatStatusTopSlot {
+private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>, countAllTasks: Boolean): ChatStatusTopSlot {
     val runningCount = tasks.count { it.status == BackgroundTaskStatus.RUNNING }
-    val displayCount = if (runningCount > 0) runningCount else tasks.size
+    val displayCount = if (countAllTasks || runningCount == 0) tasks.size else runningCount
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.BACKGROUND,
         label = "后台任务",
@@ -208,13 +222,20 @@ private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>): ChatStatusTopSlo
     )
 }
 
-private fun buildSubagentSlot(subagents: List<ChatRunningSubagent>): ChatStatusTopSlot = ChatStatusTopSlot(
-    panel = ChatStatusPanel.SUBAGENT,
-    label = "子代理",
-    badge = "${subagents.size}",
-    enabled = subagents.isNotEmpty(),
-    tone = if (subagents.isEmpty()) ChatStatusSlotTone.NORMAL else ChatStatusSlotTone.ACTIVE,
-)
+private fun buildSubagentSlot(
+    subagents: List<ChatRunningSubagent>,
+    externalAgents: List<ExternalAgentProcess>,
+): ChatStatusTopSlot {
+    val total = subagents.size + externalAgents.size
+    val running = subagents.isNotEmpty() || externalAgents.any { it.process.status == HermesProcessStatus.RUNNING }
+    return ChatStatusTopSlot(
+        panel = ChatStatusPanel.SUBAGENT,
+        label = "子代理",
+        badge = "$total",
+        enabled = total > 0,
+        tone = if (running) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
+    )
+}
 
 /**
  * 中屏顶部（TopBar 下方）那条常驻状态条。
@@ -230,13 +251,16 @@ fun ChatStatusTopBar(
     onStopBackgroundTask: suspend (BackgroundTaskUi) -> String?,
     onOpenBackgroundTasksSheet: () -> Unit,
     modifier: Modifier = Modifier,
+    externalAgents: List<ExternalAgentProcess> = emptyList(),
 ) {
-    val slots = remember(metrics, todoState, backgroundTasks, runningSubagents) {
+    val slots = remember(metrics, todoState, backgroundTasks, runningSubagents, externalAgents) {
         buildStatusTopSlots(
             metrics = metrics,
             todoState = todoState,
             backgroundTasks = backgroundTasks,
             runningSubagents = runningSubagents,
+            externalAgents = externalAgents,
+            countAllBackgroundTasks = true,
         )
     }
 
@@ -295,6 +319,7 @@ fun ChatStatusTopBar(
                         todoState = todoState,
                         backgroundTasks = backgroundTasks,
                         runningSubagents = runningSubagents,
+                        externalAgents = externalAgents,
                         onStopBackgroundTask = onStopBackgroundTask,
                         onOpenBackgroundTasksSheet = {
                             onExpandedPanelChange(null)
@@ -314,6 +339,7 @@ private fun StatusPanelContent(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundTaskUi>,
     runningSubagents: List<ChatRunningSubagent>,
+    externalAgents: List<ExternalAgentProcess>,
     onStopBackgroundTask: suspend (BackgroundTaskUi) -> String?,
     onOpenBackgroundTasksSheet: () -> Unit,
 ) {
@@ -328,7 +354,7 @@ private fun StatusPanelContent(
             onOpenFullSheet = onOpenBackgroundTasksSheet,
         )
 
-        ChatStatusPanel.SUBAGENT -> StatusSubagentPanelContent(subagents = runningSubagents)
+        ChatStatusPanel.SUBAGENT -> StatusSubagentPanelContent(runningSubagents, externalAgents, onStopBackgroundTask)
     }
 }
 
@@ -597,7 +623,12 @@ private fun StatusBackgroundTasksPanelContent(
 }
 
 @Composable
-private fun StatusSubagentPanelContent(subagents: List<ChatRunningSubagent>) {
+private fun StatusSubagentPanelContent(
+    subagents: List<ChatRunningSubagent>,
+    externalAgents: List<ExternalAgentProcess>,
+    onStopTask: suspend (BackgroundTaskUi) -> String?,
+) {
+    val runningCount = subagents.size + externalAgents.count { it.process.status == HermesProcessStatus.RUNNING }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -621,7 +652,7 @@ private fun StatusSubagentPanelContent(subagents: List<ChatRunningSubagent>) {
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             ) {
                 Text(
-                    text = "运行中 ${subagents.size}",
+                    text = "运行中 $runningCount",
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                 )
@@ -668,6 +699,72 @@ private fun StatusSubagentPanelContent(subagents: List<ChatRunningSubagent>) {
                         )
                     }
                 }
+            }
+        }
+        externalAgents.asReversed().forEach { agent ->
+            key(agent.process.session_id) {
+                ExternalAgentProcessCard(agent, onStopTask)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExternalAgentProcessCard(agent: ExternalAgentProcess, onStopTask: suspend (BackgroundTaskUi) -> String?) {
+    val process = agent.process
+    val task = process.toBackgroundTaskUi()
+    val scopedUptime = process.uptime_seconds?.takeIf { it >= 0 }
+    val sampledUptime = agent.uptimeSeconds
+    val sampledAt = agent.sampledAtMillis
+    val running = process.status == HermesProcessStatus.RUNNING
+    val scope = rememberCoroutineScope()
+    var stopError by remember { mutableStateOf<String?>(null) }
+    val uptime by produceState(scopedUptime ?: sampledUptime, scopedUptime, sampledUptime, sampledAt to running) {
+        value = scopedUptime ?: sampledUptime
+        if (scopedUptime == null && sampledUptime != null && sampledAt != null && running) {
+            while (true) {
+                value = sampledUptime + (SystemClock.elapsedRealtime() - sampledAt) / 1_000L
+                delay(1_000L)
+            }
+        }
+    }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = task.command,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.weight(1f),
+                )
+                if (running) {
+                    IconButton(onClick = { scope.launch { stopError = onStopTask(task) } }) {
+                        Icon(
+                            imageVector = HugeIcons.StopCircle,
+                            contentDescription = "停止外部代理",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = "${task.statusText()} · ${uptime?.let { "$it 秒" } ?: "时长未知"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = task.outputTail?.takeIf { it.isNotBlank() } ?: stringResource(R.string.background_tasks_no_output),
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            stopError?.let { error ->
+                Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

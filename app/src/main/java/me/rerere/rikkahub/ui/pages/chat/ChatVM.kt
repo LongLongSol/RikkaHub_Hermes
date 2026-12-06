@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,8 +15,11 @@ import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,11 +29,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
@@ -63,6 +70,7 @@ import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTaskUi
+import me.rerere.rikkahub.ui.components.ai.ExternalAgentProcess
 import me.rerere.rikkahub.ui.components.ai.toBackgroundTaskUi
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
@@ -71,11 +79,24 @@ import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.UpdateChecker
 import me.rerere.rikkahub.web.ApiException
+import okhttp3.OkHttpClient
+import org.koin.android.ext.android.inject
 import java.util.Locale
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatVM"
 private const val DRAFT_SAVE_DEBOUNCE_MS = 300L
+private const val AGENT_LOOKUP_RETRY_MS = 30_000L
+
+// Match the executable, optionally after exec. Names in arguments don't identify the process.
+private val EXTERNAL_AGENT_COMMAND = Regex(
+    """^\s*(?:exec[ \t]+)?(?:[-\w./~+]+/)?(?:codex|agy|antigravity|claude)(?=[ \t\r\n]|$)""",
+)
+
+internal data class HermesChatProcesses(
+    val backgroundTasks: List<BackgroundTaskUi> = emptyList(),
+    val externalAgents: List<ExternalAgentProcess> = emptyList(),
+)
 
 class ChatVM(
     id: String,
@@ -342,16 +363,65 @@ class ChatVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val hermesBackgroundTasks: StateFlow<List<BackgroundTaskUi>> = combine(
-        hermesConnectionState,
-        hermesSessionHub.observeProcesses(_conversationId),
-    ) { connection, processes ->
-        if (connection == HermesConnectionState.CONNECTED) {
-            processes.map { it.toBackgroundTaskUi() }
-        } else {
-            emptyList()
+    private val hermesProcessClient by context.inject<OkHttpClient>()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal val hermesChatProcesses: StateFlow<HermesChatProcesses> = hermesTarget.flatMapLatest { target ->
+        hermesConnectionState.flatMapLatest connectionFlow@{ connection ->
+            if (target == null || connection != HermesConnectionState.CONNECTED) {
+                return@connectionFlow flowOf(HermesChatProcesses())
+            }
+            val ownedProcesses = hermesSessionHub.observeProcesses(_conversationId)
+            val agentUptimes: Flow<Map<String, Pair<Long, Long>?>> = ownedProcesses.map { processes ->
+                processes.filter { EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command) }
+                    .associate { it.session_id to it.status }
+            }.distinctUntilChanged().transformLatest { candidates ->
+                if (candidates.isEmpty()) {
+                    emit(emptyMap())
+                    return@transformLatest
+                }
+                while (true) {
+                    val binding = hermesSessionHub.registry.getByConversationId(_conversationId)
+                        ?.takeIf { it.providerId == target.provider.id.toString() && it.profileKey == target.profileKey }
+                    val uptimes = try {
+                        HermesGateway.listSessionAgentUptimes(
+                            context = context,
+                            provider = target.provider,
+                            client = hermesProcessClient,
+                            profile = target.profileName,
+                            storedSessionId = binding?.serverSessionId,
+                            ownedIds = candidates.keys,
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to list Hermes agents for $_conversationId", e)
+                        emptyMap()
+                    }
+                    val sampledAt = SystemClock.elapsedRealtime()
+                    emit(uptimes.mapValues { (_, seconds) -> seconds?.let { it to sampledAt } })
+                    if (uptimes.keys == candidates.keys) return@transformLatest
+                    delay(AGENT_LOOKUP_RETRY_MS)
+                }
+            }.onStart { emit(emptyMap()) }
+
+            combine(ownedProcesses, agentUptimes) { processes, uptimes ->
+                val uniqueProcesses = processes.distinctBy { it.session_id }
+                val agents = uniqueProcesses.filter {
+                    it.session_id in uptimes && EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command)
+                }
+                val agentIds = agents.mapTo(HashSet()) { it.session_id }
+                HermesChatProcesses(
+                    backgroundTasks = uniqueProcesses.filterNot { it.session_id in agentIds }
+                        .map { it.toBackgroundTaskUi() },
+                    externalAgents = agents.map { process ->
+                        val sample = uptimes[process.session_id]
+                        ExternalAgentProcess(process, sample?.first, sample?.second)
+                    },
+                )
+            }
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), HermesChatProcesses())
 
     suspend fun stopBackgroundTask(task: BackgroundTaskUi): String? {
         if (task is BackgroundTaskUi.Remote) {

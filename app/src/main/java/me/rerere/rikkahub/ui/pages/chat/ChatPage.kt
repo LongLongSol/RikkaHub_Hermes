@@ -339,10 +339,21 @@ private fun ChatPageContent(
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
     var expandedStatusPanel by remember(vm, isHermes) { mutableStateOf<ChatStatusPanel?>(null) }
+    val hermesProcesses = key(vm, isHermes) {
+        if (isHermes) {
+            val processes by vm.hermesChatProcesses.collectAsStateWithLifecycle()
+            processes
+        } else {
+            null
+        }
+    }
     val backgroundTasks = key(vm, isHermes) {
-        val source = if (isHermes) vm.hermesBackgroundTasks else vm.localBackgroundTasks
-        val tasks by source.collectAsStateWithLifecycle()
-        tasks
+        if (hermesProcesses != null) {
+            hermesProcesses.backgroundTasks
+        } else {
+            val tasks by vm.localBackgroundTasks.collectAsStateWithLifecycle()
+            tasks
+        }
     }
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
@@ -486,6 +497,7 @@ private fun ChatPageContent(
                             todoState = hermesTodoState,
                             backgroundTasks = backgroundTasks,
                             runningSubagents = runningSubagents,
+                            externalAgents = hermesProcesses?.externalAgents.orEmpty(),
                             expandedPanel = expandedStatusPanel,
                             onExpandedPanelChange = { expandedStatusPanel = it },
                             onStopBackgroundTask = vm::stopBackgroundTask,

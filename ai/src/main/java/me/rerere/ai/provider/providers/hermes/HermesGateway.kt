@@ -255,6 +255,69 @@ class HermesGateway internal constructor(
     }
 
     companion object {
+        /** Only return process IDs already verified by the chat's process.list, with elapsed seconds when available. */
+        suspend fun listSessionAgentUptimes(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String?,
+            storedSessionId: String?,
+            ownedIds: Set<String>,
+        ): Map<String, Long?> {
+            if (ownedIds.isEmpty()) return emptyMap()
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                return withTimeoutOrNull(PROCESS_LIST_TIMEOUT_MS) {
+                    val wire = socket.connect()
+                    try {
+                        val result = wire.rpc("agents.list", buildJsonObject {
+                            profile?.let { put("profile", it) }
+                        })
+                        agentUptimes(result, ownedIds) { row -> (row["uptime"] as? JsonPrimitive)?.longOrNull }
+                    } catch (e: HermesRpcException) {
+                        // The shared gateway does not route the registry-wide legacy method.
+                        if (e.code != -32601L || !wire.sessionAuthority || storedSessionId == null) throw e
+                        val result = wire.rpc("process.list", buildJsonObject {
+                            put("session_id", storedSessionId)
+                            profile?.let { put("profile", it) }
+                        })
+                        val now = System.currentTimeMillis() / 1_000.0
+                        agentUptimes(result, ownedIds) { row ->
+                            val started = (row["started_epoch"] as? JsonPrimitive)?.doubleOrNull
+                            val ended = when (row.string("status")) {
+                                "running" -> now
+                                "exited" -> (row["exited_at"] as? JsonPrimitive)?.doubleOrNull
+                                else -> null
+                            }
+                            if (started != null && ended != null && ended >= started) (ended - started).toLong() else null
+                        }
+                    }
+                } ?: throw IOException("Hermes 外部代理列表请求超时")
+            } finally {
+                socket.close()
+            }
+        }
+
+        private fun agentUptimes(
+            result: JsonObject,
+            ownedIds: Set<String>,
+            uptime: (JsonObject) -> Long?,
+        ): Map<String, Long?> {
+            val processes = result["processes"] as? JsonArray
+                ?: throw IOException("Hermes 外部代理响应缺少 processes 数组")
+            return buildMap {
+                for (row in processes.filterIsInstance<JsonObject>()) {
+                    val id = (row["session_id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    if (id != null && id in ownedIds) put(id, uptime(row)?.takeIf { it >= 0 })
+                }
+            }
+        }
+
         /** A bare @ can discover legacy gateway hints before a draft has a session. */
         suspend fun draftReferenceHints(
             context: Context,
