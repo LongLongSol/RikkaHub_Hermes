@@ -113,4 +113,51 @@ class SideQuestionIndexTest {
         // 未知会话是空操作
         assertNull(index.updateSnippet("nope", "x"))
     }
+
+    @Test
+    fun `左屏列表过滤 侧问不进所有对话 提升后才进`() {
+        val index = index()
+        index.add(entry("s1", "c1", ordinal = 1))
+        index.add(entry("s2", "c2", ordinal = 2))
+
+        val excluded = SideQuestionListFilter.excludedConversationIds(index.all.value)
+        assertEquals(setOf("c1", "c2"), excluded)
+        // 侧问会话被滤掉；普通主对话照常显示
+        assertFalse(SideQuestionListFilter.isVisibleInConversationList("c1", excluded))
+        assertFalse(SideQuestionListFilter.isVisibleInConversationList("c2", excluded))
+        assertTrue(SideQuestionListFilter.isVisibleInConversationList("parent-1", excluded))
+
+        // 提升为主问 = 从索引摘掉 → 下一次发射的过滤集合里没它了，左屏立刻可见
+        index.remove("s2")
+        val afterPromote = SideQuestionListFilter.excludedConversationIds(index.all.value)
+        assertEquals(setOf("c1"), afterPromote)
+        assertTrue(SideQuestionListFilter.isVisibleInConversationList("c2", afterPromote))
+        assertFalse(SideQuestionListFilter.isVisibleInConversationList("c1", afterPromote))
+    }
+
+    @Test
+    fun `侧问会话本身不再有侧问列表 也认得出自己是侧问`() {
+        val index = index()
+        index.add(entry("s1", "c1", ordinal = 1))
+        // 归属隔离：主对话 parent-1 有 1 条，另一个主对话 parent-2 为空
+        assertEquals(1, index.of("parent-1").size)
+        assertTrue(index.of("parent-2").isEmpty())
+        // 套娃禁止：c1 自己就是侧问，另一个普通会话不是
+        assertTrue(index.isSideQuestion("c1"))
+        assertFalse(index.isSideQuestion("parent-1"))
+        assertFalse(index.isSideQuestion("c-unknown"))
+        // 侧问作为「主对话」时没有任何下挂侧问
+        assertTrue(index.of("c1").isEmpty())
+    }
+
+    @Test
+    fun `序号按主对话隔离 搜索只在本主对话内命中`() {
+        val index = index()
+        index.add(entry("s1", "c1", parent = "parent-1", ordinal = 1, title = "构建脚本"))
+        index.add(entry("s2", "c2", parent = "parent-2", ordinal = 1, title = "构建脚本"))
+        // A/B 两个主对话各看各的列表
+        assertEquals(listOf("s1"), index.of("parent-1").map { it.serverSessionId })
+        assertEquals(listOf("s2"), index.of("parent-2").map { it.serverSessionId })
+        assertEquals("侧问 #2", index.defaultTitle("parent-1"))
+    }
 }

@@ -69,10 +69,12 @@ import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationD
 internal fun RightBrowserScreen(
     conversation: Conversation,
     isHermes: Boolean,
+    isSideQuestion: Boolean,
     sideQuestions: List<HermesSideQuestion>,
     sideQuestionBusy: Boolean,
     sideQuestionError: String?,
     onCreateSideQuestion: () -> Unit,
+    onPromoteSideQuestion: (HermesSideQuestion) -> Unit,
     onOpenSideQuestion: (HermesSideQuestion) -> Unit,
     onRenameSideQuestion: (HermesSideQuestion, String) -> Unit,
     onDismissSideQuestionError: () -> Unit,
@@ -169,12 +171,14 @@ internal fun RightBrowserScreen(
                     RightBrowserDestination.BTW -> {
                         RightBrowserBtwSection(
                             isHermes = isHermes,
+                            isSideQuestion = isSideQuestion,
                             sideQuestions = sideQuestions,
                             busy = sideQuestionBusy,
                             error = sideQuestionError,
                             onCreate = onCreateSideQuestion,
                             onOpen = onOpenSideQuestion,
                             onRename = onRenameSideQuestion,
+                            onPromote = onPromoteSideQuestion,
                             onDismissError = onDismissSideQuestionError,
                             modifier = Modifier.fillMaxSize(),
                         )

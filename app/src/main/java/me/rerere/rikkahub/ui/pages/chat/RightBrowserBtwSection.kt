@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -55,12 +56,14 @@ import java.time.format.DateTimeFormatter
 @Composable
 internal fun RightBrowserBtwSection(
     isHermes: Boolean,
+    isSideQuestion: Boolean,
     sideQuestions: List<HermesSideQuestion>,
     busy: Boolean,
     error: String?,
     onCreate: () -> Unit,
     onOpen: (HermesSideQuestion) -> Unit,
     onRename: (HermesSideQuestion, String) -> Unit,
+    onPromote: (HermesSideQuestion) -> Unit,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -79,34 +82,41 @@ internal fun RightBrowserBtwSection(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "侧问 · 开的时候冻结主对话快照，之后互不追踪",
+                text = if (isSideQuestion) {
+                    "这条会话本身就是侧问，不能再往下开；要平等成一条主对话就把它提升为主问"
+                } else {
+                    "侧问 · 开的时候冻结主对话快照，之后互不追踪"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(
-                onClick = onCreate,
-                enabled = isHermes && !busy,
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                    )
-                } else {
-                    Icon(
-                        imageVector = HugeIcons.Add01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+            // 侧问里没有「新建侧问」入口（禁止套娃）。
+            if (!isSideQuestion) {
+                TextButton(
+                    onClick = onCreate,
+                    enabled = isHermes && !busy,
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = HugeIcons.Add01,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Text(
+                        text = "新建侧问",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(start = 4.dp),
                     )
                 }
-                Text(
-                    text = "新建侧问",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(start = 4.dp),
-                )
             }
         }
 
@@ -186,6 +196,7 @@ internal fun RightBrowserBtwSection(
                         entry = entry,
                         onOpen = { onOpen(entry) },
                         onRename = { renaming = entry },
+                        onPromote = { onPromote(entry) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 }
@@ -210,6 +221,7 @@ private fun SideQuestionRow(
     entry: HermesSideQuestion,
     onOpen: () -> Unit,
     onRename: () -> Unit,
+    onPromote: () -> Unit,
 ) {
     Surface(
         onClick = onOpen,
@@ -250,6 +262,13 @@ private fun SideQuestionRow(
                     modifier = Modifier.size(16.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            TextButton(
+                onClick = onPromote,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.heightIn(min = 32.dp),
+            ) {
+                Text("提升", style = MaterialTheme.typography.labelSmall, maxLines = 1)
             }
         }
     }

@@ -319,6 +319,7 @@ private fun ChatPageContent(
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
     val hermesBtwEntries by vm.hermesBtwEntries.collectAsStateWithLifecycle()
     val hermesSideQuestions by vm.hermesSideQuestions.collectAsStateWithLifecycle()
+    val isSideQuestion by vm.isSideQuestion.collectAsStateWithLifecycle()
 
     // 新建侧问成功后直接进入它：这条分支会话已经带着冻结的主对话快照，用户从第一句侧问开始。
     LaunchedEffect(vm.openedSideQuestionConversationId) {
@@ -720,10 +721,12 @@ private fun ChatPageContent(
                     RightBrowserScreen(
                         conversation = conversation,
                         isHermes = isHermes,
+                        isSideQuestion = isSideQuestion,
                         sideQuestions = hermesSideQuestions,
                         sideQuestionBusy = vm.sideQuestionBusy,
                         sideQuestionError = vm.sideQuestionError,
                         onCreateSideQuestion = vm::createHermesSideQuestion,
+                        onPromoteSideQuestion = vm::promoteHermesSideQuestion,
                         onOpenSideQuestion = { entry ->
                             // 侧问是独立会话：推进导航栈而不是替换，返回键能回到原主对话。
                             navController.navigate(

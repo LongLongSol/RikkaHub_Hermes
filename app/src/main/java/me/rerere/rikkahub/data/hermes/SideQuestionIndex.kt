@@ -68,6 +68,20 @@ private class SharedPrefsSideQuestionStorage(
 }
 
 /**
+ * 左屏「所有对话」的可见性规则（纯函数，便于单测）。
+ *
+ * 侧问在服务端就是普通会话，左屏的分页流会把它一起捞出来；只有从 [SideQuestionIndex] 里
+ * 摘掉（= 提升为主问）之后才允许进左屏。
+ */
+internal object SideQuestionListFilter {
+    fun excludedConversationIds(entries: Collection<HermesSideQuestion>): Set<String> =
+        entries.mapTo(HashSet()) { it.conversationId }
+
+    fun isVisibleInConversationList(conversationId: String, excluded: Set<String>): Boolean =
+        conversationId.isNotEmpty() && conversationId !in excluded
+}
+
+/**
  * 侧问索引：本机权威的「哪个会话是哪个主对话的侧问」。
  *
  * 为什么需要它：侧问在服务端就是一个普通会话，左屏会话列表（Room 分页）会把它当成普通对话一起显示。
@@ -102,7 +116,11 @@ class SideQuestionIndex internal constructor(
     }
 
     /** 左屏要排除的会话 ID 集合。 */
-    fun conversationIds(): Set<String> = byServerSessionId.values.map { it.conversationId }.toSet()
+    fun conversationIds(): Set<String> = SideQuestionListFilter.excludedConversationIds(byServerSessionId.values)
+
+    /** 该会话是不是某个主对话的侧问（用于禁止侧问套侧问、隐藏「新建侧问」入口）。 */
+    fun isSideQuestion(conversationId: String): Boolean =
+        byServerSessionId.values.any { it.conversationId == conversationId }
 
     fun of(parentConversationId: String): List<HermesSideQuestion> =
         byServerSessionId.values

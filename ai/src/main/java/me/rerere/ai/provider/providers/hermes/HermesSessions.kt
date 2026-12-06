@@ -507,17 +507,36 @@ class HermesSessions(
      * （`session.mutate operation=branch` 不传 `through_message_id` 即整条复制），
      * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。
      * 返回新会话的服务端 ID。
+     *
+     * `branch` 属服务端强制要求 `expected_generation` 的操作
+     * （`persistence/sqlite/authority/_mutation.py` 对 branch 缺 generation 直接 `invalid_params`），
+     * 所以先 `session.resume` 读回该会话的栅栏值（`revision` / `execution_generation`，即
+     * `CanonicalSessionHandle`），再把它们随 mutate 一起送上；中途被别人推进时走
+     * [mutate] 里已有的 `revision_conflict` / `stale_generation` 重试。
      */
     suspend fun branch(
         parentId: String,
         title: String,
         profile: String? = null,
     ): String {
+        val wire = socket.connect()
+        val handle = wire.rpc("session.resume", buildJsonObject {
+            put("session_id", parentId)
+            put("omit_messages", true)
+            put("defer_history", true)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        })
+        val revision = (handle["revision"] as? JsonPrimitive)?.intOrNull
+            ?: throw IOException("Hermes 未返回会话 revision，无法分支")
+        val generation = (handle["execution_generation"] as? JsonPrimitive)?.intOrNull
+            ?: throw IOException("Hermes 未返回 execution_generation，无法分支")
         val result = mutate(
             id = parentId,
             operation = "branch",
             payload = buildJsonObject { put("title", title) },
             profile = profile,
+            expectedRevision = revision,
+            expectedGeneration = generation,
         )
         return result.string("branched_session_id")
             ?: throw IOException("Hermes 响应缺少分支会话 ID")

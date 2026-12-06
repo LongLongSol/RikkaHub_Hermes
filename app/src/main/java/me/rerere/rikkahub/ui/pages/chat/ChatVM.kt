@@ -16,6 +16,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -125,6 +126,13 @@ class ChatVM(
         hermesSessionHub.sideQuestions.all
             .map { list -> list.filter { it.parentConversationId == _conversationId.toString() } }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** 当前这条会话本身是不是某个主对话的侧问：是的话禁止再开侧问（不允许套娃）。 */
+    val isSideQuestion: StateFlow<Boolean> =
+        hermesSessionHub.sideQuestions.all
+            .map { list -> list.any { it.conversationId == _conversationId.toString() } }
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     val hermesError: StateFlow<Throwable?> =
         hermesSessionHub.observeError(_conversationId)
@@ -587,6 +595,10 @@ class ChatVM(
     /** 新建侧问：服务端在**此刻**对主对话做分支快照，返回属于它自己的独立会话。 */
     fun createHermesSideQuestion() {
         if (sideQuestionBusy) return
+        if (isSideQuestion.value) {
+            sideQuestionError = "侧问里不能再开侧问，先把它提升为主问"
+            return
+        }
         val target = hermesTarget.value
         if (target == null) {
             sideQuestionError = "当前对话未连接 Hermes"
@@ -617,6 +629,19 @@ class ChatVM(
                     sideQuestionError = e.message?.takeIf { it.isNotBlank() } ?: "重命名侧问失败"
                 }
         }
+    }
+
+    /**
+     * 把侧问提升为普通主问：从侧问索引摘掉（左屏立刻把它当平等会话显示）。
+     * 会话本身不动，历史、标题都保留。
+     */
+    fun promoteHermesSideQuestion(entry: HermesSideQuestion) {
+        val promoted = hermesSessionHub.promoteSideQuestion(entry)
+        if (!promoted) {
+            sideQuestionError = "这条侧问已经不在侧问列表里"
+            return
+        }
+        sideQuestionError = null
     }
 
     fun toggleMessageFavorite(node: MessageNode) {

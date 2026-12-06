@@ -29,6 +29,7 @@ import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.SideQuestionListFilter
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
@@ -78,12 +79,29 @@ class ChatDrawerVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    // 侧问会话 ID 集合：随索引实时变化（新建/提升/删除都立即生效），左屏据此过滤。
+    private val sideQuestionConversationIds: Flow<Set<String>> =
+        hermesSessionHub.sideQuestions.all
+            .map { entries -> SideQuestionListFilter.excludedConversationIds(entries) }
+            .distinctUntilChanged()
+
+    private data class ConversationListQuery(
+        val assistantId: Uuid,
+        val folderId: Uuid?,
+        val sortOrder: ConversationSortOrder,
+        val sideQuestionIds: Set<String>,
+    )
+
     val conversations: Flow<PagingData<ConversationListItem>> =
-        combine(assistantIdFlow, _selectedFolderId, sortOrderFlow) { assistantId, folderId, sortOrder ->
-            Triple(assistantId, folderId, sortOrder)
+        combine(
+            assistantIdFlow,
+            _selectedFolderId,
+            sortOrderFlow,
+            sideQuestionConversationIds,
+        ) { assistantId, folderId, sortOrder, sideQuestionIds ->
+            ConversationListQuery(assistantId, folderId, sortOrder, sideQuestionIds)
         }
-            .flatMapLatest { (assistantId, folderId, sortOrder) ->
-                val sideQuestionIds = hermesSessionHub.sideQuestions.conversationIds()
+            .flatMapLatest { (assistantId, folderId, sortOrder, sideQuestionIds) ->
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
@@ -92,7 +110,12 @@ class ChatDrawerVM(
                 paging.map { pagingData ->
                     pagingData
                         // 侧问是主对话的分支，只在右屏「侧问」分区里出现，不污染左屏会话列表。
-                        .filter { conversation -> conversation.id.toString() !in sideQuestionIds }
+                        .filter { conversation ->
+                            SideQuestionListFilter.isVisibleInConversationList(
+                                conversation.id.toString(),
+                                sideQuestionIds,
+                            )
+                        }
                         .map { ConversationListItem.Item(it) }
                         .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
                             when {

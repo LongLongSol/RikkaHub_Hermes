@@ -528,6 +528,20 @@ class HermesSessionHub(
     fun sideQuestionsOf(conversationId: Uuid): List<HermesSideQuestion> =
         sideQuestions.of(conversationId.toString())
 
+    /** 这条会话本身是不是某个主对话的侧问（侧问里不允许再开侧问）。 */
+    fun sideQuestionFor(conversationId: Uuid): HermesSideQuestion? =
+        sideQuestions.byConversationId(conversationId.toString())
+
+    /**
+     * 把侧问提升为普通主问：只从侧问索引里摘掉，会话本身（服务端分支 + 本机绑定）原样留着。
+     * 左屏分页流按索引实时过滤，摘掉后它立刻作为一条平等会话出现在「所有对话」里。
+     */
+    fun promoteSideQuestion(entry: HermesSideQuestion): Boolean {
+        if (sideQuestions.byServerId(entry.serverSessionId) == null) return false
+        sideQuestions.remove(entry.serverSessionId)
+        return true
+    }
+
     /**
      * 新建侧问。
      *
@@ -540,13 +554,19 @@ class HermesSessionHub(
         conversationId: Uuid,
         target: HermesTarget,
     ): HermesSideQuestion {
+        if (sideQuestions.isSideQuestion(conversationId.toString())) {
+            throw IOException("侧问里不能再开侧问，先把它提升为主问")
+        }
         val binding = registry.getByConversationId(conversationId)
             ?: throw IOException("当前对话还没有 Hermes 会话，先发一条消息再开侧问")
         val parent = conversationRepo.getConversationById(conversationId)
         val ordinal = sideQuestions.nextOrdinal(conversationId.toString())
         val title = "侧问 #$ordinal"
-        val childServerId = sessionsFor(target.provider)
-            .branch(binding.serverSessionId, title, profile = target.profileName)
+        val childServerId = try {
+            sessionsFor(target.provider).branch(binding.serverSessionId, title, profile = target.profileName)
+        } catch (e: HermesRpcException) {
+            throw IOException(branchRefusalMessage(e.reason), e)
+        }
         val childConversationId = registry.resolveOrRegisterSynced(
             providerId = target.provider.id,
             profileKey = target.profileKey,
@@ -573,6 +593,19 @@ class HermesSessionHub(
                 createdAtMillis = System.currentTimeMillis(),
             ),
         )
+    }
+
+    /**
+     * 把服务端对 `session.mutate operation=branch` 的拒绝原因翻成人话。
+     * 服务端的 `require_idle`（主对话正在跑）与权限/参数拒绝各有自己的 reason。
+     */
+    private fun branchRefusalMessage(reason: String?): String = when (reason) {
+        "session_busy", "busy", "turn_running" -> "主对话正在运行，等这一轮结束再开侧问"
+        "runtime_coordination_required" -> "主对话还没有可分支的运行时策略，先发一条消息"
+        "permission_denied" -> "服务端不允许这个账号创建分支会话"
+        "not_found" -> "服务端找不到主对话，先在 App 里重新同步一次"
+        "invalid_params" -> "服务端拒绝分支参数（栅栏值不匹配），重试一次"
+        else -> reason?.takeIf { it.isNotBlank() }?.let { "新建侧问失败：$it" } ?: "新建侧问失败"
     }
 
     /** 重命名侧问：服务端标题（canonical `session.mutate operation=rename`）+ 本地列表标题。 */
