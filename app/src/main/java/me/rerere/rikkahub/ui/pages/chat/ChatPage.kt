@@ -463,6 +463,8 @@ private fun ChatPageContent(
                             metrics = hermesSessionMetrics,
                             todoState = hermesTodoState,
                             onRetryConnect = vm::retryHermesConnect,
+                            onOpenUsage = { expandedStatusPanel = ChatStatusPanel.USAGE },
+                            onOpenTodo = { expandedStatusPanel = ChatStatusPanel.TODO },
                         )
                     }
                 }

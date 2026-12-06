@@ -1,49 +1,37 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
-import me.rerere.ai.provider.providers.hermes.HermesTodoItem
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
-import me.rerere.ai.provider.providers.hermes.HermesTodoStatus
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.DashboardSpeed02
-import me.rerere.hugeicons.stroke.Hourglass
-import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.ui.components.DotLoading
 
 internal fun shortHermesModelName(raw: String?): String? {
@@ -85,8 +73,58 @@ internal fun resolveEffectiveRpcProfile(
 }
 
 /**
- * 嵌入官方聊天页顶部 `Scaffold.topBar` 下方的 Hermes 连接状态条。
- * 用量与任务清单已合并到底部图标栏（[ChatStatusIconBar]）。
+ * 顶部常驻会话摘要条的纯数据部分：连接状态、上下文用量、待办进度。
+ * 与 UI 分离，便于单测覆盖取值规则。
+ */
+internal data class HermesSessionStripSummary(
+    val statusLabel: String,
+    val isConnected: Boolean,
+    val isConnecting: Boolean,
+    val isDisconnected: Boolean,
+    val usageLabel: String?,
+    val usagePercent: Int?,
+    val todoLabel: String?,
+)
+
+internal fun buildHermesSessionStripSummary(
+    connectionState: HermesConnectionState,
+    metrics: HermesSessionMetrics?,
+    todoState: HermesTodoState?,
+): HermesSessionStripSummary {
+    val statusLabel = when (connectionState) {
+        HermesConnectionState.CONNECTED -> "已连接"
+        HermesConnectionState.CONNECTING -> "连接中"
+        HermesConnectionState.RECONNECTING -> "重连中"
+        HermesConnectionState.DISCONNECTED -> "已断开"
+        HermesConnectionState.IDLE -> "未连接"
+    }
+    val percent = metrics?.effectiveContextPercent
+    val usageLabel = when {
+        percent != null -> "$percent%"
+        metrics != null -> metrics.totalTokens?.takeIf { it > 0L }?.let { HermesSessionMetrics.formatTokens(it) }
+        else -> null
+    }
+    val todoLabel = todoState
+        ?.takeIf { it.items.isNotEmpty() }
+        ?.let { "${it.completedCount}/${it.items.size}" }
+    return HermesSessionStripSummary(
+        statusLabel = statusLabel,
+        isConnected = connectionState == HermesConnectionState.CONNECTED,
+        isConnecting = connectionState == HermesConnectionState.CONNECTING ||
+            connectionState == HermesConnectionState.RECONNECTING,
+        isDisconnected = connectionState == HermesConnectionState.DISCONNECTED,
+        usageLabel = usageLabel,
+        usagePercent = percent,
+        todoLabel = todoLabel,
+    )
+}
+
+/**
+ * 中屏顶部（`Scaffold.topBar` 内、TopBar 下方）常驻的 Hermes 会话摘要条。
+ *
+ * 连接正常时也一直显示，只有状态点颜色变化；断线时整条变红并给出重连入口。
+ * 只放三样摘要：连接状态点、上下文用量百分比、待办进度。详细面板仍在底部图标栏
+ * （[ChatStatusIconBar]），点顶部摘要会把对应面板在底部展开。
  */
 @Composable
 fun HermesSessionHeaderStrips(
@@ -94,350 +132,148 @@ fun HermesSessionHeaderStrips(
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
     onRetryConnect: () -> Unit,
+    onOpenUsage: () -> Unit,
+    onOpenTodo: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        HermesConnectionStatusStrip(
-            state = connectionState,
-            onRetry = onRetryConnect,
+    val summary = remember(connectionState, metrics, todoState) {
+        buildHermesSessionStripSummary(
+            connectionState = connectionState,
+            metrics = metrics,
+            todoState = todoState,
         )
     }
-}
-
-@Composable
-fun HermesConnectionStatusStrip(
-    state: HermesConnectionState,
-    onRetry: () -> Unit,
-) {
-    val visible = state == HermesConnectionState.CONNECTING ||
-        state == HermesConnectionState.RECONNECTING ||
-        state == HermesConnectionState.DISCONNECTED
-    AnimatedVisibility(visible = visible) {
-        val isError = state == HermesConnectionState.DISCONNECTED
-        val text = when (state) {
-            HermesConnectionState.CONNECTING -> "正在连接 Hermes 网关…"
-            HermesConnectionState.RECONNECTING -> "连接已断开，正在自动重连…"
-            HermesConnectionState.DISCONNECTED -> "与 Hermes 网关断开连接"
-            else -> ""
-        }
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = if (isError) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                MaterialTheme.colorScheme.secondaryContainer
-            },
-            contentColor = if (isError) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSecondaryContainer
-            },
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (!isError) {
-                    DotLoading(size = 8.dp)
-                }
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (isError) {
-                    TextButton(onClick = onRetry) { Text("重连") }
-                }
-            }
-        }
+    val pct = summary.usagePercent
+    val statusColor = when {
+        summary.isDisconnected -> MaterialTheme.colorScheme.error
+        summary.isConnecting -> MaterialTheme.colorScheme.tertiary
+        summary.isConnected -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.outline
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun HermesSessionUsageBar(
-    metrics: HermesSessionMetrics?,
-    modifier: Modifier = Modifier,
-) {
-    if (metrics == null || !metrics.hasAnyInfo) return
-    var expanded by remember { mutableStateOf(false) }
-    val modelLabel = remember(metrics.model) { shortHermesModelName(metrics.model) }
-    val summary = remember(metrics) { formatHermesUsageSummary(metrics) }
-    val pct = metrics.effectiveContextPercent
-    val pctColor = when {
+    val usageColor = when {
         pct == null -> MaterialTheme.colorScheme.primary
         pct >= 90 -> MaterialTheme.colorScheme.error
         pct >= 75 -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
+    val chipContainer = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.9f)
 
-    Surface(
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            .heightIn(min = 24.dp)
+            .padding(start = 12.dp, end = 12.dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        HermesSessionStripChip(
+            containerColor = if (summary.isDisconnected) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                chipContainer
+            },
+            contentColor = if (summary.isDisconnected) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            onClick = if (summary.isDisconnected) onRetryConnect else null,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            if (summary.isConnecting) {
+                DotLoading(size = 7.dp)
+            } else {
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(statusColor),
+                )
+            }
+            Text(
+                text = summary.statusLabel,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (summary.isDisconnected) {
+                Text(
+                    text = "重连",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        summary.usageLabel?.let { label ->
+            HermesSessionStripChip(
+                containerColor = chipContainer,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                onClick = onOpenUsage,
             ) {
                 Icon(
                     imageVector = HugeIcons.DashboardSpeed02,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp),
-                    tint = pctColor,
+                    contentDescription = "上下文用量",
+                    modifier = Modifier.size(12.dp),
+                    tint = usageColor,
                 )
                 Text(
-                    text = listOfNotNull(modelLabel, summary).joinToString(" · ").ifBlank { "会话用量" },
+                    text = label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
+                    color = usageColor,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                if (pct != null) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = pctColor.copy(alpha = 0.14f),
-                        contentColor = pctColor,
-                    ) {
-                        Text(
-                            text = "$pct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = if (expanded) "收起会话用量" else "展开会话用量",
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            if (pct != null) {
-                LinearProgressIndicator(
-                    progress = { (pct / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = pctColor,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                )
-            }
-
-            if (expanded) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    metrics.model?.takeIf { it.isNotBlank() }?.let {
-                        UsageMetricPill("模型", it)
-                    }
-                    metrics.profileName?.takeIf { it.isNotBlank() }?.let {
-                        UsageMetricPill("Profile", it)
-                    }
-                    metrics.inputTokens?.let {
-                        UsageMetricPill("输入", HermesSessionMetrics.formatTokens(it))
-                    }
-                    metrics.outputTokens?.let {
-                        UsageMetricPill("输出", HermesSessionMetrics.formatTokens(it))
-                    }
-                    metrics.reasoningTokens?.takeIf { it > 0L }?.let {
-                        UsageMetricPill("推理", HermesSessionMetrics.formatTokens(it))
-                    }
-                    metrics.cacheHitPct?.let {
-                        UsageMetricPill("缓存命中", "$it%")
-                    }
-                    metrics.apiCalls?.takeIf { it > 0 }?.let {
-                        UsageMetricPill("调用", "${it} 次")
-                    }
-                    metrics.costUsd?.takeIf { it > 0.0 }?.let {
-                        UsageMetricPill("费用", HermesSessionMetrics.formatCost(it))
-                    }
-                    metrics.cwd?.takeIf { it.isNotBlank() }?.let { cwd ->
-                        val label = listOfNotNull(
-                            cwd.substringAfterLast('/').ifBlank { cwd },
-                            metrics.branch?.takeIf { it.isNotBlank() },
-                        ).joinToString(" @ ")
-                        UsageMetricPill("工作区", label)
-                    }
-                }
             }
         }
-    }
-}
 
-@Composable
-private fun UsageMetricPill(label: String, value: String) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    ) {
-        Text(
-            text = "$label：$value",
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-        )
-    }
-}
-
-@Composable
-fun HermesTodoCard(
-    todoState: HermesTodoState?,
-    modifier: Modifier = Modifier,
-) {
-    if (todoState == null || todoState.isEmpty) return
-    var expanded by remember(todoState.items.size <= 5) { mutableStateOf(todoState.items.size <= 5) }
-
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { expanded = !expanded }
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        summary.todoLabel?.let { label ->
+            HermesSessionStripChip(
+                containerColor = chipContainer,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                onClick = onOpenTodo,
             ) {
                 Icon(
                     imageVector = HugeIcons.CheckList,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "任务清单",
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                )
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                ) {
-                    Text(
-                        text = "${todoState.completedCount}/${todoState.items.size}",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-                if (!expanded) {
-                    val activeText = todoState.activeItem?.content
-                    if (!activeText.isNullOrBlank()) {
-                        Text(
-                            text = activeText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        Box(Modifier.weight(1f))
-                    }
-                } else {
-                    Box(Modifier.weight(1f))
-                }
-                Icon(
-                    imageVector = if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                    contentDescription = if (expanded) "收起任务清单" else "展开任务清单",
-                    modifier = Modifier.size(16.dp),
+                    contentDescription = "待办进度",
+                    modifier = Modifier.size(12.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-
-            if (expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    todoState.items.forEach { item ->
-                        HermesTodoRow(item)
-                    }
-                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                )
             }
         }
+
+        Spacer(Modifier.weight(1f))
     }
 }
 
 @Composable
-private fun HermesTodoRow(item: HermesTodoItem) {
-    val startPad = if (!item.parent.isNullOrBlank()) 18.dp else 2.dp
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = startPad, top = 2.dp, bottom = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+private fun HermesSessionStripChip(
+    containerColor: Color,
+    contentColor: Color,
+    onClick: (() -> Unit)? = null,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    Surface(
+        modifier = if (onClick != null) {
+            Modifier
+                .clip(shape)
+                .clickable(onClick = onClick)
+        } else {
+            Modifier
+        },
+        shape = shape,
+        color = containerColor,
+        contentColor = contentColor,
     ) {
-        when (item.status) {
-            HermesTodoStatus.COMPLETED -> Icon(
-                imageVector = HugeIcons.Tick01,
-                contentDescription = "已完成",
-                modifier = Modifier.size(14.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            HermesTodoStatus.IN_PROGRESS -> DotLoading(size = 8.dp)
-            HermesTodoStatus.PENDING -> Icon(
-                imageVector = HugeIcons.Hourglass,
-                contentDescription = "待执行",
-                modifier = Modifier.size(13.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            HermesTodoStatus.CANCELLED -> Icon(
-                imageVector = HugeIcons.Cancel01,
-                contentDescription = "已取消",
-                modifier = Modifier.size(14.dp),
-                tint = MaterialTheme.colorScheme.outline,
-            )
-        }
-        val textColor = when (item.status) {
-            HermesTodoStatus.IN_PROGRESS -> MaterialTheme.colorScheme.onSurface
-            HermesTodoStatus.COMPLETED -> MaterialTheme.colorScheme.onSurfaceVariant
-            HermesTodoStatus.PENDING -> MaterialTheme.colorScheme.onSurface
-            HermesTodoStatus.CANCELLED -> MaterialTheme.colorScheme.outline
-        }
-        Text(
-            text = item.content,
-            style = MaterialTheme.typography.bodySmall,
-            color = textColor,
-            textDecoration = if (item.status == HermesTodoStatus.CANCELLED || item.status == HermesTodoStatus.COMPLETED) {
-                TextDecoration.LineThrough
-            } else {
-                TextDecoration.None
-            },
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
         )
     }
 }
