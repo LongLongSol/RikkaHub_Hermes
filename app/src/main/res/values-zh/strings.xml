@@ -2008,4 +2008,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_reasoning_unsupported">当前模型不支持调节</string>
   <string name="chat_input_hermes_palette_unavailable">命令面板不可用：Hermes 未就绪</string>
   <string name="chat_input_hermes_palette_loading">加载中…</string>
+  <string name="right_browser_tab_start">起始页</string>
+  <string name="right_browser_tab_browser">浏览器</string>
+  <string name="right_browser_tab_browser_subtitle">网页浏览</string>
+  <string name="right_browser_tab_changes">变更</string>
+  <string name="right_browser_tab_files">文件交付</string>
+  <string name="right_browser_tab_btw">侧问</string>
+  <string name="right_browser_browser_placeholder">浏览器待接入</string>
+  <string name="right_browser_action_new_side_question">新建侧问</string>
+  <string name="right_browser_side_question_tab_limit">最多同时打开 %1$d 个侧问标签，请先关闭一个</string>
+  <string name="right_browser_btw_hermes_disconnected">当前会话未连接 Hermes</string>
 </resources>

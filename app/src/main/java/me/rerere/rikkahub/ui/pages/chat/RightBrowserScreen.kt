@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -25,14 +27,20 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,6 +53,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -60,13 +70,14 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.Clock01
+import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
@@ -197,6 +208,39 @@ internal fun RightBrowserScreen(
                 },
             )
 
+            val addAction: RightBrowserAddAction? = when (activeTab.destination) {
+                RightBrowserDestination.BTW -> if (isSideQuestion) {
+                    null
+                } else {
+                    val disabledHint: String? = when {
+                        sideQuestionBusy -> null
+                        !isHermes -> stringResource(R.string.right_browser_btw_hermes_disconnected)
+                        !state.canOpenSideQuestionTab -> stringResource(
+                            R.string.right_browser_side_question_tab_limit,
+                            MaxSideQuestionTabs,
+                        )
+                        else -> null
+                    }
+                    RightBrowserAddAction(
+                        contentDescription = stringResource(R.string.right_browser_action_new_side_question),
+                        enabled = isHermes && !sideQuestionBusy && state.canOpenSideQuestionTab,
+                        busy = sideQuestionBusy,
+                        disabledHint = disabledHint,
+                        onClick = onCreateSideQuestion,
+                    )
+                }
+
+                else -> null
+            }
+
+            RightBrowserContentHeader(
+                title = activeTab.displayTitle(sideQuestionsById),
+                addAction = addAction,
+                onDisabledHint = { message ->
+                    toaster.show(message, type = ToastType.Warning)
+                },
+            )
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -216,8 +260,8 @@ internal fun RightBrowserScreen(
                         )
                     }
 
-                    RightBrowserDestination.HISTORY -> {
-                        RightBrowserHistoryPlaceholder(
+                    RightBrowserDestination.BROWSER -> {
+                        RightBrowserBrowserPlaceholder(
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -247,9 +291,7 @@ internal fun RightBrowserScreen(
                             isHermes = isHermes,
                             isSideQuestion = isSideQuestion,
                             sideQuestions = sideQuestions,
-                            busy = sideQuestionBusy,
                             error = sideQuestionError,
-                            onCreate = onCreateSideQuestion,
                             onOpen = onOpenSideQuestion,
                             onRename = onRenameSideQuestion,
                             onPromote = onPromoteSideQuestion,
@@ -525,8 +567,97 @@ private fun RightBrowserTabChip(
     }
 }
 
+private data class RightBrowserAddAction(
+    val contentDescription: String,
+    val enabled: Boolean,
+    val busy: Boolean = false,
+    val disabledHint: String? = null,
+    val onClick: () -> Unit,
+)
+
+@Composable
+private fun RightBrowserContentHeader(
+    title: String,
+    addAction: RightBrowserAddAction?,
+    onDisabledHint: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (addAction != null) {
+            val disabledHint = addAction.disabledHint
+            val tooltipText = if (!addAction.enabled && !disabledHint.isNullOrBlank()) {
+                disabledHint
+            } else {
+                addAction.contentDescription
+            }
+            TooltipBox(
+                positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                tooltip = { PlainTooltip { Text(tooltipText) } },
+                state = rememberTooltipState(),
+            ) {
+                Box(
+                    modifier = if (!addAction.enabled && !disabledHint.isNullOrBlank()) {
+                        Modifier.pointerInput(disabledHint) {
+                            detectTapGestures(onTap = { onDisabledHint(disabledHint) })
+                        }
+                    } else {
+                        Modifier
+                    },
+                ) {
+                    IconButton(
+                        onClick = addAction.onClick,
+                        enabled = addAction.enabled,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        if (addAction.busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            val tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            Icon(
+                                imageVector = HugeIcons.Add01,
+                                contentDescription = tooltipText,
+                                modifier = Modifier.size(20.dp),
+                                tint = if (addAction.enabled) tint else tint.copy(alpha = 0.38f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RightBrowserDestination.displayTitle(): String = when (this) {
+    RightBrowserDestination.START -> stringResource(R.string.right_browser_tab_start)
+    RightBrowserDestination.BROWSER -> stringResource(R.string.right_browser_tab_browser)
+    RightBrowserDestination.CHANGES -> stringResource(R.string.right_browser_tab_changes)
+    RightBrowserDestination.FILES -> stringResource(R.string.right_browser_tab_files)
+    RightBrowserDestination.BTW, RightBrowserDestination.SIDE_QUESTION ->
+        stringResource(R.string.right_browser_tab_btw)
+}
+
+@Composable
 private fun RightBrowserTab.displayTitle(sideQuestionsById: Map<String, HermesSideQuestion>): String {
-    val original = sideQuestion ?: return destination.title
+    val original = sideQuestion ?: return destination.displayTitle()
     val entry = sideQuestionsById[original.conversationId] ?: original
     return if (entry.title == "侧问 ${entry.label}") entry.title else "${entry.label} ${entry.title}"
 }
@@ -700,7 +831,7 @@ private fun RightBrowserStartPage(
                 )
             }
         } else {
-            // 两列卡片网格：历史 / 变更 / 文件交付 / 侧问
+            // 两列卡片网格：浏览器 / 变更 / 文件交付 / 侧问
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -791,7 +922,7 @@ private fun RightBrowserGridCard(
 
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = destination.title,
+                    text = destination.displayTitle(),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -799,6 +930,8 @@ private fun RightBrowserGridCard(
                 )
                 Text(
                     text = when {
+                        destination == RightBrowserDestination.BROWSER ->
+                            stringResource(R.string.right_browser_tab_browser_subtitle)
                         destination == RightBrowserDestination.CHANGES && badgeCount > 0 ->
                             "最近 $badgeCount 条改动"
                         destination == RightBrowserDestination.FILES && badgeCount > 0 ->
@@ -818,7 +951,7 @@ private fun RightBrowserGridCard(
 }
 
 @Composable
-private fun RightBrowserHistoryPlaceholder(modifier: Modifier = Modifier) {
+private fun RightBrowserBrowserPlaceholder(modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -830,18 +963,18 @@ private fun RightBrowserHistoryPlaceholder(modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
-                imageVector = HugeIcons.Clock01,
+                imageVector = HugeIcons.Earth,
                 contentDescription = null,
                 modifier = Modifier.size(28.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "历史",
+                text = stringResource(R.string.right_browser_tab_browser),
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = "历史分区即将上线。",
+                text = stringResource(R.string.right_browser_browser_placeholder),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -852,7 +985,7 @@ private fun RightBrowserHistoryPlaceholder(modifier: Modifier = Modifier) {
 
 private fun RightBrowserDestination.icon(): ImageVector = when (this) {
     RightBrowserDestination.START -> HugeIcons.GridView
-    RightBrowserDestination.HISTORY -> HugeIcons.Clock01
+    RightBrowserDestination.BROWSER -> HugeIcons.Earth
     RightBrowserDestination.CHANGES -> HugeIcons.FileEdit
     RightBrowserDestination.FILES -> HugeIcons.File02
     RightBrowserDestination.BTW, RightBrowserDestination.SIDE_QUESTION -> HugeIcons.Message01
