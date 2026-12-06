@@ -147,10 +147,13 @@ enum class ConversationSortOrder {
     CREATE_TIME,
 }
 
+const val DEFAULT_USER_GREETING = "你好"
+
 @Serializable
 data class DisplaySetting(
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
+    val userGreeting: String = DEFAULT_USER_GREETING,
     val showUserAvatar: Boolean = true,
     val showAssistantBubble: Boolean = false,
     val splitAssistantBubbleByParagraph: Boolean = false,

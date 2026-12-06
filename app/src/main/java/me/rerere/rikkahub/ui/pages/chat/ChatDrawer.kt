@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -48,10 +50,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -78,6 +85,7 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.DEFAULT_USER_GREETING
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Assistant
@@ -99,12 +107,14 @@ import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.toDp
+import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.components.Tooltip
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
 private const val HERMES_BOT_NAME = "珑"
+private const val MAX_GREETING_LENGTH = 24
 
 @Composable
 fun ChatDrawerContent(
@@ -158,6 +168,34 @@ fun ChatDrawerContent(
                 )
             )
         }
+    }
+
+    // 问候语编辑状态
+    var showGreetingDialog by remember { mutableStateOf(false) }
+    var greetingInput by remember { mutableStateOf(TextFieldValue()) }
+
+    fun openGreetingDialog() {
+        val currentGreeting = settings.displaySetting.userGreeting
+            .trim()
+            .ifEmpty { DEFAULT_USER_GREETING }
+        val initial = truncateGreeting(currentGreeting)
+        greetingInput = TextFieldValue(
+            text = initial,
+            selection = TextRange(initial.length),
+        )
+        showGreetingDialog = true
+    }
+
+    fun saveGreeting() {
+        val normalized = normalizeGreeting(greetingInput.text)
+        vm.updateSettings {
+            it.copy(
+                displaySetting = it.displaySetting.copy(
+                    userGreeting = normalized
+                )
+            )
+        }
+        showGreetingDialog = false
     }
 
     // 移动对话状态
@@ -292,7 +330,15 @@ fun ChatDrawerContent(
                         )
                     }
                     Greeting(
-                        style = MaterialTheme.typography.labelMedium,
+                        text = settings.displaySetting.userGreeting,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                onClickLabel = stringResource(R.string.chat_page_edit_greeting),
+                                onClick = { openGreetingDialog() },
+                            ),
                     )
                 }
             }
@@ -577,6 +623,49 @@ fun ChatDrawerContent(
         )
     }
 
+    // 问候语编辑对话框
+    RikkaConfirmDialog(
+        show = showGreetingDialog,
+        title = stringResource(R.string.chat_page_edit_greeting),
+        confirmText = stringResource(R.string.chat_page_save),
+        dismissText = stringResource(R.string.chat_page_cancel),
+        onConfirm = { saveGreeting() },
+        onDismiss = { showGreetingDialog = false },
+    ) {
+        val focusRequester = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            focusRequester.requestFocus()
+        }
+        OutlinedTextField(
+            value = greetingInput,
+            onValueChange = { newValue ->
+                val truncated = truncateGreeting(newValue.text)
+                greetingInput = if (truncated == newValue.text) {
+                    newValue
+                } else {
+                    TextFieldValue(
+                        text = truncated,
+                        selection = TextRange(
+                            newValue.selection.start.coerceAtMost(truncated.length),
+                            newValue.selection.end.coerceAtMost(truncated.length),
+                        ),
+                    )
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester),
+            singleLine = true,
+            placeholder = { Text(stringResource(R.string.chat_page_greeting_placeholder)) },
+            supportingText = {
+                val count = greetingInput.text.codePointCount(0, greetingInput.text.length)
+                Text("$count/$MAX_GREETING_LENGTH")
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { saveGreeting() }),
+        )
+    }
+
     // 移动到文件夹 Bottom Sheet
     if (showMoveToFolderSheet) {
         val doMove: (Uuid?) -> Unit = { folderId ->
@@ -808,6 +897,21 @@ fun ChatDrawerContent(
             }
         }
     }
+}
+
+private fun truncateGreeting(text: String, maxLength: Int = MAX_GREETING_LENGTH): String {
+    val singleLine = text.replace('\r', ' ').replace('\n', ' ')
+    if (singleLine.codePointCount(0, singleLine.length) <= maxLength) {
+        return singleLine
+    }
+    val endIndex = singleLine.offsetByCodePoints(0, maxLength)
+    return singleLine.substring(0, endIndex)
+}
+
+private fun normalizeGreeting(raw: String): String {
+    val trimmed = raw.replace('\r', ' ').replace('\n', ' ').trim()
+    if (trimmed.isEmpty()) return DEFAULT_USER_GREETING
+    return truncateGreeting(trimmed)
 }
 
 @Composable
