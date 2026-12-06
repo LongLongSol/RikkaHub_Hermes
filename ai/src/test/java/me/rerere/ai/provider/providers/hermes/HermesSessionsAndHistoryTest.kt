@@ -257,6 +257,202 @@ class HermesSessionsAndHistoryTest {
     }
 
     @Test
+    fun `decodeHermesHistory cleans malformed leaked thinking tag into reasoning and preserves answer text`() {
+        val rawLeaked = "<thinkingThat's just size estimation. I need the dispat\nch.\n\n" +
+            "Let me search for callers.\n\n" +
+            "双槽的复制正在重跑，这次排除了正确的路径。"
+        val longThought = "a".repeat(LeakedThinkingTextFilter.MAX_REASONING_CHARS)
+        val gluedAnswer = "双槽的复制正在重跑，这次排除了正确的路径。"
+
+        val snapshot = buildJsonObject {
+            put("running", false)
+            put("display_messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("id", 201)
+                    put("role", "user")
+                    put("content", "查看双槽复制状态")
+                    put("timestamp", 1_700_000_100.0)
+                })
+                add(buildJsonObject {
+                    put("id", 202)
+                    put("role", "assistant")
+                    put("content", rawLeaked)
+                    put("timestamp", 1_700_000_101.0)
+                })
+                add(buildJsonObject {
+                    put("id", 203)
+                    put("role", "user")
+                    put("content", "长推理黏着")
+                    put("timestamp", 1_700_000_102.0)
+                })
+                add(buildJsonObject {
+                    put("id", 204)
+                    put("role", "assistant")
+                    put("content", "<THINKING$longThought$gluedAnswer")
+                    put("timestamp", 1_700_000_103.0)
+                })
+                add(buildJsonObject {
+                    put("id", 205)
+                    put("role", "user")
+                    put("content", "已有思考叠加残缺标签")
+                    put("timestamp", 1_700_000_104.0)
+                })
+                add(buildJsonObject {
+                    put("id", 206)
+                    put("role", "assistant")
+                    put("reasoning_content", "server reasoning")
+                    put("content", "<reasoningcheck output\r\n\r\nFinal answer.")
+                    put("timestamp", 1_700_000_105.0)
+                })
+                add(buildJsonObject {
+                    put("id", 207)
+                    put("role", "user")
+                    put("content", "短前缀与 think 变体")
+                    put("timestamp", 1_700_000_106.0)
+                })
+                add(buildJsonObject {
+                    put("id", 208)
+                    put("role", "assistant")
+                    put("content", "<thinkit's a test\n\nAnswer")
+                    put("timestamp", 1_700_000_107.0)
+                })
+                add(buildJsonObject {
+                    put("id", 209)
+                    put("role", "user")
+                    put("content", "不确定前缀")
+                    put("timestamp", 1_700_000_108.0)
+                })
+                add(buildJsonObject {
+                    put("id", 210)
+                    put("role", "assistant")
+                    put("content", "<thi")
+                    put("timestamp", 1_700_000_109.0)
+                })
+            })
+        }
+
+        val messages = decodeHermesHistory(snapshot, sessionKey = "sess-leak")
+        assertEquals(10, messages.size)
+
+        // 1. 真实片段：<thinkingThat's just... 黏着段
+        val realAssistant = messages[1]
+        val realReasoning = realAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+        val realBody = realAssistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        assertEquals("That's just size estimation. I need the dispat\nch.", realReasoning.reasoning)
+        assertFalse("Body text must not expose malformed tag", realBody.contains("<thinking", ignoreCase = true))
+        assertTrue("Answer text must remain visible", realBody.contains("双槽的复制正在重跑，这次排除了正确的路径。"))
+        assertEquals("Let me search for callers.\n\n双槽的复制正在重跑，这次排除了正确的路径。", realBody)
+
+        // 2. 400 字符内无空行：前 400 字符进 reasoning，黏着回答保在正文
+        val capAssistant = messages[3]
+        val capReasoning = capAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning
+        val capBody = capAssistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        assertEquals(longThought, capReasoning)
+        assertEquals(gluedAnswer, capBody)
+        assertFalse(capBody.contains("<thinking", ignoreCase = true))
+        assertFalse(capReasoning.contains("<thinking", ignoreCase = true))
+
+        // 3. 已有 reasoning_content + 残缺 <reasoning 合并规则与流式一致
+        val mergedAssistant = messages[5]
+        val mergedReasoning = mergedAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning
+        val mergedBody = mergedAssistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        assertEquals("server reasoning\n\ncheck output", mergedReasoning)
+        assertEquals("Final answer.", mergedBody)
+
+        // 4. <think 变体
+        val thinkAssistant = messages[7]
+        assertEquals("it's a test", thinkAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning)
+        assertEquals("Answer", thinkAssistant.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+
+        // 5. 不确定前缀绝不丢内容，保留在正文
+        val uncertainAssistant = messages[9]
+        assertTrue(uncertainAssistant.parts.filterIsInstance<UIMessagePart.Reasoning>().isEmpty())
+        assertEquals("<thi", uncertainAssistant.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+    }
+
+    @Test
+    fun `decodeHermesHistory preserves pure text assistant messages unchanged`() {
+        val pureBody = "普通回答第一段。\n\n第二段包含 <div> 和 1 < 2，正文里提到 <thinking 也不应误伤。"
+        val rows = listOf(
+            buildJsonObject {
+                put("id", 301)
+                put("role", "user")
+                put("content", "<thinking用户自己贴的日志不应被改写")
+                put("timestamp", 1_700_000_200.0)
+            },
+            buildJsonObject {
+                put("id", 302)
+                put("role", "assistant")
+                put("reasoning_content", "服务端思考")
+                put("content", pureBody)
+                put("timestamp", 1_700_000_201.0)
+            },
+        )
+
+        val messages = decodeHermesHistoryRows(rows, sessionKey = "sess-pure")
+        assertEquals(2, messages.size)
+        assertEquals("<thinking用户自己贴的日志不应被改写", messages[0].toText())
+
+        val assistant = messages[1]
+        assertEquals("服务端思考", assistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single().reasoning)
+        assertEquals(pureBody, assistant.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+    }
+
+    @Test
+    fun `decodeHermesHistory preserves complete closed thinking tags unchanged`() {
+        val closedThinking = "<thinking>完整思考内容</thinking>最终回答"
+        val closedThink = "<think>inner</think>ans"
+        val closedReasoning = "<Reasoning>inner</Reasoning>ans"
+        val snapshot = buildJsonObject {
+            put("running", false)
+            put("messages", buildJsonArray {
+                add(buildJsonObject {
+                    put("id", 401)
+                    put("role", "user")
+                    put("content", "q1")
+                })
+                add(buildJsonObject {
+                    put("id", 402)
+                    put("role", "assistant")
+                    put("content", closedThinking)
+                })
+                add(buildJsonObject {
+                    put("id", 403)
+                    put("role", "user")
+                    put("content", "q2")
+                })
+                add(buildJsonObject {
+                    put("id", 404)
+                    put("role", "assistant")
+                    put("content", closedThink)
+                })
+                add(buildJsonObject {
+                    put("id", 405)
+                    put("role", "user")
+                    put("content", "q3")
+                })
+                add(buildJsonObject {
+                    put("id", 406)
+                    put("role", "assistant")
+                    put("content", closedReasoning)
+                })
+            })
+        }
+
+        val messages = decodeHermesHistory(snapshot, sessionKey = "sess-closed")
+        assertEquals(6, messages.size)
+
+        listOf(
+            messages[1] to closedThinking,
+            messages[3] to closedThink,
+            messages[5] to closedReasoning,
+        ).forEach { (assistant, expected) ->
+            assertTrue(assistant.parts.filterIsInstance<UIMessagePart.Reasoning>().isEmpty())
+            assertEquals(expected, assistant.parts.filterIsInstance<UIMessagePart.Text>().single().text)
+        }
+    }
+
+    @Test
     fun `HermesGateway deferInitialHistory omits bulk messages on resume and signals REST tail refresh on truncated`() = runBlocking {
         val sentFrames = CopyOnWriteArrayList<JsonObject>()
         val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "fake-ws").apply { isDaemon = true } }

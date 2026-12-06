@@ -1696,9 +1696,15 @@ class HermesGateway internal constructor(
             )
             val last = messages.lastOrNull()
             val partial = data.inflightText().takeIf { running }
-            val streamPartial = partial != null && (last?.parts?.lastOrNull() as? UIMessagePart.Text)?.text == partial
-            val initial = if (streamPartial && last != null) {
-                messages.dropLast(1) + last.copy(parts = last.parts.dropLast(1))
+            val partialTrailingCount = if (partial != null && last != null) {
+                trailingPartialPartCount(last.parts, partial)
+            } else {
+                0
+            }
+            val streamPartial = partialTrailingCount > 0 ||
+                (partial != null && splitLeakedThinkingText(partial).let { it.reasoning.isEmpty() && it.text.isEmpty() })
+            val initial = if (partialTrailingCount > 0 && last != null) {
+                messages.dropLast(1) + last.copy(parts = last.parts.dropLast(partialTrailingCount))
             } else {
                 messages
             }
@@ -2255,18 +2261,6 @@ class HermesGateway internal constructor(
             events.trySend(StreamChunk.ReasoningDelta(id, delta))
             reasoningHasContent = true
             reasoningTrailingNewlines = countTrailingNewlines(delta, reasoningTrailingNewlines)
-        }
-
-        private fun countTrailingNewlines(delta: String, previous: Int): Int {
-            var count = 0
-            for (i in delta.length - 1 downTo 0) {
-                if (delta[i] == '\n') {
-                    count++
-                } else if (delta[i] != '\r') {
-                    return count
-                }
-            }
-            return previous + count
         }
 
         fun toolStart(payload: JsonObject) {
@@ -3289,5 +3283,83 @@ internal class LeakedThinkingTextFilter(
         private const val TAG_THINKING = "<thinking"
         private const val TAG_THINK = "<think"
         private const val TAG_REASONING = "<reasoning"
+    }
+}
+
+internal data class LeakedThinkingSplit(
+    val reasoning: String,
+    val text: String,
+)
+
+/**
+ * 复用 [LeakedThinkingTextFilter] 对完整助手正文执行同款残缺思考标签清理，
+ * 保证历史快照解析与实时流使用完全一致的边界与分流规则。
+ */
+internal fun splitLeakedThinkingText(
+    input: String,
+    maxReasoningChars: Int = LeakedThinkingTextFilter.MAX_REASONING_CHARS,
+): LeakedThinkingSplit {
+    if (input.isEmpty()) return LeakedThinkingSplit(reasoning = "", text = "")
+    val reasoning = StringBuilder()
+    val text = StringBuilder()
+    val filter = LeakedThinkingTextFilter(
+        onText = { text.append(it) },
+        onReasoning = { reasoning.append(it) },
+        onReasoningDone = {},
+        maxReasoningChars = maxReasoningChars,
+    )
+    filter.feed(input)
+    filter.finishBlock()
+    return LeakedThinkingSplit(
+        reasoning = reasoning.toString(),
+        text = text.toString(),
+    )
+}
+
+internal fun mergeReasoningSegments(existing: String, leaked: String): String {
+    if (existing.isEmpty()) return leaked
+    if (leaked.isEmpty()) return existing
+    val trailingNewlines = countTrailingNewlines(existing)
+    val separator = when {
+        trailingNewlines >= 2 -> ""
+        trailingNewlines == 1 -> "\n"
+        else -> "\n\n"
+    }
+    return existing + separator + leaked
+}
+
+internal fun countTrailingNewlines(text: String, previous: Int = 0): Int {
+    var count = 0
+    for (i in text.length - 1 downTo 0) {
+        if (text[i] == '\n') {
+            count++
+        } else if (text[i] != '\r') {
+            return count
+        }
+    }
+    return previous + count
+}
+
+private fun trailingPartialPartCount(parts: List<UIMessagePart>, partial: String): Int {
+    val split = splitLeakedThinkingText(partial)
+    return when {
+        split.reasoning.isNotEmpty() && split.text.isNotEmpty() -> {
+            val size = parts.size
+            if (size >= 2 &&
+                (parts[size - 2] as? UIMessagePart.Reasoning)?.reasoning == split.reasoning &&
+                (parts[size - 1] as? UIMessagePart.Text)?.text == split.text
+            ) {
+                2
+            } else {
+                0
+            }
+        }
+        split.reasoning.isNotEmpty() -> {
+            if ((parts.lastOrNull() as? UIMessagePart.Reasoning)?.reasoning == split.reasoning) 1 else 0
+        }
+        split.text.isNotEmpty() -> {
+            if ((parts.lastOrNull() as? UIMessagePart.Text)?.text == split.text) 1 else 0
+        }
+        else -> 0
     }
 }

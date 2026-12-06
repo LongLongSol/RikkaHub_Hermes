@@ -59,6 +59,7 @@ fun decodeHermesHistoryRows(
 ): List<UIMessage> {
     val messages = mutableListOf<UIMessage>()
     val usedIds = HashSet<Uuid>()
+    var lastAssistantRawText: String? = null
 
     fun nextStableId(role: String, anchor: String?): Uuid {
         if (sessionKey.isNullOrBlank() || anchor.isNullOrBlank()) return Uuid.random()
@@ -124,6 +125,7 @@ fun decodeHermesHistoryRows(
             "user" -> {
                 val parts = userHistoryParts(row, text, displayContent, localAttachment)
                 if (parts.isNotEmpty()) {
+                    lastAssistantRawText = null
                     messages.add(
                         UIMessage(
                             id = nextStableId("user", rowAnchor),
@@ -135,37 +137,42 @@ fun decodeHermesHistoryRows(
                 }
             }
 
-            "assistant" -> appendAssistant(
-                buildList {
-                    val reasoning = row["reasoning"].historyText()
-                        .ifEmpty { row["reasoning_content"].historyText() }
-                        .ifEmpty { row["reasoning_details"].reasoningDetailsText() }
-                    if (reasoning.isNotEmpty()) add(UIMessagePart.Reasoning(reasoning, time, time))
-                    if (text.isNotEmpty()) add(UIMessagePart.Text(text))
-                    val toolCalls = row["tool_calls"].asJsonArrayOrParsed()
-                    for (call in toolCalls.filterIsInstance<JsonObject>()) {
-                        val function = (call["function"] as? JsonObject) ?: call
-                        val id = call.string("id") ?: continue
-                        val name = function.string("name") ?: continue
-                        val args = function["arguments"].historyValue()
-                        add(
-                            UIMessagePart.ServerTool(
-                                toolCallId = id,
-                                toolName = name,
-                                input = args,
-                                status = if (running) ServerToolStatus.IN_PROGRESS else ServerToolStatus.COMPLETED,
-                                metadata = HermesToolMeta.buildToolMetadata(
+            "assistant" -> {
+                lastAssistantRawText = text.takeIf { it.isNotEmpty() }
+                appendAssistant(
+                    buildList {
+                        val rawReasoning = row["reasoning"].historyText()
+                            .ifEmpty { row["reasoning_content"].historyText() }
+                            .ifEmpty { row["reasoning_details"].reasoningDetailsText() }
+                        val split = splitLeakedThinkingText(text)
+                        val reasoning = mergeReasoningSegments(rawReasoning, split.reasoning)
+                        if (reasoning.isNotEmpty()) add(UIMessagePart.Reasoning(reasoning, time, time))
+                        if (split.text.isNotEmpty()) add(UIMessagePart.Text(split.text))
+                        val toolCalls = row["tool_calls"].asJsonArrayOrParsed()
+                        for (call in toolCalls.filterIsInstance<JsonObject>()) {
+                            val function = (call["function"] as? JsonObject) ?: call
+                            val id = call.string("id") ?: continue
+                            val name = function.string("name") ?: continue
+                            val args = function["arguments"].historyValue()
+                            add(
+                                UIMessagePart.ServerTool(
+                                    toolCallId = id,
                                     toolName = name,
                                     input = args,
-                                    labels = row["labels"].nonNullOrNull(),
+                                    status = if (running) ServerToolStatus.IN_PROGRESS else ServerToolStatus.COMPLETED,
+                                    metadata = HermesToolMeta.buildToolMetadata(
+                                        toolName = name,
+                                        input = args,
+                                        labels = row["labels"].nonNullOrNull(),
+                                    ),
                                 ),
-                            ),
-                        )
-                    }
-                },
-                time,
-                rowAnchor,
-            )
+                            )
+                        }
+                    },
+                    time,
+                    rowAnchor,
+                )
+            }
 
             "tool" -> {
                 val toolName = row.string("name") ?: row.string("tool_name") ?: "tool"
@@ -234,10 +241,28 @@ fun decodeHermesHistoryRows(
         }
         val partial = inflight?.string("assistant") ?: partialText
         val last = messages.lastOrNull()
-        val partialParts = listOfNotNull(partial?.let { UIMessagePart.Text(it) })
+        val now = Clock.System.now()
+        val partialParts = partial?.let { rawPartial ->
+            buildList {
+                val split = splitLeakedThinkingText(rawPartial)
+                if (split.reasoning.isNotEmpty()) add(UIMessagePart.Reasoning(split.reasoning, now, now))
+                if (split.text.isNotEmpty()) add(UIMessagePart.Text(split.text))
+            }
+        }.orEmpty()
         if (last?.role == MessageRole.ASSISTANT && (user != null || messages.lastIndex > messages.indexOfLast { it.role == MessageRole.USER })) {
-            val parts = if (partial == null || last.toText() == partial) last.parts
-            else last.parts.filterNot { it is UIMessagePart.Text } + partialParts
+            val parts = if (partial == null || last.toText() == partial || lastAssistantRawText == partial) {
+                last.parts
+            } else {
+                val nonTextParts = last.parts.filterNot { it is UIMessagePart.Text }
+                val firstPartialReasoning = (partialParts.firstOrNull() as? UIMessagePart.Reasoning)?.reasoning
+                val trailingReasoning = (nonTextParts.lastOrNull() as? UIMessagePart.Reasoning)?.reasoning
+                val dedupedPartialParts = if (firstPartialReasoning != null && firstPartialReasoning == trailingReasoning) {
+                    partialParts.drop(1)
+                } else {
+                    partialParts
+                }
+                nonTextParts + dedupedPartialParts
+            }
             messages[messages.lastIndex] = last.copy(parts = parts, finishedAt = null)
         } else {
             messages.add(UIMessage(role = MessageRole.ASSISTANT, parts = partialParts))
