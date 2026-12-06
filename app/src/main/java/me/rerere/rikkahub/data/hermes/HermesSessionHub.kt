@@ -470,6 +470,14 @@ class HermesSessionHub(
     fun observeTodoState(conversationId: Uuid): StateFlow<HermesTodoState?> =
         getOrCreateHandle(conversationId).todoState
 
+    /** 看板任务（不属于单个会话，由顶部状态条主动刷新）。 */
+    fun observeKanbanState(conversationId: Uuid): StateFlow<HermesKanbanUiState> =
+        getOrCreateHandle(conversationId).kanbanState
+
+    fun refreshKanban(conversationId: Uuid) {
+        getOrCreateHandle(conversationId).refreshKanban()
+    }
+
     fun observeHistoryState(conversationId: Uuid): StateFlow<HermesHistoryState> =
         getOrCreateHandle(conversationId).historyState
 
@@ -765,6 +773,10 @@ class HermesSessionHub(
         private val _todoState = MutableStateFlow<HermesTodoState?>(null)
         val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
 
+        private val _kanbanState = MutableStateFlow(HermesKanbanUiState())
+        val kanbanState: StateFlow<HermesKanbanUiState> = _kanbanState.asStateFlow()
+        private var kanbanJob: Job? = null
+
         private val _historyState = MutableStateFlow(HermesHistoryState())
         val historyState: StateFlow<HermesHistoryState> = _historyState.asStateFlow()
 
@@ -783,6 +795,34 @@ class HermesSessionHub(
 
         fun recordError(e: Throwable) {
             if (e !is CancellationException) _error.value = e
+        }
+
+        /**
+         * 拉一次服务端看板。已经在拉的时候不叠加请求；服务端没有 kanban 插件路由时
+         * 置 supported=false，浮窗里提示「服务端未提供」。
+         */
+        fun refreshKanban() {
+            val target = synchronized(attachLock) { activeTarget } ?: return
+            if (kanbanJob?.isActive == true) return
+            kanbanJob = scope.launch {
+                _kanbanState.update { it.copy(loading = true, error = null) }
+                try {
+                    val board = sessionsFor(target.provider).kanbanBoard(profile = target.profileName)
+                    _kanbanState.value = HermesKanbanUiState(
+                        loading = false,
+                        supported = true,
+                        board = board,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: HermesRestUnsupportedException) {
+                    _kanbanState.value = HermesKanbanUiState(loading = false, supported = false)
+                } catch (e: Throwable) {
+                    _kanbanState.update {
+                        it.copy(loading = false, error = e.message?.takeIf(String::isNotBlank) ?: "读取看板失败")
+                    }
+                }
+            }
         }
 
         fun ensureTarget(target: HermesTarget) {
@@ -1310,6 +1350,9 @@ class HermesSessionHub(
             _connectionState.value = HermesConnectionState.IDLE
             _sessionMetrics.value = null
             _todoState.value = null
+            _kanbanState.value = HermesKanbanUiState()
+            kanbanJob?.cancel()
+            kanbanJob = null
             _error.value = null
             initialHistoryLoaded = false
             rawRows = emptyList()

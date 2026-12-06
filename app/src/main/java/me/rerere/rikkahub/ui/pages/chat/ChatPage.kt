@@ -3,9 +3,6 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,7 +56,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -77,6 +73,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
@@ -109,14 +106,13 @@ import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
-import me.rerere.rikkahub.ui.components.ai.ChatStatusIconBar
 import me.rerere.rikkahub.ui.components.ai.ChatStatusPanel
+import me.rerere.rikkahub.ui.components.ai.ChatStatusTopBar
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.extractRunningSubagents
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
-import me.rerere.rikkahub.ui.components.ai.HermesSessionHeaderStrips
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
@@ -336,6 +332,7 @@ private fun ChatPageContent(
     }
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
+    val hermesKanbanState by vm.hermesKanbanState.collectAsStateWithLifecycle()
     val runningSubagents = remember(conversation.messageNodes) {
         extractRunningSubagents(conversation)
     }
@@ -344,6 +341,15 @@ private fun ChatPageContent(
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
+
+    // 看板是全局数据：进页面先拉一次，之后每 20 秒刷一次，离开页面自动停
+    LaunchedEffect(isHermes) {
+        if (!isHermes) return@LaunchedEffect
+        while (true) {
+            vm.refreshHermesKanban()
+            delay(20_000L)
+        }
+    }
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     var rightBrowserState by remember(conversation.id) { mutableStateOf(RightBrowserState()) }
@@ -365,6 +371,7 @@ private fun ChatPageContent(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
+    var showBackgroundTasksSheet by remember { mutableStateOf(false) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var importingAttachments by remember { mutableStateOf(false) }
     var dictationStatus by remember { mutableStateOf<String?>(null) }
@@ -474,13 +481,18 @@ private fun ChatPageContent(
                         onUpdateChatModel = vm::setChatModel,
                     )
                     if (isHermes) {
-                        HermesSessionHeaderStrips(
+                        ChatStatusTopBar(
                             connectionState = hermesConnectionState,
                             metrics = hermesSessionMetrics,
                             todoState = hermesTodoState,
+                            backgroundTasks = backgroundTasks,
+                            runningSubagents = runningSubagents,
+                            kanban = hermesKanbanState,
+                            expandedPanel = expandedStatusPanel,
+                            onExpandedPanelChange = { expandedStatusPanel = it },
                             onRetryConnect = vm::retryHermesConnect,
-                            onOpenUsage = { expandedStatusPanel = ChatStatusPanel.USAGE },
-                            onOpenTodo = { expandedStatusPanel = ChatStatusPanel.TODO },
+                            onStopBackgroundTask = vm::stopBackgroundTask,
+                            onOpenBackgroundTasksSheet = { showBackgroundTasksSheet = true },
                         )
                     }
                 }
@@ -488,14 +500,6 @@ private fun ChatPageContent(
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
-                var showBackgroundTasks by remember { mutableStateOf(false) }
-                if (showBackgroundTasks) {
-                    BackgroundTasksSheet(
-                        tasks = backgroundTasks,
-                        onStop = vm::stopBackgroundTask,
-                        onDismiss = { showBackgroundTasks = false },
-                    )
-                }
                 ChatInput(
                     aboveInput = {
                         if (isHermes) {
@@ -553,16 +557,6 @@ private fun ChatPageContent(
                             }
                             HermesRequestPanel(hermesProvider, conversation.id.toString())
                         }
-                        ChatStatusIconBar(
-                            todoState = if (isHermes) hermesTodoState else null,
-                            backgroundTasks = backgroundTasks,
-                            runningSubagents = if (isHermes) runningSubagents else emptyList(),
-                            metrics = if (isHermes) hermesSessionMetrics else null,
-                            expandedPanel = expandedStatusPanel,
-                            onExpandedPanelChange = { expandedStatusPanel = it },
-                            onStopBackgroundTask = vm::stopBackgroundTask,
-                            onOpenBackgroundTasksSheet = { showBackgroundTasks = true },
-                        )
                     },
                     hermesDictationEnabled = isHermes,
                     sendBlocked = importingAttachments,
@@ -577,7 +571,7 @@ private fun ChatPageContent(
                     onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                     onResumeMessageQueue = vm::resumeMessageQueue,
                     runningBackgroundTasks = 0,
-                    onShowBackgroundTasks = { showBackgroundTasks = true },
+                    onShowBackgroundTasks = { showBackgroundTasksSheet = true },
                     loading = loadingJob != null,
                     settings = setting,
                     assistant = assistant,
@@ -689,21 +683,6 @@ private fun ChatPageContent(
                 chatListInitialized = vm.chatListInitialized,
                 onLoadOlderMessages = vm::loadOlderHermesMessages,
             )
-                if (expandedStatusPanel != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .pointerInput(Unit) {
-                                awaitEachGesture {
-                                    awaitFirstDown(requireUnconsumed = false)
-                                    val up = waitForUpOrCancellation()
-                                    if (up != null) {
-                                        expandedStatusPanel = null
-                                    }
-                                }
-                            },
-                    )
-                }
             }
         }
             }
@@ -765,6 +744,14 @@ private fun ChatPageContent(
             onDismiss = { showDeleteConfirm = false },
             text = { Text(stringResource(R.string.chat_page_delete_conversation_confirm)) },
         )
+
+        if (showBackgroundTasksSheet) {
+            BackgroundTasksSheet(
+                tasks = backgroundTasks,
+                onStop = vm::stopBackgroundTask,
+                onDismiss = { showBackgroundTasksSheet = false },
+            )
+        }
 
         if (showFilesSheet) {
             ChatFilesPickerSheet(
