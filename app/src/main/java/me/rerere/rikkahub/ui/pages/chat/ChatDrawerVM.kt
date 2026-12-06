@@ -27,6 +27,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.SideQuestionListFilter
@@ -190,29 +191,36 @@ class ChatDrawerVM(
         }
     }
 
-    suspend fun selectLatestHermesConversation(): Uuid? {
+    internal suspend fun findLatestHermesBotChat(assistantId: Uuid): HermesBotChat {
         val settings = settingsStore.awaitLoaded()
-        val assistants = settings.assistants.mapNotNull { assistant ->
-            val target = settings.resolveHermesTarget(assistant) ?: return@mapNotNull null
-            if (hermesSessionHub.hasCredentials(target.provider)) assistant to target else null
-        }
-        val (assistant, target) = assistants.firstOrNull { (_, target) -> target.profileName == null }
-            ?: assistants.firstOrNull()
-            ?: return null
+        val assistant = settings.getAssistantById(assistantId) ?: return HermesBotChat.Unavailable
+        val target = settings.resolveHermesTarget(assistant) ?: return HermesBotChat.Unavailable
+        if (!hermesSessionHub.hasCredentials(target.provider)) return HermesBotChat.Unavailable
 
-        hermesSessionHub.syncSessionsForAssistant(assistant.id)
+        hermesSessionHub.syncSessionsForAssistant(assistantId)
+        if (hermesSessionHub.syncError.value != null) return HermesBotChat.Unavailable
         val sideQuestionIds = sideQuestionConversationIds.first()
-        val latest = conversationRepo.getConversationsOfAssistant(assistant.id).first()
+        val latest = conversationRepo.getConversationsOfAssistant(assistantId).first()
             .asSequence()
             .filter { SideQuestionListFilter.isVisibleInConversationList(it.id.toString(), sideQuestionIds) }
             .filter { hermesSessionHub.isHermesBound(it.id) }
-            .filter { settings.resolveHermesTarget(it)?.provider?.id == target.provider.id }
-            .maxByOrNull { it.updateAt } ?: return null
+            .filter { conversation ->
+                val conversationTarget = settings.resolveHermesTarget(conversation)
+                conversationTarget != null && conversationTarget.provider.id == target.provider.id &&
+                    conversationTarget.profileKey == target.profileKey
+            }
+            .maxByOrNull { it.updateAt } ?: return HermesBotChat.Empty
 
-        if (settings.assistantId != assistant.id) {
-            settingsStore.selectAssistant(assistant.id)
-        }
-        return latest.id
+        return HermesBotChat.Found(latest.id)
+    }
+
+    internal suspend fun selectHermesBot(assistantId: Uuid): Boolean {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getAssistantById(assistantId) ?: return false
+        val target = settings.resolveHermesTarget(assistant) ?: return false
+        if (!hermesSessionHub.hasCredentials(target.provider)) return false
+        if (settings.assistantId != assistantId) settingsStore.selectAssistant(assistantId)
+        return true
     }
 
     fun dismissHermesSyncError() {
@@ -291,4 +299,10 @@ class ChatDrawerVM(
             else -> date.toLocalString(date.year != today.year)
         }
     }
+}
+
+internal sealed interface HermesBotChat {
+    data class Found(val id: Uuid) : HermesBotChat
+    data object Empty : HermesBotChat
+    data object Unavailable : HermesBotChat
 }

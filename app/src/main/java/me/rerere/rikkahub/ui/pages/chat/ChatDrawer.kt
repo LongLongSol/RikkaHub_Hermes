@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -60,31 +62,28 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderAdd
-import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.ImageToVideo
-import me.rerere.hugeicons.stroke.InLove
-import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
-import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.repository.ConversationRepository
-import me.rerere.rikkahub.ui.components.ai.AssistantPicker
+import me.rerere.rikkahub.ui.components.ai.DrawerAssistantSwitch
 import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
@@ -102,6 +101,8 @@ import me.rerere.ui.components.Tooltip
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
+
+private const val HERMES_BOT_NAME = "珑"
 
 @Composable
 fun ChatDrawerContent(
@@ -170,9 +171,53 @@ fun ChatDrawerContent(
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
 
-    // Menu popup 状态
-    var showMenuPopup by remember { mutableStateOf(false) }
+    val namedBots = settings.assistants.filter { it.name.trim() == HERMES_BOT_NAME }
+    val hermesBot = namedBots.firstOrNull { settings.resolveHermesTarget(it) != null }
+        ?: namedBots.firstOrNull()
     var openingHermes by remember { mutableStateOf(false) }
+    var emptyHermesBotId by remember { mutableStateOf<Uuid?>(null) }
+
+    fun openHermesBot(assistantId: Uuid?, create: Boolean = false) {
+        if (openingHermes) return
+        onCloseDrawer()
+        val errorMessage = context.getString(R.string.chat_page_drawer_hermes_failed)
+        if (assistantId == null) {
+            toaster.show(errorMessage, type = ToastType.Warning)
+            return
+        }
+        openingHermes = true
+        scope.launch {
+            val progress = if (create) null else toaster.showProgress(
+                context.getString(R.string.chat_page_drawer_hermes_loading),
+            )
+            try {
+                val result = if (create) {
+                    HermesBotChat.Found(Uuid.random())
+                } else {
+                    drawerVm.findLatestHermesBotChat(assistantId)
+                }
+                when (result) {
+                    is HermesBotChat.Found -> {
+                        if (drawerVm.selectHermesBot(assistantId)) {
+                            navigateToChatPage(navController, result.id)
+                        } else {
+                            toaster.show(errorMessage, type = ToastType.Warning)
+                        }
+                    }
+                    HermesBotChat.Empty -> emptyHermesBotId = assistantId
+                    HermesBotChat.Unavailable -> toaster.show(errorMessage, type = ToastType.Warning)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("ChatDrawer", "Could not open Hermes chat", e)
+                toaster.show(errorMessage, type = ToastType.Warning)
+            } finally {
+                progress?.dismiss()
+                openingHermes = false
+            }
+        }
+    }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -409,125 +454,57 @@ fun ChatDrawerContent(
                 )
             }
 
-            // 助手选择器
-            AssistantPicker(
-                settings = settings,
-                onSelectAssistant = { assistant ->
-                    val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
-                    scope.launch {
-                        updateJob.join()
-                        val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                            Uuid.random()
-                        } else {
-                            repo.getConversationsOfAssistant(assistant.id)
-                                .first()
-                                .firstOrNull()
-                                ?.id ?: Uuid.random()
-                        }
-                        navigateToChatPage(navigator = navController, chatId = id)
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                onClickSetting = {
-                    val currentAssistantId = settings.assistantId
-                    navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
-                }
-            )
-
             Row(
-                horizontalArrangement = Arrangement.SpaceAround,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
+                    .padding(horizontal = 8.dp),
             ) {
-                DrawerAction(
-                    icon = {
-                        Icon(
-                            imageVector = HugeIcons.LookTop,
-                            contentDescription = stringResource(R.string.assistant_page_title)
+                val openBot = { openHermesBot(hermesBot?.id) }
+                Surface(
+                    onClick = openBot,
+                    enabled = !openingHermes,
+                    shape = CircleShape,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        UIAvatar(
+                            name = HERMES_BOT_NAME,
+                            value = hermesBot?.avatar ?: Avatar.Dummy,
+                            onClick = openBot,
                         )
-                    },
-                    label = {
-                        Text(stringResource(R.string.assistant_page_title))
-                    },
-                    onClick = openHermes@{
-                        if (openingHermes) return@openHermes
-                        openingHermes = true
+                        Text(HERMES_BOT_NAME, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                DrawerAssistantSwitch(
+                    settings = settings,
+                    onSelectAssistant = { assistant ->
+                        val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
                         scope.launch {
-                            try {
-                                val chatId = drawerVm.selectLatestHermesConversation()
-                                when (chatId) {
-                                    null -> toaster.show(
-                                        drawerVm.hermesSyncError.value ?: "没有可恢复的 Hermes 会话",
-                                        type = ToastType.Warning,
-                                    )
-                                    current.id -> onCloseDrawer()
-                                    else -> navigateToChatPage(navController, chatId)
-                                }
-                            } finally {
-                                openingHermes = false
+                            updateJob.join()
+                            val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                                Uuid.random()
+                            } else {
+                                repo.getConversationsOfAssistant(assistant.id)
+                                    .first()
+                                    .firstOrNull()
+                                    ?.id ?: Uuid.random()
                             }
+                            navigateToChatPage(navController, id)
                         }
                     },
                 )
 
-                Box {
-                    DrawerAction(
-                        icon = {
-                            Icon(HugeIcons.Sparkles, "Menu")
-                        },
-                        label = {
-                            Text(stringResource(R.string.menu))
-                        },
-                        onClick = {
-                            showMenuPopup = true
-                        },
-                    )
-                    DropdownMenu(
-                        expanded = showMenuPopup,
-                        onDismissRequest = { showMenuPopup = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_page_menu_image_generation)) },
-                            leadingIcon = { Icon(HugeIcons.Image02, null) },
-                            onClick = {
-                                showMenuPopup = false
-                                navController.navigate(Screen.ImageGen)
-                            }
-                        )
-                    }
-                }
-
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
-                    },
-                    label = {
-                        Text(stringResource(R.string.favorite_page_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Favorite)
-                    },
-                )
-
-                DrawerAction(
-                    icon = {
-                        Icon(HugeIcons.ChartColumn, "统计数据")
-                    },
-                    label = {
-                        Text("统计数据")
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Stats)
-                    },
-                )
-
-                Spacer(Modifier.weight(1f))
-
-                DrawerAction(
-                    icon = {
-                        Icon(HugeIcons.Settings03, null)
+                        Icon(HugeIcons.Settings03, stringResource(R.string.settings))
                     },
                     label = { Text(stringResource(R.string.settings)) },
                     onClick = {
@@ -536,6 +513,27 @@ fun ChatDrawerContent(
                 )
             }
         }
+    }
+
+    emptyHermesBotId?.let { assistantId ->
+        AlertDialog(
+            onDismissRequest = { emptyHermesBotId = null },
+            title = { Text(HERMES_BOT_NAME) },
+            text = { Text(stringResource(R.string.chat_page_drawer_hermes_empty)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    emptyHermesBotId = null
+                    openHermesBot(assistantId, create = true)
+                }) {
+                    Text(stringResource(R.string.chat_page_new_chat))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { emptyHermesBotId = null }) {
+                    Text(stringResource(R.string.chat_page_cancel))
+                }
+            },
+        )
     }
 
     // 昵称编辑对话框
