@@ -55,7 +55,6 @@ import me.rerere.ai.provider.providers.hermes.HermesTodoItem
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.provider.providers.hermes.HermesTodoStatus
 import me.rerere.ai.provider.providers.hermes.HermesToolMeta
-import me.rerere.ai.provider.providers.hermes.hermesKanbanStatusLabel
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -66,18 +65,16 @@ import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.Hourglass
-import me.rerere.hugeicons.stroke.Layers01
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.Tick01
-import me.rerere.rikkahub.data.hermes.HermesKanbanUiState
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.ui.components.DotLoading
 
 /**
- * 中屏顶部常驻状态条上的六个位（从左到右固定顺序）：
- * 连接状态、上下文用量、待办进度、后台任务、子 Agent、看板任务。
+ * 中屏顶部常驻状态条上的五个位（从左到右固定顺序）：
+ * 连接状态、上下文用量、待办进度、后台任务、子 Agent。
  *
  * 每个位点开后在它下方浮出面板（Popup，不占布局高度，聊天列表不跟着动）。
  */
@@ -87,7 +84,6 @@ enum class ChatStatusPanel {
     TODO,
     BACKGROUND,
     SUBAGENT,
-    KANBAN,
 }
 
 enum class ChatStatusSlotTone {
@@ -139,11 +135,10 @@ fun extractRunningSubagents(conversation: Conversation): List<ChatRunningSubagen
 }
 
 /**
- * 组装顶部状态条的六个位：位置固定，没内容时只置灰（不隐藏），避免宽度跳动。
+ * 组装顶部状态条的五个位：位置固定，没内容时只置灰（不隐藏），避免宽度跳动。
  *
  * - 连接状态：永远有位；断线变红，点开面板里给重连。
  * - 上下文 / 待办 / 后台 / 子 Agent：没数据时置灰不可点。
- * - 看板：还没读到服务端结果前置灰；服务端没有该接口时仍可点开看提示。
  */
 fun buildChatStatusTopSlots(
     connectionState: HermesConnectionState,
@@ -151,14 +146,12 @@ fun buildChatStatusTopSlots(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
-    kanban: HermesKanbanUiState?,
 ): List<ChatStatusTopSlot> = listOf(
     buildConnectionSlot(connectionState, metrics, todoState),
     buildUsageSlot(metrics),
     buildTodoSlot(todoState),
     buildBackgroundSlot(backgroundTasks),
     buildSubagentSlot(runningSubagents),
-    buildKanbanSlot(kanban),
 )
 
 private fun buildConnectionSlot(
@@ -235,19 +228,6 @@ private fun buildSubagentSlot(subagents: List<ChatRunningSubagent>): ChatStatusT
     tone = if (subagents.isEmpty()) ChatStatusSlotTone.NORMAL else ChatStatusSlotTone.ACTIVE,
 )
 
-private fun buildKanbanSlot(kanban: HermesKanbanUiState?): ChatStatusTopSlot {
-    val count = kanban?.taskCount ?: 0
-    val running = kanban?.runningCount ?: 0
-    return ChatStatusTopSlot(
-        panel = ChatStatusPanel.KANBAN,
-        label = "看板",
-        badge = "$count",
-        // 还没问过服务端前置灰；问过之后即使服务端不支持也让点开看说明。
-        enabled = kanban?.supported != null,
-        tone = if (running > 0) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
-    )
-}
-
 /**
  * 中屏顶部（TopBar 下方）那条常驻状态条。连接正常时也在，不隐藏。
  */
@@ -258,7 +238,6 @@ fun ChatStatusTopBar(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
-    kanban: HermesKanbanUiState?,
     expandedPanel: ChatStatusPanel?,
     onExpandedPanelChange: (ChatStatusPanel?) -> Unit,
     onRetryConnect: () -> Unit,
@@ -266,14 +245,13 @@ fun ChatStatusTopBar(
     onOpenBackgroundTasksSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val slots = remember(connectionState, metrics, todoState, backgroundTasks, runningSubagents, kanban) {
+    val slots = remember(connectionState, metrics, todoState, backgroundTasks, runningSubagents) {
         buildChatStatusTopSlots(
             connectionState = connectionState,
             metrics = metrics,
             todoState = todoState,
             backgroundTasks = backgroundTasks,
             runningSubagents = runningSubagents,
-            kanban = kanban,
         )
     }
 
@@ -331,7 +309,6 @@ fun ChatStatusTopBar(
                         todoState = todoState,
                         backgroundTasks = backgroundTasks,
                         runningSubagents = runningSubagents,
-                        kanban = kanban,
                         onRetryConnect = onRetryConnect,
                         onStopBackgroundTask = onStopBackgroundTask,
                         onOpenBackgroundTasksSheet = {
@@ -353,7 +330,6 @@ private fun StatusPanelContent(
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
-    kanban: HermesKanbanUiState?,
     onRetryConnect: () -> Unit,
     onStopBackgroundTask: suspend (String) -> Unit,
     onOpenBackgroundTasksSheet: () -> Unit,
@@ -377,8 +353,6 @@ private fun StatusPanelContent(
         )
 
         ChatStatusPanel.SUBAGENT -> StatusSubagentPanelContent(subagents = runningSubagents)
-
-        ChatStatusPanel.KANBAN -> StatusKanbanPanelContent(kanban = kanban)
     }
 }
 
@@ -507,83 +481,6 @@ private fun StatusConnectionPanelContent(
         if (!summary.isConnected) {
             TextButton(onClick = onRetryConnect) {
                 Text("重新连接", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusKanbanPanelContent(kanban: HermesKanbanUiState?) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 320.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        val runningCount = kanban?.runningCount ?: 0
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(text = "看板任务", style = MaterialTheme.typography.titleSmallEmphasized)
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ) {
-                Text(
-                    text = buildString {
-                        append("未完成 ${kanban?.taskCount ?: 0}")
-                        if (runningCount > 0) append(" · 执行中 $runningCount")
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                )
-            }
-        }
-        val board = kanban?.board
-        val errorText = kanban?.error
-        when {
-            kanban == null || kanban.supported == null -> StatusPanelHint("正在读取服务端看板…")
-            kanban.supported == false -> StatusPanelHint("服务端未提供看板接口")
-            errorText != null -> StatusPanelHint(errorText)
-            board == null || board.isEmpty -> StatusPanelHint("看板上没有任务")
-            else -> {
-                val openTasks = board.openTasks
-                if (openTasks.isEmpty()) {
-                    StatusPanelHint("没有未完成的任务")
-                }
-                openTasks.forEach { task ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        ) {
-                            Text(
-                                text = hermesKanbanStatusLabel(task.status),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                            )
-                        }
-                        Text(
-                            text = task.title.ifBlank { task.id },
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
             }
         }
     }
@@ -965,5 +862,4 @@ private fun ChatStatusPanel.icon(): ImageVector = when (this) {
     ChatStatusPanel.TODO -> HugeIcons.CheckList
     ChatStatusPanel.BACKGROUND -> HugeIcons.ComputerTerminal01
     ChatStatusPanel.SUBAGENT -> HugeIcons.AiBrain01
-    ChatStatusPanel.KANBAN -> HugeIcons.Layers01
 }
