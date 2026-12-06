@@ -611,9 +611,9 @@ private fun AddButton(
     var showSheet by remember { mutableStateOf(false) }
     val templates = remember(hermesOnly, includeHermesOption) {
         if (hermesOnly) {
-            listOf(ProviderSetting.Hermes())
+            listOf<ProviderSetting>(ProviderSetting.Hermes())
         } else {
-            buildList {
+            buildList<ProviderSetting> {
                 add(ProviderSetting.OpenAI())
                 add(ProviderSetting.Google())
                 add(ProviderSetting.Claude())

@@ -74,7 +74,7 @@ internal class HermesSearchCache(private val database: AppDatabase) {
             oldRowid != null -> {
                 db.execSQL(
                     "UPDATE message_fts SET text = ? WHERE rowid = ? AND text <> ?",
-                    arrayOf(text, oldRowid, text),
+                    arrayOf<Any?>(text, oldRowid, text),
                 )
                 oldRowid
             }
@@ -94,7 +94,7 @@ internal class HermesSearchCache(private val database: AppDatabase) {
                 INSERT INTO hermes_search_message(conversation_id, message_id, created_at, message_json, fts_rowid)
                 VALUES (?, ?, ?, ?, ?)
                 """.trimIndent(),
-                arrayOf(conversationId, messageId, message.createdAt.toString(), json, newRowid),
+                arrayOf<Any?>(conversationId, messageId, message.createdAt.toString(), json, newRowid),
             )
         } else {
             db.execSQL(
@@ -102,7 +102,7 @@ internal class HermesSearchCache(private val database: AppDatabase) {
                 UPDATE hermes_search_message SET created_at = ?, message_json = ?, fts_rowid = ?
                 WHERE conversation_id = ? AND message_id = ?
                 """.trimIndent(),
-                arrayOf(message.createdAt.toString(), json, newRowid, conversationId, messageId),
+                arrayOf<Any?>(message.createdAt.toString(), json, newRowid, conversationId, messageId),
             )
         }
     }
