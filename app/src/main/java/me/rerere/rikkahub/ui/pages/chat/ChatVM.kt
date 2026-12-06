@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.ui.UIMessage
@@ -58,10 +59,11 @@ import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
-import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
+import me.rerere.rikkahub.ui.components.ai.BackgroundTaskUi
+import me.rerere.rikkahub.ui.components.ai.toBackgroundTaskUi
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
@@ -333,11 +335,54 @@ class ChatVM(
     fun resumeMessageQueue() = chatService.resumeInbox(_conversationId)
 
     // 这个会话启动的后台命令，按启动时间排序
-    val backgroundTasks: StateFlow<List<BackgroundShellTask>> = backgroundShellManager.tasks
-        .map { tasks -> tasks.values.filter { it.conversationId == _conversationId }.sortedBy { it.startedAt } }
+    val localBackgroundTasks: StateFlow<List<BackgroundTaskUi>> = backgroundShellManager.tasks
+        .map { tasks ->
+            tasks.values.filter { it.conversationId == _conversationId }.sortedBy { it.startedAt }
+                .map { BackgroundTaskUi.Local(it) }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    suspend fun stopBackgroundTask(id: String) = backgroundShellManager.stop(id)
+    val hermesBackgroundTasks: StateFlow<List<BackgroundTaskUi>> = combine(
+        hermesConnectionState,
+        hermesSessionHub.observeProcesses(_conversationId),
+    ) { connection, processes ->
+        if (connection == HermesConnectionState.CONNECTED) {
+            processes.map { it.toBackgroundTaskUi() }
+        } else {
+            emptyList()
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
+
+    suspend fun stopBackgroundTask(task: BackgroundTaskUi): String? {
+        if (task is BackgroundTaskUi.Remote) {
+            return try {
+                hermesSessionHub.killProcess(_conversationId, task.id)
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesRpcException) {
+                Log.w(TAG, "Failed to kill Hermes process ${task.id}", e)
+                val detail = listOfNotNull(
+                    e.reason?.takeIf { it.isNotBlank() },
+                    e.message?.takeIf { it.isNotBlank() },
+                ).distinct().joinToString("：")
+                val codeSuffix = e.code?.let { " ($it)" }.orEmpty()
+                if (detail.isNotEmpty()) "RPC 报错$codeSuffix：$detail" else "RPC 报错$codeSuffix"
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to kill Hermes process ${task.id}", e)
+                e.message?.takeIf { it.isNotBlank() } ?: "停止远程进程失败：${e.javaClass.simpleName}"
+            }
+        }
+        return try {
+            backgroundShellManager.stop(task.id)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to stop background task ${task.id}", e)
+            "停止后台任务失败"
+        }
+    }
 
     // 生成完成
     val generationDoneFlow: SharedFlow<Uuid> = chatService.generationDoneFlow
