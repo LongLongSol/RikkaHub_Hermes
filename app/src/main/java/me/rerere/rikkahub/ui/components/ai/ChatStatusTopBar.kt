@@ -119,7 +119,9 @@ data class ExternalAgentProcess(
     val sampledAtMillis: Long?,
 )
 
-private val RUNNING_SUBAGENT_STATUSES = setOf("running", "queued", "in_progress", "starting")
+// 服务端 SubagentStatus（tui_gateway/contracts/common.py）仅 queued / running 为非终态，
+// completed / failed / error / timeout / interrupted 均属 TERMINAL_SUBAGENT_STATUSES。
+private val RUNNING_SUBAGENT_STATUSES = setOf("running", "queued")
 
 /**
  * 提取当前会话中仍在运行的子 Agent（仅运行/排队态展示；全部结束后数量归零）。
@@ -133,8 +135,9 @@ fun extractRunningSubagents(conversation: Conversation): List<ChatRunningSubagen
             if (!HermesToolMeta.isSubagent(part)) return@forEachIndexed
             val info = HermesToolMeta.extractSubagentInfo(part)
             val normalizedStatus = info.status?.lowercase()
-            val running = part.status == ServerToolStatus.IN_PROGRESS ||
-                (normalizedStatus != null && normalizedStatus in RUNNING_SUBAGENT_STATUSES)
+            val running = part.status == ServerToolStatus.IN_PROGRESS &&
+                normalizedStatus != null &&
+                normalizedStatus in RUNNING_SUBAGENT_STATUSES
             if (!running) return@forEachIndexed
             result.add(
                 ChatRunningSubagent(
@@ -210,14 +213,16 @@ private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
     )
 }
 
-private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>, countAllTasks: Boolean): ChatStatusTopSlot {
+private fun buildBackgroundSlot(
+    tasks: List<BackgroundTaskUi>,
+    @Suppress("UNUSED_PARAMETER") countAllTasks: Boolean,
+): ChatStatusTopSlot {
     val runningCount = tasks.count { it.status == BackgroundTaskStatus.RUNNING }
-    val displayCount = if (countAllTasks || runningCount == 0) tasks.size else runningCount
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.BACKGROUND,
         label = "后台任务",
-        badge = "$displayCount",
-        enabled = tasks.isNotEmpty(),
+        badge = "$runningCount",
+        enabled = runningCount > 0,
         tone = if (runningCount > 0) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
 }
@@ -226,14 +231,18 @@ private fun buildSubagentSlot(
     subagents: List<ChatRunningSubagent>,
     externalAgents: List<ExternalAgentProcess>,
 ): ChatStatusTopSlot {
-    val total = subagents.size + externalAgents.size
-    val running = subagents.isNotEmpty() || externalAgents.any { it.process.status == HermesProcessStatus.RUNNING }
+    val runningSubagentCount = subagents.count {
+        val status = it.info.status?.lowercase()
+        status != null && status in RUNNING_SUBAGENT_STATUSES
+    }
+    val runningExternalCount = externalAgents.count { it.process.status == HermesProcessStatus.RUNNING }
+    val total = runningSubagentCount + runningExternalCount
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.SUBAGENT,
         label = "子代理",
         badge = "$total",
         enabled = total > 0,
-        tone = if (running) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
+        tone = if (total > 0) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
 }
 

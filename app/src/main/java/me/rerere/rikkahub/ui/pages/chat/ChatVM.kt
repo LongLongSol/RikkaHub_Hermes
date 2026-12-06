@@ -37,6 +37,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesProcessStatus
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
@@ -66,6 +67,7 @@ import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
+import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
@@ -356,10 +358,12 @@ class ChatVM(
 
     fun resumeMessageQueue() = chatService.resumeInbox(_conversationId)
 
-    // 这个会话启动的后台命令，按启动时间排序
+    // 这个会话仍在运行的后台命令，按启动时间排序（只过滤展示层，不移除管理器里的历史记录）
     val localBackgroundTasks: StateFlow<List<BackgroundTaskUi>> = backgroundShellManager.tasks
         .map { tasks ->
-            tasks.values.filter { it.conversationId == _conversationId }.sortedBy { it.startedAt }
+            tasks.values
+                .filter { it.conversationId == _conversationId && it.status == BackgroundShellStatus.RUNNING }
+                .sortedBy { it.startedAt }
                 .map { BackgroundTaskUi.Local(it) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -372,8 +376,12 @@ class ChatVM(
             if (target == null || connection != HermesConnectionState.CONNECTED) {
                 return@connectionFlow flowOf(HermesChatProcesses())
             }
-            val ownedProcesses = hermesSessionHub.observeProcesses(_conversationId)
-            val agentUptimes: Flow<Map<String, Pair<Long, Long>?>> = ownedProcesses.map { processes ->
+            // 先按状态过滤（仅保留 status == "running"），再去重并按 ID 求差拆分外部代理与后台任务，
+            // 避免已退出的外部代理漏进后台列表；HermesSessionHub 内的原始进程记录保持不动。
+            val runningProcesses = hermesSessionHub.observeProcesses(_conversationId)
+                .map { processes -> processes.filter { it.status == HermesProcessStatus.RUNNING } }
+                .distinctUntilChanged()
+            val agentUptimes: Flow<Map<String, Pair<Long, Long>?>> = runningProcesses.map { processes ->
                 processes.filter { EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command) }
                     .associate { it.session_id to it.status }
             }.distinctUntilChanged().transformLatest { candidates ->
@@ -406,7 +414,7 @@ class ChatVM(
                 }
             }.onStart { emit(emptyMap()) }
 
-            combine(ownedProcesses, agentUptimes) { processes, uptimes ->
+            combine(runningProcesses, agentUptimes) { processes, uptimes ->
                 val uniqueProcesses = processes.distinctBy { it.session_id }
                 val agents = uniqueProcesses.filter {
                     it.session_id in uptimes && EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command)
