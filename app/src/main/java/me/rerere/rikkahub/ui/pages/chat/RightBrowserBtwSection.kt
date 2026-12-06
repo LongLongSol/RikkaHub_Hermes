@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.pages.chat
 
-import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,74 +12,59 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowUp02
-import me.rerere.hugeicons.stroke.Copy01
+import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Message01
-import me.rerere.rikkahub.data.hermes.HermesBtwEntry
-import me.rerere.rikkahub.data.hermes.HermesBtwStatus
-import me.rerere.rikkahub.utils.writeClipboardText
-import me.rerere.ui.components.DotLoading
+import me.rerere.hugeicons.stroke.PencilEdit01
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
+/**
+ * 右屏「侧问」分区：列出当前主对话下的所有侧问。
+ *
+ * 每条侧问都是服务端上的一条独立分支会话 —— 创建那一刻把主对话的转录整体复制进新会话
+ * （快照冻结），之后两边各写各的。所以点进去看到的是它自己的多轮历史，用的是主对话同一套
+ * 消息渲染（思考折叠、工具卡、审批卡、diff 全都在），这里只负责列表与入口。
+ */
 @Composable
 internal fun RightBrowserBtwSection(
     isHermes: Boolean,
-    entries: List<HermesBtwEntry>,
-    onAskBtw: (String) -> Unit,
-    onClearBtw: () -> Unit,
+    sideQuestions: List<HermesSideQuestion>,
+    busy: Boolean,
+    error: String?,
+    onCreate: () -> Unit,
+    onOpen: (HermesSideQuestion) -> Unit,
+    onRename: (HermesSideQuestion, String) -> Unit,
+    onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
-    var draft by rememberSaveable { mutableStateOf("") }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(entries.size, entries.lastOrNull()?.status) {
-        if (entries.isNotEmpty()) {
-            listState.animateScrollToItem(entries.lastIndex)
-        }
-    }
-
-    fun submit() {
-        val text = draft.trim()
-        if (text.isEmpty() || !isHermes) return
-        draft = ""
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        onAskBtw(text)
-    }
+    var renaming by remember { mutableStateOf<HermesSideQuestion?>(null) }
 
     Column(
         modifier = modifier
@@ -95,21 +79,66 @@ internal fun RightBrowserBtwSection(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "侧问 · 不打断主线，不写回主对话",
+                text = "侧问 · 开的时候冻结主对话快照，之后互不追踪",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (entries.isNotEmpty()) {
-                TextButton(onClick = onClearBtw) {
-                    Text("清空", style = MaterialTheme.typography.labelMedium)
+            TextButton(
+                onClick = onCreate,
+                enabled = isHermes && !busy,
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = HugeIcons.Add01,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = "新建侧问",
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(start = 4.dp),
+                )
+            }
+        }
+
+        if (error != null) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onDismissError) {
+                        Text("知道了", style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
         }
 
-        if (entries.isEmpty()) {
+        if (sideQuestions.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -128,15 +157,15 @@ internal fun RightBrowserBtwSection(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "侧问（btw）",
+                        text = "还没有侧问",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
                         text = if (isHermes) {
-                            "基于当前会话上下文单独提一个问题，通过 Hermes prompt.btw 独立回答，结果仅保留在此处。"
+                            "点右上「新建侧问」冻结当前主对话，之后可以在里面连续追问；主对话再怎么变都不会流进来。"
                         } else {
-                            "当前会话未连接 Hermes，切换至 Hermes 会话后即可发起侧问。"
+                            "当前会话未连接 Hermes，切换至 Hermes 会话后即可开侧问。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -146,205 +175,122 @@ internal fun RightBrowserBtwSection(
             }
         } else {
             LazyColumn(
-                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                items(entries, key = { it.id }) { entry ->
-                    BtwExchangeCard(
+                items(sideQuestions, key = { it.serverSessionId }) { entry ->
+                    SideQuestionRow(
                         entry = entry,
-                        onCopyAnswer = { answer ->
-                            context.writeClipboardText(answer)
-                            Toast.makeText(context, "已复制回复", Toast.LENGTH_SHORT).show()
-                        },
-                        onRetry = { onAskBtw(entry.question) },
+                        onOpen = { onOpen(entry) },
+                        onRename = { renaming = entry },
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                 }
             }
         }
+    }
 
-        Surface(
+    renaming?.let { entry ->
+        SideQuestionRenameDialog(
+            entry = entry,
+            onDismiss = { renaming = null },
+            onConfirm = { title ->
+                renaming = null
+                onRename(entry, title)
+            },
+        )
+    }
+}
+
+@Composable
+private fun SideQuestionRow(
+    entry: HermesSideQuestion,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+) {
+    Surface(
+        onClick = onOpen,
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                .padding(start = 10.dp, end = 2.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draft.isEmpty()) {
-                        Text(
-                            text = if (isHermes) "就当前对话提一个侧问题…" else "仅 Hermes 会话可用",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        enabled = isHermes,
-                        maxLines = 3,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { submit() }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                FilledIconButton(
-                    onClick = { submit() },
-                    enabled = isHermes && draft.isNotBlank(),
-                    shape = CircleShape,
-                    modifier = Modifier.size(38.dp),
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.ArrowUp02,
-                        contentDescription = "发送侧问",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+            Text(
+                text = entry.label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = formatSideQuestionTime(entry.createdAtMillis),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(onClick = onRename, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = HugeIcons.PencilEdit01,
+                    contentDescription = "重命名侧问 ${entry.label}",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun BtwExchangeCard(
-    entry: HermesBtwEntry,
-    onCopyAnswer: (String) -> Unit,
-    onRetry: () -> Unit,
+private fun SideQuestionRenameDialog(
+    entry: HermesSideQuestion,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // 提问气泡（右对齐）
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    var draft by remember(entry.serverSessionId) { mutableStateOf(entry.title) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("重命名侧问 ${entry.label}") },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                singleLine = true,
+                label = { Text("标题") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onConfirm(draft) }),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(draft) },
+                enabled = draft.isNotBlank(),
             ) {
-                Text(
-                    text = entry.question,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+                Text("保存")
             }
-        }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
 
-        // 回答卡片（左对齐）
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = if (entry.status == HermesBtwStatus.FAILED) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            },
-            contentColor = if (entry.status == HermesBtwStatus.FAILED) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = when (entry.status) {
-                            HermesBtwStatus.PENDING -> "正在回答…"
-                            HermesBtwStatus.COMPLETED -> "侧问回复"
-                            HermesBtwStatus.FAILED -> "侧问失败"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (entry.status == HermesBtwStatus.FAILED) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                    if (entry.status == HermesBtwStatus.COMPLETED && entry.answer.isNotBlank()) {
-                        IconButton(
-                            onClick = { onCopyAnswer(entry.answer) },
-                            modifier = Modifier.size(28.dp),
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Copy01,
-                                contentDescription = "复制回复",
-                                modifier = Modifier.size(15.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    } else if (entry.status == HermesBtwStatus.FAILED) {
-                        TextButton(onClick = onRetry) {
-                            Text("重试", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-
-                when (entry.status) {
-                    HermesBtwStatus.PENDING -> {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            DotLoading(size = 8.dp)
-                            Text(
-                                text = "基于当前会话上下文生成中…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-
-                    HermesBtwStatus.COMPLETED -> {
-                        SelectionContainer {
-                            Text(
-                                text = entry.answer,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-
-                    HermesBtwStatus.FAILED -> {
-                        Text(
-                            text = entry.errorMessage ?: "侧问请求失败",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                    }
-                }
-            }
-        }
-    }
+internal fun formatSideQuestionTime(millis: Long): String {
+    if (millis <= 0L) return ""
+    val formatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+    return Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(formatter)
 }

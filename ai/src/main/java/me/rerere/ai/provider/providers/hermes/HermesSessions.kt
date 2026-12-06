@@ -175,6 +175,8 @@ class HermesRestUnsupportedException(message: String) : IOException(message)
 
 private class HermesSessionNotFoundException(message: String) : IOException(message)
 
+private fun newRequestId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
 private class RestUnauthorizedException(val statusCode: Int) : IOException("HTTP $statusCode")
 
 data class HermesOpenedSession(
@@ -464,6 +466,71 @@ class HermesSessions(
             put("title", title)
         }).string("title") ?: throw IOException("Hermes 响应缺少新标题")
     }
+
+    /**
+     * `session.mutate`：canonical 传输上唯一的会话变更入口（标题、分支、归档等）。
+     * `expected_revision` / `expected_generation` 是乐观锁；冲突时服务端把新的栅栏值放在
+     * `error.data.revision` / `error.data.execution_generation` 里，这里按官方契约重试一次。
+     */
+    suspend fun mutate(
+        id: String,
+        operation: String,
+        payload: JsonObject = JsonObject(emptyMap()),
+        profile: String? = null,
+        requestId: String = newRequestId(),
+        expectedRevision: Int = 0,
+        expectedGeneration: Int? = null,
+    ): JsonObject {
+        val wire = socket.connect()
+        fun frame(revision: Int, generation: Int?) = buildJsonObject {
+            put("session_id", id)
+            put("request_id", requestId)
+            put("operation", operation)
+            put("expected_revision", revision)
+            generation?.let { put("expected_generation", it) }
+            put("payload", payload)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        }
+        return try {
+            wire.rpc("session.mutate", frame(expectedRevision, expectedGeneration))
+        } catch (e: HermesRpcException) {
+            val reason = e.reason.orEmpty()
+            if (reason != "revision_conflict" && reason != "stale_generation") throw e
+            val revision = e.intField("revision") ?: throw e
+            val generation = e.intField("execution_generation") ?: expectedGeneration
+            wire.rpc("session.mutate", frame(revision, generation))
+        }
+    }
+
+    /**
+     * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话
+     * （`session.mutate operation=branch` 不传 `through_message_id` 即整条复制），
+     * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。
+     * 返回新会话的服务端 ID。
+     */
+    suspend fun branch(
+        parentId: String,
+        title: String,
+        profile: String? = null,
+    ): String {
+        val result = mutate(
+            id = parentId,
+            operation = "branch",
+            payload = buildJsonObject { put("title", title) },
+            profile = profile,
+        )
+        return result.string("branched_session_id")
+            ?: throw IOException("Hermes 响应缺少分支会话 ID")
+    }
+
+    /** 改标题（canonical：`session.mutate operation=rename`）。 */
+    suspend fun renameStored(id: String, title: String, profile: String? = null): String =
+        mutate(
+            id = id,
+            operation = "rename",
+            payload = buildJsonObject { put("title", title) },
+            profile = profile,
+        ).string("title") ?: title
 
     suspend fun delete(id: String, profile: String? = null) {
         val result = socket.connect().rpc("session.delete", buildJsonObject {

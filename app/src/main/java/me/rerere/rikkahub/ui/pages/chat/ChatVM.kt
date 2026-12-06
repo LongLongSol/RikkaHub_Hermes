@@ -46,6 +46,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesBtwEntry
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesTarget
@@ -118,6 +119,12 @@ class ChatVM(
 
     val hermesBtwEntries: StateFlow<List<HermesBtwEntry>> =
         hermesSessionHub.observeBtwEntries(_conversationId)
+
+    /** 当前主对话下的所有侧问（独立分支会话），按序号正序。 */
+    val hermesSideQuestions: StateFlow<List<HermesSideQuestion>> =
+        hermesSessionHub.sideQuestions.all
+            .map { list -> list.filter { it.parentConversationId == _conversationId.toString() } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val hermesError: StateFlow<Throwable?> =
         hermesSessionHub.observeError(_conversationId)
@@ -554,6 +561,62 @@ class ChatVM(
 
     fun clearHermesBtw() {
         hermesSessionHub.clearBtwEntries(_conversationId)
+    }
+
+    // ---- 侧问：每个侧问是一条独立的多轮分支会话 ----
+
+    /** 新建侧问时的忙碌标志（分支是一次网络往返，右屏要能显示进度）。 */
+    var sideQuestionBusy by mutableStateOf(false)
+        private set
+
+    var sideQuestionError by mutableStateOf<String?>(null)
+        private set
+
+    /** 新建成功后置为新会话 ID，ChatPage 消费它进入该侧问；消费后调用 [consumeOpenedSideQuestion]。 */
+    var openedSideQuestionConversationId by mutableStateOf<Uuid?>(null)
+        private set
+
+    fun consumeOpenedSideQuestion() {
+        openedSideQuestionConversationId = null
+    }
+
+    fun dismissSideQuestionError() {
+        sideQuestionError = null
+    }
+
+    /** 新建侧问：服务端在**此刻**对主对话做分支快照，返回属于它自己的独立会话。 */
+    fun createHermesSideQuestion() {
+        if (sideQuestionBusy) return
+        val target = hermesTarget.value
+        if (target == null) {
+            sideQuestionError = "当前对话未连接 Hermes"
+            return
+        }
+        sideQuestionBusy = true
+        sideQuestionError = null
+        viewModelScope.launch {
+            try {
+                val entry = hermesSessionHub.createSideQuestion(_conversationId, target)
+                openedSideQuestionConversationId = Uuid.parse(entry.conversationId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                sideQuestionError = e.message?.takeIf { it.isNotBlank() } ?: "新建侧问失败"
+            } finally {
+                sideQuestionBusy = false
+            }
+        }
+    }
+
+    fun renameHermesSideQuestion(entry: HermesSideQuestion, title: String) {
+        val target = hermesTarget.value ?: return
+        viewModelScope.launch {
+            runCatching { hermesSessionHub.renameSideQuestion(entry, target, title) }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    sideQuestionError = e.message?.takeIf { it.isNotBlank() } ?: "重命名侧问失败"
+                }
+        }
     }
 
     fun toggleMessageFavorite(node: MessageNode) {

@@ -318,6 +318,21 @@ private fun ChatPageContent(
     val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
     val hermesBtwEntries by vm.hermesBtwEntries.collectAsStateWithLifecycle()
+    val hermesSideQuestions by vm.hermesSideQuestions.collectAsStateWithLifecycle()
+
+    // 新建侧问成功后直接进入它：这条分支会话已经带着冻结的主对话快照，用户从第一句侧问开始。
+    LaunchedEffect(vm.openedSideQuestionConversationId) {
+        val target = vm.openedSideQuestionConversationId ?: return@LaunchedEffect
+        vm.consumeOpenedSideQuestion()
+        navController.navigate(
+            Screen.Chat(
+                id = target.toString(),
+                text = null,
+                files = emptyList(),
+                nodeId = null,
+            ),
+        )
+    }
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val runningSubagents = remember(conversation.messageNodes) {
@@ -705,9 +720,23 @@ private fun ChatPageContent(
                     RightBrowserScreen(
                         conversation = conversation,
                         isHermes = isHermes,
-                        btwEntries = hermesBtwEntries,
-                        onAskBtw = vm::askHermesBtw,
-                        onClearBtw = vm::clearHermesBtw,
+                        sideQuestions = hermesSideQuestions,
+                        sideQuestionBusy = vm.sideQuestionBusy,
+                        sideQuestionError = vm.sideQuestionError,
+                        onCreateSideQuestion = vm::createHermesSideQuestion,
+                        onOpenSideQuestion = { entry ->
+                            // 侧问是独立会话：推进导航栈而不是替换，返回键能回到原主对话。
+                            navController.navigate(
+                                Screen.Chat(
+                                    id = entry.conversationId,
+                                    text = null,
+                                    files = emptyList(),
+                                    nodeId = null,
+                                ),
+                            )
+                        },
+                        onRenameSideQuestion = vm::renameHermesSideQuestion,
+                        onDismissSideQuestionError = vm::dismissSideQuestionError,
                         state = rightBrowserState,
                         onStateChange = { rightBrowserState = it },
                         onExitRightScreen = { previewMode = false },

@@ -146,6 +146,7 @@ class HermesSessionHub(
     private val folderRepo: FolderRepository,
     private val okHttpClient: OkHttpClient,
     val registry: HermesSessionRegistry,
+    val sideQuestions: SideQuestionIndex,
 ) {
     private data class SessionsPoolEntry(
         val signature: String,
@@ -404,6 +405,11 @@ class HermesSessionHub(
             val folderCache = HashMap<String, Uuid>()
             for (summary in summaries) {
                 seenServerIds.add(summary.id)
+                // 侧问会话同步到摘要时刷新其内容摘要，右屏搜索才能按内容命中（非侧问会话此处是空操作）。
+                sideQuestions.updateSnippet(
+                    summary.id,
+                    listOf(summary.title, summary.preview).filter { it.isNotBlank() }.joinToString(" "),
+                )
                 val workspaceName = normalizeHermesWorkspaceName(summary.workspace)
                 val previousBinding = registry.getByRemoteKey(
                     providerId = target.provider.id,
@@ -514,6 +520,75 @@ class HermesSessionHub(
         val binding = registry.getByConversationId(conversationId) ?: return title
         val sessions = sessionsFor(target.provider)
         return sessions.rename(binding.serverSessionId, title, profile = target.profileName)
+    }
+
+    // ---- 侧问：快照式独立分支会话 ----
+
+    /** 当前主对话下的侧问，按序号正序。 */
+    fun sideQuestionsOf(conversationId: Uuid): List<HermesSideQuestion> =
+        sideQuestions.of(conversationId.toString())
+
+    /**
+     * 新建侧问。
+     *
+     * 机制：`session.mutate operation=branch`（canonical 传输上唯一可用的分支入口，TUI 的
+     * `session.branch` 不在客户端白名单里）。不传 `through_message_id` 时服务端把主会话**此刻**
+     * 整条活跃转录的行复制进子会话，之后父子各自追加消息，互不影响 —— 即「快照冻结」。
+     * 子会话是服务端普通会话，因此 `prompt.submit` 天然多轮。
+     */
+    suspend fun createSideQuestion(
+        conversationId: Uuid,
+        target: HermesTarget,
+    ): HermesSideQuestion {
+        val binding = registry.getByConversationId(conversationId)
+            ?: throw IOException("当前对话还没有 Hermes 会话，先发一条消息再开侧问")
+        val parent = conversationRepo.getConversationById(conversationId)
+        val ordinal = sideQuestions.nextOrdinal(conversationId.toString())
+        val title = "侧问 #$ordinal"
+        val childServerId = sessionsFor(target.provider)
+            .branch(binding.serverSessionId, title, profile = target.profileName)
+        val childConversationId = registry.resolveOrRegisterSynced(
+            providerId = target.provider.id,
+            profileKey = target.profileKey,
+            serverSessionId = childServerId,
+            syncedWorkspace = binding.syncedWorkspace,
+        )
+        val now = java.time.Instant.now()
+        val stub = (parent ?: throw IOException("找不到当前对话")).copy(
+            id = childConversationId,
+            title = title,
+            messageNodes = emptyList(),
+            createAt = now,
+            updateAt = now,
+            isPinned = false,
+        )
+        conversationRepo.upsertRemoteSummary(stub)
+        return sideQuestions.add(
+            HermesSideQuestion(
+                serverSessionId = childServerId,
+                conversationId = childConversationId.toString(),
+                parentConversationId = conversationId.toString(),
+                ordinal = ordinal,
+                title = title,
+                createdAtMillis = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    /** 重命名侧问：服务端标题（canonical `session.mutate operation=rename`）+ 本地列表标题。 */
+    suspend fun renameSideQuestion(
+        entry: HermesSideQuestion,
+        target: HermesTarget,
+        title: String,
+    ): HermesSideQuestion {
+        val clean = title.trim()
+        if (clean.isEmpty()) return entry
+        runCatching { sessionsFor(target.provider).renameStored(entry.serverSessionId, clean, profile = target.profileName) }
+        val updated = sideQuestions.rename(entry.serverSessionId, clean) ?: entry
+        runCatching {
+            Uuid.parse(entry.conversationId).let { conversationRepo.updateTitle(it, clean) }
+        }
+        return updated
     }
 
     /**

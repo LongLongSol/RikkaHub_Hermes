@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
+import androidx.paging.filter
 import androidx.paging.insertSeparators
 import androidx.paging.map
 import kotlinx.coroutines.flow.Flow
@@ -82,6 +83,7 @@ class ChatDrawerVM(
             Triple(assistantId, folderId, sortOrder)
         }
             .flatMapLatest { (assistantId, folderId, sortOrder) ->
+                val sideQuestionIds = hermesSessionHub.sideQuestions.conversationIds()
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
@@ -89,6 +91,8 @@ class ChatDrawerVM(
                 }
                 paging.map { pagingData ->
                     pagingData
+                        // 侧问是主对话的分支，只在右屏「侧问」分区里出现，不污染左屏会话列表。
+                        .filter { conversation -> conversation.id.toString() !in sideQuestionIds }
                         .map { ConversationListItem.Item(it) }
                         .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
                             when {

@@ -60,6 +60,7 @@ import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.data.hermes.HermesBtwEntry
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
@@ -68,9 +69,13 @@ import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationD
 internal fun RightBrowserScreen(
     conversation: Conversation,
     isHermes: Boolean,
-    btwEntries: List<HermesBtwEntry>,
-    onAskBtw: (String) -> Unit,
-    onClearBtw: () -> Unit,
+    sideQuestions: List<HermesSideQuestion>,
+    sideQuestionBusy: Boolean,
+    sideQuestionError: String?,
+    onCreateSideQuestion: () -> Unit,
+    onOpenSideQuestion: (HermesSideQuestion) -> Unit,
+    onRenameSideQuestion: (HermesSideQuestion, String) -> Unit,
+    onDismissSideQuestionError: () -> Unit,
     state: RightBrowserState,
     onStateChange: (RightBrowserState) -> Unit,
     onExitRightScreen: () -> Unit,
@@ -126,10 +131,12 @@ internal fun RightBrowserScreen(
                         RightBrowserStartPage(
                             changesCount = recentDiffs.size,
                             deliverablesCount = deliverables.size,
-                            btwCount = btwEntries.size,
+                            btwCount = sideQuestions.size,
+                            sideQuestions = sideQuestions,
                             onOpenDestination = { destination ->
                                 onStateChange(state.openNewTab(destination))
                             },
+                            onOpenSideQuestion = onOpenSideQuestion,
                         )
                     }
 
@@ -162,9 +169,13 @@ internal fun RightBrowserScreen(
                     RightBrowserDestination.BTW -> {
                         RightBrowserBtwSection(
                             isHermes = isHermes,
-                            entries = btwEntries,
-                            onAskBtw = onAskBtw,
-                            onClearBtw = onClearBtw,
+                            sideQuestions = sideQuestions,
+                            busy = sideQuestionBusy,
+                            error = sideQuestionError,
+                            onCreate = onCreateSideQuestion,
+                            onOpen = onOpenSideQuestion,
+                            onRename = onRenameSideQuestion,
+                            onDismissError = onDismissSideQuestionError,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -410,10 +421,16 @@ private fun RightBrowserStartPage(
     changesCount: Int,
     deliverablesCount: Int,
     btwCount: Int,
+    sideQuestions: List<HermesSideQuestion>,
     onOpenDestination: (RightBrowserDestination) -> Unit,
+    onOpenSideQuestion: (HermesSideQuestion) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val entries = remember(query) { filterStartPageEntries(query) }
+    // 侧问按标题 / 序号 / 内容摘要命中，与分区入口一起出现在搜索结果里。
+    val matchedSideQuestions = remember(query, sideQuestions) {
+        if (query.isBlank()) emptyList() else sideQuestions.filter { it.matches(query) }
+    }
 
     Column(
         modifier = Modifier
@@ -507,13 +524,66 @@ private fun RightBrowserStartPage(
 
         Spacer(modifier = Modifier.height(28.dp))
 
-        if (entries.isEmpty()) {
+        if (matchedSideQuestions.isNotEmpty()) {
             Text(
-                text = "未找到匹配分区",
-                style = MaterialTheme.typography.bodySmall,
+                text = "侧问命中 ${matchedSideQuestions.size} 条",
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 24.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                matchedSideQuestions.forEach { entry ->
+                    Surface(
+                        onClick = { onOpenSideQuestion(entry) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = entry.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = entry.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = formatSideQuestionTime(entry.createdAtMillis),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(20.dp))
+        }
+
+        if (entries.isEmpty()) {
+            if (matchedSideQuestions.isEmpty()) {
+                Text(
+                    text = "未找到匹配分区",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 24.dp),
+                )
+            }
         } else {
             // 两列卡片网格：历史 / 变更 / 文件交付 / 侧问
             Column(

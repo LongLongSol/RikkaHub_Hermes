@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Call
@@ -149,7 +150,20 @@ private suspend fun fetchWsTicket(
     } ?: throw IOException("取票超时")
 }
 
-class HermesRpcException(val code: Long?, message: String) : IOException(message)
+/**
+ * 一次 JSON-RPC 错误响应。
+ * [data] 是服务端的 `error.data`：`reason` 之外的 `revision` / `execution_generation`
+ * 是 `session.mutate` 的冲突回执（`revision_conflict` / `stale_generation`），调用方据此重试一次。
+ */
+class HermesRpcException(
+    val code: Long?,
+    message: String,
+    val data: JsonObject? = null,
+) : IOException(message) {
+    val reason: String? get() = data?.string("reason")
+
+    fun intField(key: String): Int? = (data?.get(key) as? JsonPrimitive)?.intOrNull
+}
 
 /** A physical Hermes connection. RPC replies are matched by wire id, notifications by session id. */
 internal class HermesSessionSocket(
@@ -324,7 +338,8 @@ internal class HermesSessionSocket(
             val error = frame["error"] as? JsonObject
             if (error != null) {
                 throw HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
-                    error.string("message") ?: "Hermes 请求失败")
+                    error.string("message") ?: "Hermes 请求失败",
+                    error["data"] as? JsonObject)
             }
             return frame["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少 result")
         }

@@ -11,6 +11,7 @@ import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
+import me.rerere.rikkahub.data.hermes.SideQuestionIndex
 import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatFloatingTracker
@@ -146,6 +147,10 @@ val appModule = module {
     }
 
     single {
+        SideQuestionIndex(context = get())
+    }
+
+    single {
         HermesSessionHub(
             context = get(),
             appScope = get(),
@@ -154,6 +159,7 @@ val appModule = module {
             folderRepo = get(),
             okHttpClient = get(),
             registry = get(),
+            sideQuestions = get(),
         )
     }
 
