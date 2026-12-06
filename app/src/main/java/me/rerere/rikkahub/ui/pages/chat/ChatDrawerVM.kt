@@ -45,7 +45,7 @@ import kotlin.uuid.Uuid
 class ChatDrawerVM(
     private val context: Application,
     private val settingsStore: SettingsStore,
-    conversationRepo: ConversationRepository,
+    private val conversationRepo: ConversationRepository,
     private val folderRepo: FolderRepository,
     private val chatService: ChatService,
     private val memoryConsolidationScheduler: MemoryConsolidationScheduler,
@@ -188,6 +188,31 @@ class ChatDrawerVM(
                 hermesSessionHub.syncSessionsForAssistant(assistantId)
             }
         }
+    }
+
+    suspend fun selectLatestHermesConversation(): Uuid? {
+        val settings = settingsStore.awaitLoaded()
+        val assistants = settings.assistants.mapNotNull { assistant ->
+            val target = settings.resolveHermesTarget(assistant) ?: return@mapNotNull null
+            if (hermesSessionHub.hasCredentials(target.provider)) assistant to target else null
+        }
+        val (assistant, target) = assistants.firstOrNull { (_, target) -> target.profileName == null }
+            ?: assistants.firstOrNull()
+            ?: return null
+
+        hermesSessionHub.syncSessionsForAssistant(assistant.id)
+        val sideQuestionIds = sideQuestionConversationIds.first()
+        val latest = conversationRepo.getConversationsOfAssistant(assistant.id).first()
+            .asSequence()
+            .filter { SideQuestionListFilter.isVisibleInConversationList(it.id.toString(), sideQuestionIds) }
+            .filter { hermesSessionHub.isHermesBound(it.id) }
+            .filter { settings.resolveHermesTarget(it)?.provider?.id == target.provider.id }
+            .maxByOrNull { it.updateAt } ?: return null
+
+        if (settings.assistantId != assistant.id) {
+            settingsStore.selectAssistant(assistant.id)
+        }
+        return latest.id
     }
 
     fun dismissHermesSyncError() {

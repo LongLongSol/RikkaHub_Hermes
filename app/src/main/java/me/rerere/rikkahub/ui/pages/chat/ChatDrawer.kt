@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -68,18 +69,16 @@ import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.LookTop
+import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
-import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick01
-import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
-import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
@@ -90,7 +89,6 @@ import me.rerere.rikkahub.ui.components.ui.BackupReminderCard
 import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.UpdateCard
-import androidx.compose.ui.draw.clip
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.ui.toast.ToastType
@@ -111,6 +109,7 @@ fun ChatDrawerContent(
     vm: ChatVM,
     settings: Settings,
     current: Conversation,
+    onCloseDrawer: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -173,6 +172,7 @@ fun ChatDrawerContent(
 
     // Menu popup 状态
     var showMenuPopup by remember { mutableStateOf(false) }
+    var openingHermes by remember { mutableStateOf(false) }
 
     val updateCheckDisabledUntil = settings.displaySetting.updateCheckDisabledUntilEpochMillis
     var updateChecksEnabled by remember(updateCheckDisabledUntil) {
@@ -282,26 +282,28 @@ fun ChatDrawerContent(
                         drawerVm.selectFolder(folderId)
                         scope.launch { conversationListState.scrollToItem(0) }
                     },
-                    onCreate = { showCreateFolderDialog = true },
+                    onCreateFolder = { showCreateFolderDialog = true },
+                    onNewChat = { navigateToChatPage(navController) },
                     onRename = { folderToRename = it },
                     onDelete = { folderToDelete = it },
                     modifier = Modifier.weight(1f),
                 )
 
-                ConversationSortButton(
-                    sortOrder = settings.displaySetting.conversationSortOrder,
-                    onSortOrderChange = { sortOrder ->
-                        vm.updateSettings {
-                            it.copy(
-                                displaySetting = it.displaySetting.copy(
-                                    conversationSortOrder = sortOrder
-                                )
-                            )
-                        }
-                        // 换排序后回到顶部，否则会停留在原来滚动到的位置
-                        scope.launch { conversationListState.scrollToItem(0) }
-                    },
-                )
+                Box(
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .clickable { navController.navigate(Screen.MessageSearch) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Search01,
+                        contentDescription = stringResource(R.string.chat_page_search_chats),
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
         }
@@ -449,8 +451,24 @@ fun ChatDrawerContent(
                     label = {
                         Text(stringResource(R.string.assistant_page_title))
                     },
-                    onClick = {
-                        navController.navigate(Screen.Assistant)
+                    onClick = openHermes@{
+                        if (openingHermes) return@openHermes
+                        openingHermes = true
+                        scope.launch {
+                            try {
+                                val chatId = drawerVm.selectLatestHermesConversation()
+                                when (chatId) {
+                                    null -> toaster.show(
+                                        drawerVm.hermesSyncError.value ?: "没有可恢复的 Hermes 会话",
+                                        type = ToastType.Warning,
+                                    )
+                                    current.id -> onCloseDrawer()
+                                    else -> navigateToChatPage(navController, chatId)
+                                }
+                            } finally {
+                                openingHermes = false
+                            }
+                        }
                     },
                 )
 
@@ -795,16 +813,6 @@ fun ChatDrawerContent(
 @Composable
 private fun DrawerActions(navController: Navigator) {
     Column {
-        // 历史记录入口，行尾是搜索入口
-        DrawerEntry(
-            icon = HugeIcons.TransactionHistory,
-            text = stringResource(R.string.chat_page_history),
-            onClick = { navController.navigate(Screen.History) },
-            trailingIcon = HugeIcons.Search01,
-            trailingDescription = stringResource(R.string.chat_page_search_chats),
-            onTrailingClick = { navController.navigate(Screen.MessageSearch) },
-        )
-
         // 媒体创作入口
         DrawerEntry(
             icon = HugeIcons.ImageToVideo,
@@ -826,9 +834,6 @@ private fun DrawerEntry(
     icon: ImageVector,
     text: String,
     onClick: () -> Unit,
-    trailingIcon: ImageVector? = null,
-    trailingDescription: String? = null,
-    onTrailingClick: () -> Unit = {},
 ) {
     Surface(
         onClick = onClick,
@@ -838,44 +843,24 @@ private fun DrawerEntry(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            if (trailingIcon != null) {
-                // 不用 IconButton，它的 48dp 最小尺寸会把这一行撑得比其他行高
-                Box(
-                    modifier = Modifier
-                        .padding(end = 4.dp)
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onTrailingClick),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = trailingIcon,
-                        contentDescription = trailingDescription,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
 }
@@ -943,7 +928,8 @@ private fun ProjectSwitcher(
     folders: List<Folder>,
     selectedFolderId: Uuid?,
     onSelect: (Uuid?) -> Unit,
-    onCreate: () -> Unit,
+    onCreateFolder: () -> Unit,
+    onNewChat: () -> Unit,
     onRename: (Folder) -> Unit,
     onDelete: (Folder) -> Unit,
     modifier: Modifier = Modifier,
@@ -1082,64 +1068,17 @@ private fun ProjectSwitcher(
                 leadingIcon = { Icon(HugeIcons.FolderAdd, null, modifier = Modifier.size(18.dp)) },
                 onClick = {
                     expanded = false
-                    onCreate()
+                    onCreateFolder()
                 },
             )
-        }
-    }
-}
-
-@Composable
-private fun ConversationSortButton(
-    sortOrder: ConversationSortOrder,
-    onSortOrderChange: (ConversationSortOrder) -> Unit,
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    Box {
-        Surface(
-            onClick = { menuExpanded = true },
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            Tooltip(
-                tooltip = { Text(stringResource(R.string.chat_page_sort_conversations)) }
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Sorting01,
-                    contentDescription = stringResource(R.string.chat_page_sort_conversations),
-                    modifier = Modifier
-                        .padding(8.dp)
-                        .size(16.dp),
-                )
-            }
-        }
-        DropdownMenu(
-            expanded = menuExpanded,
-            onDismissRequest = { menuExpanded = false },
-        ) {
-            ConversationSortOrder.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            stringResource(
-                                when (option) {
-                                    ConversationSortOrder.UPDATE_TIME -> R.string.chat_page_sort_by_update_time
-                                    ConversationSortOrder.CREATE_TIME -> R.string.chat_page_sort_by_create_time
-                                }
-                            )
-                        )
-                    },
-                    trailingIcon = {
-                        if (option == sortOrder) {
-                            Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
-                        }
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        if (option != sortOrder) onSortOrderChange(option)
-                    }
-                )
-            }
+            DropdownMenuItem(
+                text = { Text("新建聊天") },
+                leadingIcon = { Icon(HugeIcons.MessageAdd01, null, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                    expanded = false
+                    onNewChat()
+                },
+            )
         }
     }
 }

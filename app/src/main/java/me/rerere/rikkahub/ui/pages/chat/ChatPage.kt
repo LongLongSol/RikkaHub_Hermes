@@ -82,7 +82,6 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
-import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Share04
@@ -97,7 +96,6 @@ import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
 import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
@@ -249,7 +247,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         navController = navController,
                         current = conversation,
                         vm = vm,
-                        settings = setting
+                        settings = setting,
+                        onCloseDrawer = { scope.launch { drawerState.close() } },
                     )
                 }
             ) {
@@ -433,9 +432,6 @@ private fun ChatPageContent(
                         drawerState = drawerState,
                         hazeState = hazeState,
                         showCapsuleBackground = listScrolledUnderTopBar,
-                        onNewChat = {
-                            navigateToChatPage(navController)
-                        },
                         onShowOverview = {
                             selectionState.selecting = false
                             previewMode = true
@@ -796,7 +792,6 @@ private fun TopBar(
     bigScreen: Boolean,
     hazeState: HazeState,
     showCapsuleBackground: Boolean,
-    onNewChat: () -> Unit,
     onShowOverview: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -885,13 +880,6 @@ private fun TopBar(
                 showBackground = showCapsuleBackground,
                 modifier = Modifier.padding(start = 4.dp, end = 8.dp),
             ) {
-                IconButton(
-                    onClick = {
-                        onNewChat()
-                    }
-                ) {
-                    Icon(HugeIcons.MessageAdd01, "New Message")
-                }
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
                     onEditTitle = { titleState.open(conversation.title) },
