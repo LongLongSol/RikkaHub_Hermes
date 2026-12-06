@@ -15,6 +15,7 @@ import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Zap
+import me.rerere.rikkahub.ui.hooks.ChatInputState
 import java.io.IOException
 
 internal data class HermesCompletionToken(
@@ -40,6 +41,9 @@ internal fun ChatCompletionContext.hermesToken(): HermesCompletionToken? {
     val end = (cursor until text.length).firstOrNull { text[it].isWhitespace() } ?: text.length
     return HermesCompletionToken(text.substring(start, cursor), start, end)
 }
+
+internal fun ChatInputState.hermesCompletionToken(): HermesCompletionToken? =
+    ChatCompletionContext(textContent.text.toString(), textContent.selection).hermesToken()
 
 private inline fun String.indexOfLastBefore(end: Int, predicate: (Char) -> Boolean): Int =
     (end - 1 downTo 0).firstOrNull { predicate(this[it]) } ?: -1

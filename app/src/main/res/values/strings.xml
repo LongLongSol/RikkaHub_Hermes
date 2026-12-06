@@ -2004,4 +2004,6 @@
   <string name="hermes_reasoning_effort_title">Reasoning effort</string>
   <string name="hermes_reasoning_switch_failed">Failed to update reasoning effort</string>
   <string name="hermes_reasoning_unsupported">Not supported by current model</string>
+  <string name="chat_input_hermes_palette_unavailable">Command palette unavailable: Hermes is not ready</string>
+  <string name="chat_input_hermes_palette_loading">Loading…</string>
 </resources>

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
@@ -118,7 +119,10 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
+import me.rerere.rikkahub.ui.components.ai.completion.HERMES_PALETTE_TAG
 import me.rerere.rikkahub.ui.components.ai.completion.HermesComposerPaletteRows
+import me.rerere.rikkahub.ui.components.ai.completion.HermesComposerPaletteStatus
+import me.rerere.rikkahub.ui.components.ai.completion.hermesCompletionToken
 import me.rerere.rikkahub.ui.components.ai.completion.rememberHermesComposerPalette
 import me.rerere.rikkahub.ui.components.ui.KeepScreenOn
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
@@ -128,6 +132,7 @@ import me.rerere.rikkahub.ui.context.LocalASRState
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.ChatInputState
+import me.rerere.rikkahub.ui.pages.chat.ChatVM
 import me.rerere.rikkahub.ui.pages.chat.VoicePhase
 import me.rerere.rikkahub.ui.pages.chat.VoiceSessionState
 import me.rerere.rikkahub.utils.SoundEffectPlayer
@@ -137,6 +142,7 @@ import org.koin.compose.koinInject
 @Composable
 fun ChatInput(
     state: ChatInputState,
+    hermesViewModel: ChatVM,
     loading: Boolean,
     settings: Settings,
     hazeState: HazeState,
@@ -157,6 +163,7 @@ fun ChatInput(
     voiceState: VoiceSessionState = VoiceSessionState(),
     onStopVoiceMode: () -> Unit = {},
     hermesDictationEnabled: Boolean = false,
+    hermesPaletteExpected: Boolean = hermesDictationEnabled,
     sendBlocked: Boolean = false,
     onHermesDictationStatus: (String?) -> Unit = {},
     aboveInput: @Composable () -> Unit = {},
@@ -166,13 +173,38 @@ fun ChatInput(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    val palette = if (hermesDictationEnabled) rememberHermesComposerPalette(state, onResumeMessageQueue) else null
     var hermesFieldFocused by remember { mutableStateOf(false) }
     val suppressPalette = attachmentDrawerOpen || voiceState.isActive || sendBlocked
+    val hasHermesTrigger = hermesPaletteExpected && state.hermesCompletionToken() != null
+    val palette = if (hermesPaletteExpected) {
+        rememberHermesComposerPalette(
+            input = state,
+            vm = hermesViewModel,
+            settings = settings,
+            isHermes = hermesDictationEnabled,
+            reportFailure = hasHermesTrigger,
+        )
+    } else {
+        null
+    }
+    if (hasHermesTrigger && suppressPalette) {
+        LaunchedEffect(attachmentDrawerOpen, voiceState.isActive, sendBlocked, hermesFieldFocused) {
+            Log.w(
+                HERMES_PALETTE_TAG,
+                "palette_suppressed attachmentDrawerOpen=$attachmentDrawerOpen voiceActive=${voiceState.isActive} " +
+                    "sendBlocked=$sendBlocked focused=$hermesFieldFocused",
+            )
+        }
+    } else if (hasHermesTrigger && palette != null && !hermesFieldFocused) {
+        LaunchedEffect(Unit) {
+            Log.w(HERMES_PALETTE_TAG, "palette_unfocused focused=false")
+        }
+    }
     val paletteToken = if (suppressPalette) null else palette?.activeToken()
     if (palette != null) {
         LaunchedEffect(palette, hermesFieldFocused, suppressPalette) {
-            palette.onFocusChanged(hermesFieldFocused && !suppressPalette)
+            palette.onFocusChanged(hermesFieldFocused)
+            if (suppressPalette) palette.onSuppressed()
         }
         LaunchedEffect(palette, paletteToken) {
             palette.load(paletteToken)
@@ -353,7 +385,13 @@ fun ChatInput(
                     onResume = onResumeMessageQueue,
                 )
                 aboveInput()
-                if (!suppressPalette && palette != null) HermesComposerPaletteRows(palette)
+                if (!suppressPalette) {
+                    if (palette != null) {
+                        HermesComposerPaletteRows(palette)
+                    } else if (hasHermesTrigger) {
+                        HermesComposerPaletteStatus(R.string.chat_input_hermes_palette_unavailable)
+                    }
+                }
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -394,10 +432,8 @@ fun ChatInput(
                             modifier = Modifier
                                 .focusRequester(focusRequester)
                                 .onFocusChanged { focus ->
-                                    if (hermesDictationEnabled) {
-                                        hermesFieldFocused = focus.isFocused
-                                        palette?.onFocusChanged(focus.isFocused && !suppressPalette)
-                                    }
+                                    hermesFieldFocused = focus.isFocused
+                                    palette?.onFocusChanged(focus.isFocused)
                                     if (focus.isFocused && attachmentDrawerOpen) {
                                         restoreKeyboard = true
                                         onAttachmentDrawerOpenChange(false)
