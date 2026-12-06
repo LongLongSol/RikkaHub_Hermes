@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +34,7 @@ import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -42,6 +44,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -50,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
 import kotlin.uuid.Uuid
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
@@ -72,9 +77,11 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.ui.ExtensionSelector
@@ -88,6 +95,7 @@ import org.koin.compose.koinInject
 // 顺序决定切换方向：往后是进入下一级，往前是返回
 private enum class FilesPickerPage {
     MAIN,
+    QUICK_MESSAGES,
     MCP,
     EXTENSIONS,
     SEARCH,
@@ -127,6 +135,7 @@ internal fun FilesPicker(
     val settings = LocalSettings.current
     val provider = chatModel?.findProvider(providers = settings.providers)
     val navController = LocalNavController.current
+    val quickMessages = settings.getQuickMessagesOfAssistant(assistant)
     val workspaceRepository: WorkspaceRepository = koinInject()
     val workspaces by workspaceRepository.listFlow().collectAsState(initial = emptyList())
 
@@ -155,6 +164,19 @@ internal fun FilesPicker(
         label = "FilesPickerPage"
     ) { currentPage ->
         when (currentPage) {
+            FilesPickerPage.QUICK_MESSAGES -> QuickMessagesPage(
+                quickMessages = quickMessages,
+                onAppend = { message ->
+                    state.appendText(message)
+                    page = FilesPickerPage.MAIN
+                },
+                onReplace = { message ->
+                    state.setMessageText(message)
+                    page = FilesPickerPage.MAIN
+                },
+                onBack = { page = FilesPickerPage.MAIN },
+            )
+
             FilesPickerPage.MCP -> McpPickerPage(
                 assistant = assistant,
                 servers = settings.mcpServers,
@@ -171,15 +193,17 @@ internal fun FilesPicker(
                 onDismissAll = onDismiss,
             )
 
-            FilesPickerPage.SEARCH -> SearchPickerPage(
-                enableSearch = assistant.enableWebSearch,
-                settings = settings,
-                model = chatModel,
-                onUpdateSearchMode = onUpdateSearchMode,
-                onSelectProvider = { page = FilesPickerPage.SEARCH_PROVIDER },
-                onBack = { page = FilesPickerPage.MAIN },
-                onDismissAll = onDismiss,
-            )
+            FilesPickerPage.SEARCH -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                SearchPickerPage(
+                    enableSearch = assistant.enableWebSearch,
+                    settings = settings,
+                    model = chatModel,
+                    onUpdateSearchMode = onUpdateSearchMode,
+                    onSelectProvider = { page = FilesPickerPage.SEARCH_PROVIDER },
+                    onBack = { page = FilesPickerPage.MAIN },
+                    onDismissAll = onDismiss,
+                )
+            }
 
             FilesPickerPage.SEARCH_PROVIDER -> SearchProviderPicker(
                 settings = settings,
@@ -214,6 +238,28 @@ internal fun FilesPicker(
                         }
                     }
                 )
+
+                val showReasoning = chatModel?.abilities?.contains(ModelAbility.REASONING) == true
+                if (showReasoning || quickMessages.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (showReasoning) {
+                            ReasoningButton(
+                                reasoningLevel = assistant.reasoningLevel,
+                                onUpdateReasoningLevel = {
+                                    onUpdateAssistant(assistant.copy(reasoningLevel = it))
+                                },
+                            )
+                        }
+                        if (quickMessages.isNotEmpty()) {
+                            TextButton(onClick = { page = FilesPickerPage.QUICK_MESSAGES }) {
+                                Text(stringResource(R.string.assistant_page_quick_messages))
+                            }
+                        }
+                    }
+                }
 
                 // Hermes 的工具、搜索、工作区、记忆与压缩均在服务端运行，客户端只保留附件与语音入口。
                 if (provider !is ProviderSetting.Hermes) {
@@ -383,6 +429,54 @@ internal fun FilesPicker(
             onShowCompressDialogChange(false)
             onDismiss()
         }, onConfirm = onCompressContext)
+    }
+}
+
+@Composable
+private fun QuickMessagesPage(
+    quickMessages: List<QuickMessage>,
+    onAppend: (String) -> Unit,
+    onReplace: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val hapticFeedback = LocalHapticFeedback.current
+    Column(Modifier.padding(horizontal = 16.dp)) {
+        SheetHeader(
+            title = stringResource(R.string.assistant_page_quick_messages),
+            navigationIcon = {
+                IconButton(onClick = onBack) {
+                    Icon(HugeIcons.ArrowLeft01, contentDescription = stringResource(R.string.back))
+                }
+            },
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            quickMessages.forEach { message ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = { onAppend(message.content) },
+                            onLongClick = {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onReplace(message.content)
+                            },
+                        )
+                        .padding(8.dp),
+                ) {
+                    Text(message.title, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 
