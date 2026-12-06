@@ -1,23 +1,20 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
@@ -48,7 +45,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.launch
-import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesSubagentInfo
 import me.rerere.ai.provider.providers.hermes.HermesTodoItem
@@ -61,7 +57,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.CheckList
-import me.rerere.hugeicons.stroke.CloudServer
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.DashboardSpeed02
 import me.rerere.hugeicons.stroke.Hourglass
@@ -72,14 +67,18 @@ import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.ui.components.DotLoading
 
+// 与顶部 TopAppBar 内 48dp 汉堡胶囊视觉等高（整条 52dp = 40dp 胶囊 + 上下各 6dp）
+private val STATUS_BAR_MIN_HEIGHT = 52.dp
+private val STATUS_CHIP_MIN_HEIGHT = 40.dp
+private val STATUS_CHIP_ICON_SIZE = 18.dp
+
 /**
- * 中屏顶部常驻状态条上的五个位（从左到右固定顺序）：
- * 连接状态、上下文用量、待办进度、后台任务、子 Agent。
+ * 中屏顶部常驻状态条上的四个位（从左到右固定顺序）：
+ * 上下文用量、待办进度、后台任务、子代理。
  *
  * 每个位点开后在它下方浮出面板（Popup，不占布局高度，聊天列表不跟着动）。
  */
 enum class ChatStatusPanel {
-    CONNECTION,
     USAGE,
     TODO,
     BACKGROUND,
@@ -96,7 +95,7 @@ enum class ChatStatusSlotTone {
 data class ChatStatusTopSlot(
     val panel: ChatStatusPanel,
     val label: String,
-    val badge: String?,
+    val badge: String,
     val enabled: Boolean,
     val tone: ChatStatusSlotTone = ChatStatusSlotTone.NORMAL,
 )
@@ -135,49 +134,25 @@ fun extractRunningSubagents(conversation: Conversation): List<ChatRunningSubagen
 }
 
 /**
- * 组装顶部状态条的五个位：位置固定，没内容时只置灰（不隐藏），避免宽度跳动。
- *
- * - 连接状态：永远有位；断线变红，点开面板里给重连。
- * - 上下文 / 待办 / 后台 / 子 Agent：没数据时置灰不可点。
+ * 组装顶部状态条的四个位：位置固定，只展示「图标 + 数字」，没内容时显示零值并置灰（不隐藏），避免宽度跳动。
  */
 fun buildChatStatusTopSlots(
-    connectionState: HermesConnectionState,
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
 ): List<ChatStatusTopSlot> = listOf(
-    buildConnectionSlot(connectionState, metrics, todoState),
     buildUsageSlot(metrics),
     buildTodoSlot(todoState),
     buildBackgroundSlot(backgroundTasks),
     buildSubagentSlot(runningSubagents),
 )
 
-private fun buildConnectionSlot(
-    connectionState: HermesConnectionState,
-    metrics: HermesSessionMetrics?,
-    todoState: HermesTodoState?,
-): ChatStatusTopSlot {
-    val summary = buildHermesSessionStripSummary(connectionState, metrics, todoState)
-    val tone = when {
-        summary.isDisconnected -> ChatStatusSlotTone.ERROR
-        summary.isConnecting -> ChatStatusSlotTone.ACTIVE
-        else -> ChatStatusSlotTone.NORMAL
-    }
-    return ChatStatusTopSlot(
-        panel = ChatStatusPanel.CONNECTION,
-        label = summary.statusLabel,
-        badge = null,
-        enabled = true,
-        tone = tone,
-    )
-}
-
 private fun buildUsageSlot(metrics: HermesSessionMetrics?): ChatStatusTopSlot {
     val pct = metrics?.effectiveContextPercent
     val badge = pct?.let { "$it%" }
         ?: metrics?.totalTokens?.takeIf { it > 0L }?.let { HermesSessionMetrics.formatTokens(it) }
+        ?: "0%"
     val tone = when {
         pct == null -> ChatStatusSlotTone.NORMAL
         pct >= 90 -> ChatStatusSlotTone.ERROR
@@ -186,7 +161,7 @@ private fun buildUsageSlot(metrics: HermesSessionMetrics?): ChatStatusTopSlot {
     }
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.USAGE,
-        label = "上下文",
+        label = "上下文用量",
         badge = badge,
         enabled = metrics != null && metrics.hasAnyInfo,
         tone = tone,
@@ -194,12 +169,14 @@ private fun buildUsageSlot(metrics: HermesSessionMetrics?): ChatStatusTopSlot {
 }
 
 private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
-    val hasItems = todoState != null && !todoState.isEmpty
-    val running = hasItems && todoState!!.items.any { it.status == HermesTodoStatus.IN_PROGRESS }
+    val items = todoState?.items.orEmpty()
+    val hasItems = items.isNotEmpty()
+    val completed = todoState?.completedCount ?: 0
+    val running = items.any { it.status == HermesTodoStatus.IN_PROGRESS }
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.TODO,
         label = "待办",
-        badge = if (hasItems) "${todoState!!.completedCount}/${todoState.items.size}" else null,
+        badge = "$completed/${items.size}",
         enabled = hasItems,
         tone = if (running) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
@@ -207,14 +184,11 @@ private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
 
 private fun buildBackgroundSlot(tasks: List<BackgroundShellTask>): ChatStatusTopSlot {
     val runningCount = tasks.count { it.status == BackgroundShellStatus.RUNNING }
+    val displayCount = if (runningCount > 0) runningCount else tasks.size
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.BACKGROUND,
         label = "后台任务",
-        badge = when {
-            tasks.isEmpty() -> null
-            runningCount > 0 -> "$runningCount"
-            else -> "${tasks.size}"
-        },
+        badge = "$displayCount",
         enabled = tasks.isNotEmpty(),
         tone = if (runningCount > 0) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
@@ -222,32 +196,29 @@ private fun buildBackgroundSlot(tasks: List<BackgroundShellTask>): ChatStatusTop
 
 private fun buildSubagentSlot(subagents: List<ChatRunningSubagent>): ChatStatusTopSlot = ChatStatusTopSlot(
     panel = ChatStatusPanel.SUBAGENT,
-    label = "子 Agent",
-    badge = if (subagents.isEmpty()) null else "${subagents.size}",
+    label = "子代理",
+    badge = "${subagents.size}",
     enabled = subagents.isNotEmpty(),
     tone = if (subagents.isEmpty()) ChatStatusSlotTone.NORMAL else ChatStatusSlotTone.ACTIVE,
 )
 
 /**
- * 中屏顶部（TopBar 下方）那条常驻状态条。连接正常时也在，不隐藏。
+ * 中屏顶部（TopBar 下方）那条常驻状态条。
  */
 @Composable
 fun ChatStatusTopBar(
-    connectionState: HermesConnectionState,
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
     expandedPanel: ChatStatusPanel?,
     onExpandedPanelChange: (ChatStatusPanel?) -> Unit,
-    onRetryConnect: () -> Unit,
     onStopBackgroundTask: suspend (String) -> Unit,
     onOpenBackgroundTasksSheet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val slots = remember(connectionState, metrics, todoState, backgroundTasks, runningSubagents) {
+    val slots = remember(metrics, todoState, backgroundTasks, runningSubagents) {
         buildChatStatusTopSlots(
-            connectionState = connectionState,
             metrics = metrics,
             todoState = todoState,
             backgroundTasks = backgroundTasks,
@@ -260,6 +231,7 @@ fun ChatStatusTopBar(
     }
 
     var barHeightPx by remember { mutableIntStateOf(0) }
+    val scrollState = rememberScrollState()
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val panelWidth = (maxWidth - 24.dp).coerceAtMost(420.dp)
@@ -267,9 +239,11 @@ fun ChatStatusTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, bottom = 2.dp)
-                .onGloballyPositioned { coordinates -> barHeightPx = coordinates.size.height },
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .heightIn(min = STATUS_BAR_MIN_HEIGHT)
+                .onGloballyPositioned { coordinates -> barHeightPx = coordinates.size.height }
+                .horizontalScroll(scrollState, enabled = scrollState.maxValue in 1 until Int.MAX_VALUE)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             slots.forEach { slot ->
@@ -281,7 +255,6 @@ fun ChatStatusTopBar(
                     },
                 )
             }
-            Spacer(Modifier.weight(1f))
         }
 
         val activePanel = expandedPanel
@@ -304,12 +277,10 @@ fun ChatStatusTopBar(
                 ) {
                     StatusPanelContent(
                         panel = activePanel,
-                        connectionState = connectionState,
                         metrics = metrics,
                         todoState = todoState,
                         backgroundTasks = backgroundTasks,
                         runningSubagents = runningSubagents,
-                        onRetryConnect = onRetryConnect,
                         onStopBackgroundTask = onStopBackgroundTask,
                         onOpenBackgroundTasksSheet = {
                             onExpandedPanelChange(null)
@@ -325,23 +296,14 @@ fun ChatStatusTopBar(
 @Composable
 private fun StatusPanelContent(
     panel: ChatStatusPanel,
-    connectionState: HermesConnectionState,
     metrics: HermesSessionMetrics?,
     todoState: HermesTodoState?,
     backgroundTasks: List<BackgroundShellTask>,
     runningSubagents: List<ChatRunningSubagent>,
-    onRetryConnect: () -> Unit,
     onStopBackgroundTask: suspend (String) -> Unit,
     onOpenBackgroundTasksSheet: () -> Unit,
 ) {
     when (panel) {
-        ChatStatusPanel.CONNECTION -> StatusConnectionPanelContent(
-            connectionState = connectionState,
-            metrics = metrics,
-            todoState = todoState,
-            onRetryConnect = onRetryConnect,
-        )
-
         ChatStatusPanel.USAGE -> metrics?.let { StatusUsagePanelContent(metrics = it) }
 
         ChatStatusPanel.TODO -> todoState?.let { StatusTodoPanelContent(todoState = it) }
@@ -381,12 +343,13 @@ private fun ChatStatusSlotChip(
     val containerColor = when {
         selected -> MaterialTheme.colorScheme.secondaryContainer
         slot.tone == ChatStatusSlotTone.ERROR -> MaterialTheme.colorScheme.errorContainer
-        !enabled -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f)
+        !enabled -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.6f)
         else -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.9f)
     }
     val desc = buildString {
         append(slot.label)
-        slot.badge?.let { append(" $it") }
+        append(' ')
+        append(slot.badge)
         if (!enabled) append("（无内容）")
     }
     val shape = RoundedCornerShape(50)
@@ -396,103 +359,31 @@ private fun ChatStatusSlotChip(
         color = containerColor,
         contentColor = contentColor,
         modifier = Modifier
+            .heightIn(min = STATUS_CHIP_MIN_HEIGHT)
             .clip(shape)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .semantics { contentDescription = desc },
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (slot.panel == ChatStatusPanel.CONNECTION) {
-                if (slot.tone == ChatStatusSlotTone.ACTIVE) {
-                    DotLoading(size = 7.dp)
-                } else {
-                    Box(
-                        Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(iconTint),
-                    )
-                }
-            } else {
-                Icon(
-                    imageVector = slot.panel.icon(),
-                    contentDescription = null,
-                    modifier = Modifier.size(13.dp),
-                    tint = iconTint,
-                )
-            }
+            Icon(
+                imageVector = slot.panel.icon(),
+                contentDescription = null,
+                modifier = Modifier.size(STATUS_CHIP_ICON_SIZE),
+                tint = iconTint,
+            )
             Text(
-                text = slot.badge ?: slot.label,
-                style = MaterialTheme.typography.labelMedium,
+                text = slot.badge,
+                style = MaterialTheme.typography.labelLarge,
                 color = contentColor,
                 maxLines = 1,
+                softWrap = false,
             )
         }
     }
-}
-
-@Composable
-private fun StatusConnectionPanelContent(
-    connectionState: HermesConnectionState,
-    metrics: HermesSessionMetrics?,
-    todoState: HermesTodoState?,
-    onRetryConnect: () -> Unit,
-) {
-    val summary = remember(connectionState, metrics, todoState) {
-        buildHermesSessionStripSummary(connectionState, metrics, todoState)
-    }
-    val detail = listOfNotNull(
-        metrics?.let { formatHermesUsageSummary(it) },
-        summary.todoLabel?.let { "待办 $it" },
-    ).joinToString(" · ")
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(text = "Hermes 连接", style = MaterialTheme.typography.titleSmallEmphasized)
-            Text(
-                text = summary.statusLabel,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (summary.isDisconnected) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
-        if (detail.isNotBlank()) {
-            Text(
-                text = detail,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (!summary.isConnected) {
-            TextButton(onClick = onRetryConnect) {
-                Text("重新连接", style = MaterialTheme.typography.labelMedium)
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusPanelHint(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
 
 @Composable
@@ -857,7 +748,6 @@ private fun StatusMetricPill(label: String, value: String) {
 }
 
 private fun ChatStatusPanel.icon(): ImageVector = when (this) {
-    ChatStatusPanel.CONNECTION -> HugeIcons.CloudServer
     ChatStatusPanel.USAGE -> HugeIcons.DashboardSpeed02
     ChatStatusPanel.TODO -> HugeIcons.CheckList
     ChatStatusPanel.BACKGROUND -> HugeIcons.ComputerTerminal01

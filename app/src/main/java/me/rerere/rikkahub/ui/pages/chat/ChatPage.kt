@@ -308,7 +308,6 @@ private fun ChatPageContent(
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
     val hermesTarget by vm.hermesTarget.collectAsStateWithLifecycle()
-    val hermesConnectionState by vm.hermesConnectionState.collectAsStateWithLifecycle()
     val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
     val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
@@ -471,14 +470,12 @@ private fun ChatPageContent(
                     )
                     if (isHermes) {
                         ChatStatusTopBar(
-                            connectionState = hermesConnectionState,
                             metrics = hermesSessionMetrics,
                             todoState = hermesTodoState,
                             backgroundTasks = backgroundTasks,
                             runningSubagents = runningSubagents,
                             expandedPanel = expandedStatusPanel,
                             onExpandedPanelChange = { expandedStatusPanel = it },
-                            onRetryConnect = vm::retryHermesConnect,
                             onStopBackgroundTask = vm::stopBackgroundTask,
                             onOpenBackgroundTasksSheet = { showBackgroundTasksSheet = true },
                         )
