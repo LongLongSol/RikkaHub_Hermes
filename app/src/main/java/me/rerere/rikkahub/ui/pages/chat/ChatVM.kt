@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.ui.UIMessage
@@ -354,8 +355,23 @@ class ChatVM(
 
     suspend fun stopBackgroundTask(task: BackgroundTaskUi): String? {
         if (task is BackgroundTaskUi.Remote) {
-            // Hub 尚未公开将停止请求转发给当前会话网关的入口。
-            return "停止失败：当前客户端无法停止 Hermes 后台进程"
+            return try {
+                hermesSessionHub.killProcess(_conversationId, task.id)
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesRpcException) {
+                Log.w(TAG, "Failed to kill Hermes process ${task.id}", e)
+                val detail = listOfNotNull(
+                    e.reason?.takeIf { it.isNotBlank() },
+                    e.message?.takeIf { it.isNotBlank() },
+                ).distinct().joinToString("：")
+                val codeSuffix = e.code?.let { " ($it)" }.orEmpty()
+                if (detail.isNotEmpty()) "RPC 报错$codeSuffix：$detail" else "RPC 报错$codeSuffix"
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to kill Hermes process ${task.id}", e)
+                e.message?.takeIf { it.isNotBlank() } ?: "停止远程进程失败：${e.javaClass.simpleName}"
+            }
         }
         return try {
             backgroundShellManager.stop(task.id)

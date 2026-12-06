@@ -485,6 +485,12 @@ class HermesSessionHub(
         handles[conversationId]?.refreshProcesses()
     }
 
+    suspend fun killProcess(conversationId: Uuid, processId: String) {
+        val handle = handles[conversationId]
+            ?: throw IOException("Hermes 会话句柄不存在")
+        handle.killProcess(processId)
+    }
+
     fun observeHistoryState(conversationId: Uuid): StateFlow<HermesHistoryState> =
         getOrCreateHandle(conversationId).historyState
 
@@ -897,6 +903,14 @@ class HermesSessionHub(
 
         fun refreshProcesses() {
             synchronized(attachLock) { gateway?.requestProcessRefresh() }
+        }
+
+        suspend fun killProcess(processId: String) {
+            val gw = synchronized(attachLock) {
+                if (disposed) throw IOException("Hermes 会话句柄不存在")
+                gateway?.takeIf { it.connectionState.value == HermesConnectionState.CONNECTED }
+            } ?: throw IOException("Hermes 会话未连接")
+            gw.killProcess(processId)
         }
 
         fun askBtw(target: HermesTarget, question: String) {
