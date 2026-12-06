@@ -1974,4 +1974,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_cron_page_resume">恢复</string>
   <string name="hermes_cron_page_delete_title">删除定时任务？</string>
   <string name="hermes_cron_page_delete_message">确定从 Hermes 删除「%1$s」吗？</string>
+  <string name="chat_page_drawer_switch_assistant">切换助手</string>
+  <string name="chat_page_drawer_hermes_loading">正在打开 Hermes Bot Chat…</string>
+  <string name="chat_page_drawer_hermes_failed">无法打开 Hermes Bot Chat。请检查 Hermes 连接后重试。</string>
 </resources>

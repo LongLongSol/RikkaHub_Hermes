@@ -1972,4 +1972,7 @@
   <string name="hermes_cron_page_resume">Resume</string>
   <string name="hermes_cron_page_delete_title">Delete scheduled task?</string>
   <string name="hermes_cron_page_delete_message">Delete “%1$s” from Hermes?</string>
+  <string name="chat_page_drawer_switch_assistant">Switch assistant</string>
+  <string name="chat_page_drawer_hermes_loading">Opening Hermes Bot Chat…</string>
+  <string name="chat_page_drawer_hermes_failed">Could not open Hermes Bot Chat. Check the Hermes connection and try again.</string>
 </resources>
