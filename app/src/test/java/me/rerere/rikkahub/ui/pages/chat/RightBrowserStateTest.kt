@@ -1,11 +1,49 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RightBrowserStateTest {
+
+    @Test
+    fun `side questions open independently and closing one leaves the other selected`() {
+        val initial = RightBrowserState().openNewTab(RightBrowserDestination.BTW)
+        val first = sideQuestion(1)
+        val second = sideQuestion(2)
+        val firstOpened = checkNotNull(initial.openSideQuestion(first))
+        val firstTab = firstOpened.activeTab
+        val bothOpened = checkNotNull(firstOpened.openSideQuestion(second))
+        val secondTab = bothOpened.activeTab
+
+        assertEquals(RightBrowserDestination.SIDE_QUESTION, firstTab.destination)
+        assertEquals(first, firstTab.sideQuestion)
+        assertEquals(second, secondTab.sideQuestion)
+        assertEquals(initial.tabs + firstTab + secondTab, bothOpened.tabs)
+        assertEquals(firstTab, checkNotNull(bothOpened.openSideQuestion(first)).activeTab)
+
+        val afterClose = bothOpened.closeTab(firstTab.id)
+        assertEquals(initial.tabs + secondTab, afterClose.tabs)
+        assertEquals(secondTab, afterClose.activeTab)
+    }
+
+    @Test
+    fun `side question limit preserves tabs and still allows selecting existing questions`() {
+        val full = (1..MaxSideQuestionTabs).fold(RightBrowserState()) { state, ordinal ->
+            checkNotNull(state.openSideQuestion(sideQuestion(ordinal)))
+        }
+        val firstTab = full.tabs[1]
+        assertFalse(full.canOpenSideQuestionTab)
+        assertNull(full.openSideQuestion(sideQuestion(MaxSideQuestionTabs + 1)))
+        assertEquals(RightBrowserDestination.FILES, full.openNewTab(RightBrowserDestination.FILES).activeTab.destination)
+        val selected = checkNotNull(full.openSideQuestion(sideQuestion(1)))
+        assertEquals(full.tabs, selected.tabs)
+        assertEquals(firstTab, selected.activeTab)
+        assertTrue(full.closeTab(firstTab.id).canOpenSideQuestionTab)
+    }
 
     @Test
     fun `initial state has single start page tab`() {
@@ -116,4 +154,13 @@ class RightBrowserStateTest {
         assertEquals(listOf(RightBrowserDestination.FILES), filterStartPageEntries("交付"))
         assertTrue(filterStartPageEntries("不存在的分区").isEmpty())
     }
+
+    private fun sideQuestion(ordinal: Int) = HermesSideQuestion(
+        serverSessionId = "hermes-$ordinal",
+        conversationId = "child-$ordinal",
+        parentConversationId = "parent",
+        ordinal = ordinal,
+        title = "侧问 #$ordinal",
+        createdAtMillis = ordinal.toLong(),
+    )
 }

@@ -82,11 +82,7 @@ internal fun RightBrowserBtwSection(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = if (isSideQuestion) {
-                    "这条会话本身就是侧问，不能再往下开；要平等成一条主对话就把它提升为主问"
-                } else {
-                    "侧问 · 开的时候冻结主对话快照，之后互不追踪"
-                },
+                text = "侧问 · 开的时候冻结主对话快照，之后互不追踪",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 3,
@@ -173,7 +169,7 @@ internal fun RightBrowserBtwSection(
                     )
                     Text(
                         text = when {
-                            isSideQuestion -> "这条会话本身就是主对话的侧问快照，这里没有可列的侧问。要平等成一条主对话，用列表里的「提升为主问」。"
+                            isSideQuestion -> "可在所属主对话的右屏查看侧问。"
                             isHermes -> "点右上「新建侧问」冻结当前主对话，之后可以在里面连续追问；主对话再怎么变都不会流进来。"
                             else -> "当前会话未连接 Hermes，切换至 Hermes 会话后即可开侧问。"
                         },
