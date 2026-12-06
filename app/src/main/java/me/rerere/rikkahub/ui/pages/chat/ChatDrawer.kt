@@ -190,9 +190,9 @@ fun ChatDrawerContent(
         }
     }
 
-    // 矮屏（如手表、横屏手机）上顶部固定会把会话列表挤没，改为跟随列表一起滚动
+    // 只有极矮的容器（横屏手机、手表）才让顶部跟随列表滚动；分屏/折叠小窗保持固定
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
-    val scrollableHeader = windowHeight < 640.dp
+    val scrollableHeader = windowHeight < 480.dp
 
     // 抽屉顶部：更新/备份提醒、用户信息、常用入口和文件夹栏
     val drawerHeader: @Composable () -> Unit = {

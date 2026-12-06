@@ -29,9 +29,10 @@ fun ChatTopBarCapsule(
     modifier: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
+    // 列表停在顶部时也留一档淡背景，让顶栏始终是一条可见的栏，滚动后再加深
     val containerColor = MaterialTheme.colorScheme.surfaceContainerLow
     val backgroundAlpha by animateFloatAsState(
-        targetValue = if (showBackground) 1f else 0f,
+        targetValue = if (showBackground) 1f else 0.55f,
         label = "ChatTopBarCapsuleBackground",
     )
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
