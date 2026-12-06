@@ -548,13 +548,18 @@ class HermesSessions(
      * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话，
      * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。返回新会话的存储 ID。
      *
-     * 只有一条路：canonical 的 `session.mutate operation=branch`。TUI 侧车的
-     * `session.branch` 和 `session.branch_stored` 都不在 canonical 白名单里
-     * （`tui_gateway/ws_legacy_fallback.py` 把 `session.*` 排除在 legacy 回退之外，
-     * 对线上网关实测 `session.branch_stored` 回 -32601 unknown method），不要再加回来。
+     * 两条路，按这条连接实际挂了谁走（`gateway.ready.session_authority`）：
+     * 1. 没挂 authority（App 的公网 `/api/ws`，即 legacy/tui 派发）：`session.branch_stored`
+     *    （`tui_gateway/contracts/sessions.py`）。服务端自己读父会话转录并复制，客户端不过历史。
+     *    —— 线上网关实测：这条连接上 `session.mutate` 回 `unknown method`，`branch_stored` 可用。
+     * 2. 挂了 authority（本地 ticket / canonical 路由）：`session.mutate operation=branch`，
+     *    要求 `expected_revision` / `expected_generation`；先 [fenceOf] 读，读不到用 0 猜，
+     *    让服务端把真值随冲突回执带回来重打（[mutate] 里的重试）。
+     *    —— 这条连接上 `branch_stored` 反向为 `unknown method`（`ws_legacy_fallback.py` 把
+     *    `session.*` 排除在回退之外），所以不能当首选。
      *
-     * mutate 要求 `expected_revision` / `expected_generation`，先用 [fenceOf] 读；
-     * 读不到就用 0 猜一次，让服务端把真值随冲突回执带回来重打（[mutate] 里的重试）。
+     * 两条路的子会话标题都由服务端谱系命名，建完再按 [renameStored] 改成客户端要的名字；
+     * 改名失败不影响分支本身（本地索引仍有标题），但不会再静默吞掉服务端的拒绝原因。
      */
     suspend fun branch(
         parentId: String,
@@ -562,41 +567,60 @@ class HermesSessions(
         profile: String? = null,
     ): String {
         val wire = socket.connect()
-        val fence = fenceOf(wire, parentId, profile)
-        val result = mutate(
-            id = parentId,
-            operation = "branch",
-            payload = buildJsonObject { put("title", title) },
-            profile = profile,
-            expectedRevision = fence?.first ?: 0,
-            expectedGeneration = fence?.second ?: 0,
-        )
-        val childId = result.string("branched_session_id")
-            ?: throw IOException("Hermes 响应缺少分支会话 ID")
-        // 子会话标题由服务端谱系命名，把客户端想要的标题补上去。补名失败不影响分支本身
-        // （本地索引仍有标题），但改名本身不再静默：renameStored 抛错说明栅栏值或权限有问题。
+        val childId = if (wire.sessionAuthority) {
+            val fence = fenceOf(wire, parentId, profile)
+            mutate(
+                id = parentId,
+                operation = "branch",
+                payload = buildJsonObject { put("title", title) },
+                profile = profile,
+                expectedRevision = fence?.first ?: 0,
+                expectedGeneration = fence?.second ?: 0,
+            ).string("branched_session_id")
+        } else {
+            val reply = wire.rpc("session.branch_stored", buildJsonObject {
+                put("parent_session_id", parentId)
+                put("source", "gui")
+                put("idempotency_key", newRequestId())
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+            })
+            reply.string("stored_session_id") ?: reply.string("session_id")
+        } ?: throw IOException("Hermes 响应缺少分支会话 ID")
         runCatching { renameStored(childId, title, profile = profile) }
         return childId
     }
 
     /**
-     * 改标题（canonical：`session.mutate operation=rename`）。
-     *
-     * `rename` 同样强制 `expected_revision` / `expected_generation`：不传时服务端回
-     * `invalid_params`（`data.fields=["expected_revision"]`），以前这里被 runCatching 吞掉，
-     * 只有本地标题生效，下一次会话同步又被服务端标题盖回去。现在先读栅栏值再改。
+     * 改标题。同样按连接挂没挂 authority 分两条路：
+     * 1. legacy/tui（App 公网连接）：`session.resume` 拿运行时会话 ID → `session.title`
+     *    （`session.title` 只认活着的运行时会话，已 attach 的直接用缓存的运行时 ID）。
+     * 2. authority：`session.mutate operation=rename`，带 [fenceOf] 读到的栅栏值 —— 不传时
+     *    服务端回 `invalid_params`（`data.fields=["expected_revision"]`），以前这里被 runCatching
+     *    吞掉，只有本地标题生效，下一次会话同步又被服务端标题盖回去。
      */
     suspend fun renameStored(id: String, title: String, profile: String? = null): String {
         val wire = socket.connect()
-        val fence = fenceOf(wire, id, profile)
-        return mutate(
-            id = id,
-            operation = "rename",
-            payload = buildJsonObject { put("title", title) },
-            profile = profile,
-            expectedRevision = fence?.first ?: 0,
-            expectedGeneration = fence?.second ?: 0,
-        ).string("title") ?: title
+        if (wire.sessionAuthority) {
+            val fence = fenceOf(wire, id, profile)
+            return mutate(
+                id = id,
+                operation = "rename",
+                payload = buildJsonObject { put("title", title) },
+                profile = profile,
+                expectedRevision = fence?.first ?: 0,
+                expectedGeneration = fence?.second ?: 0,
+            ).string("title") ?: title
+        }
+        val runtimeId = wire.attachedRuntime(id) ?: wire.rpc("session.resume", buildJsonObject {
+            put("session_id", id)
+            put("omit_messages", true)
+            put("defer_history", true)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        }).string("session_id") ?: throw IOException("Hermes 响应缺少运行时会话 ID")
+        return wire.rpc("session.title", buildJsonObject {
+            put("session_id", runtimeId)
+            put("title", title)
+        }).string("title") ?: title
     }
 
     suspend fun delete(id: String, profile: String? = null) {

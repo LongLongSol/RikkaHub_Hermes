@@ -553,10 +553,10 @@ class HermesSessionHub(
     /**
      * 新建侧问。
      *
-     * 机制：`session.mutate operation=branch`（canonical 传输上唯一可用的分支入口，TUI 的
-     * `session.branch` 不在客户端白名单里）。不传 `through_message_id` 时服务端把主会话**此刻**
-     * 整条活跃转录的行复制进子会话，之后父子各自追加消息，互不影响 —— 即「快照冻结」。
-     * 子会话是服务端普通会话，因此 `prompt.submit` 天然多轮。
+     * 机制：服务端把主会话**此刻**整条活跃转录的行复制进一条新的独立会话（快照冻结），
+     * 之后父子各自追加消息、互不影响。子会话是服务端普通会话，因此 `prompt.submit` 天然多轮。
+     * 具体调哪个方法由连接类型决定（App 公网连接走 `session.branch_stored`，
+     * authority 连接走 `session.mutate operation=branch`），见 [HermesSessions.branch]。
      */
     suspend fun createSideQuestion(
         conversationId: Uuid,
