@@ -573,7 +573,7 @@ class HermesSessionHub(
         val childServerId = try {
             sessionsFor(target.provider).branch(binding.serverSessionId, title, profile = target.profileName)
         } catch (e: HermesRpcException) {
-            throw IOException(branchRefusalMessage(e.reason), e)
+            throw IOException(branchRefusalMessage(e.reason, e.message), e)
         }
         val childConversationId = registry.resolveOrRegisterSynced(
             providerId = target.provider.id,
@@ -607,13 +607,16 @@ class HermesSessionHub(
      * 把服务端对 `session.mutate operation=branch` 的拒绝原因翻成人话。
      * 服务端的 `require_idle`（主对话正在跑）与权限/参数拒绝各有自己的 reason。
      */
-    private fun branchRefusalMessage(reason: String?): String = when (reason) {
+    private fun branchRefusalMessage(reason: String?, message: String?): String = when (reason) {
         "session_busy", "busy", "turn_running" -> "主对话正在运行，等这一轮结束再开侧问"
         "runtime_coordination_required" -> "主对话还没有可分支的运行时策略，先发一条消息"
         "permission_denied" -> "服务端不允许这个账号创建分支会话"
         "not_found" -> "服务端找不到主对话，先在 App 里重新同步一次"
         "invalid_params" -> "服务端拒绝分支参数（栅栏值不匹配），重试一次"
-        else -> reason?.takeIf { it.isNotBlank() }?.let { "新建侧问失败：$it" } ?: "新建侧问失败"
+        else -> listOfNotNull(reason?.takeIf { it.isNotBlank() }, message?.takeIf { it.isNotBlank() })
+            .joinToString("：")
+            .ifBlank { "新建侧问失败" }
+            .let { "新建侧问失败：$it" }
     }
 
     /** 重命名侧问：服务端标题（canonical `session.mutate operation=rename`）+ 本地列表标题。 */

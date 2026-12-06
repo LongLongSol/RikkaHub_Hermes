@@ -518,16 +518,16 @@ class HermesSessions(
     }
 
     /**
-     * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话
-     * （`session.mutate operation=branch` 不传 `through_message_id` 即整条复制），
-     * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。
-     * 返回新会话的服务端 ID。
+     * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话，
+     * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。返回新会话的存储 ID。
      *
-     * `branch` 属服务端强制要求 `expected_generation` 的操作
-     * （`persistence/sqlite/authority/_mutation.py` 对 branch 缺 generation 直接 `invalid_params`），
-     * 所以先 `session.resume` 读回该会话的栅栏值（`revision` / `execution_generation`，即
-     * `CanonicalSessionHandle`），再把它们随 mutate 一起送上；中途被别人推进时走
-     * [mutate] 里已有的 `revision_conflict` / `stale_generation` 重试。
+     * 两条路，按网关能力先后：
+     * 1. `session.branch_stored`（TUI/canonical 网关都提供的整会话分支）：服务端自己读父会话转录
+     *    并复制，客户端不过一段历史，也不需要栅栏值；
+     * 2. 老网关没有上面那个方法时，退回 canonical 的 `session.mutate operation=branch`：它要求
+     *    `expected_revision` / `expected_generation`（`persistence/sqlite/authority/_mutation.py`
+     *    对 branch 缺 generation 直接 `invalid_params`），先 `session.resume` 读栅栏值；读不到就
+     *    用 0 猜一次，让服务端把真值随冲突回执带回来重打（[mutate] 里已有的重试）。
      */
     suspend fun branch(
         parentId: String,
@@ -535,6 +535,29 @@ class HermesSessions(
         profile: String? = null,
     ): String {
         val wire = socket.connect()
+        val stored = runCatching {
+            // 契约 `SessionBranchStoredParams` 只收 parent_session_id / source / cwd / idempotency_key，
+            // 标题不在里面（子会话标题由服务端谱系命名），所以拿回子会话后再单独改名。
+            wire.rpc("session.branch_stored", buildJsonObject {
+                put("parent_session_id", parentId)
+                put("source", "gui")
+                put("idempotency_key", newRequestId())
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+            })
+        }
+        stored.getOrNull()?.let { reply ->
+            val childId = reply.string("stored_session_id") ?: reply.string("session_id")
+            if (childId != null) {
+                runCatching { renameStored(childId, title, profile = profile) }
+                return childId
+            }
+        }
+        stored.exceptionOrNull()?.let { error ->
+            // 只有「网关没这个方法」才值得退到 mutate；真正的拒绝（没消息、主对话在跑、权限）直接抛。
+            val unknown = error is HermesRpcException &&
+                (error.code == -32601L || error.message.orEmpty().contains("unknown method"))
+            if (!unknown) throw error
+        }
         val handle = wire.rpc("session.resume", buildJsonObject {
             put("session_id", parentId)
             put("omit_messages", true)
