@@ -2030,4 +2030,13 @@
   <string name="chat_empty_greeting_night_1">Deep night; quiet stars keep the watch.</string>
   <string name="chat_empty_greeting_night_2">All is still, save a faint glow on the page.</string>
   <string name="chat_empty_greeting_night_3">The night runs deep; begin in a whisper.</string>
+  <string name="subagent_panel_command_label">Command (long press to copy)</string>
+  <string name="subagent_panel_goal_label">Goal (long press to copy)</string>
+  <string name="subagent_panel_cwd_label">Working directory</string>
+  <string name="subagent_panel_child_session_label">Child session</string>
+  <string name="subagent_panel_current_tool_label">Current tool</string>
+  <string name="subagent_panel_copied">Copied</string>
+  <string name="subagent_panel_stop_action">Stop process</string>
+  <string name="subagent_panel_stop_confirm_prompt">Confirm stopping this process?</string>
+  <string name="subagent_panel_stop_confirm_action">Confirm stop</string>
 </resources>

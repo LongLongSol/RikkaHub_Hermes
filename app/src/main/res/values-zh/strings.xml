@@ -2032,4 +2032,13 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_empty_greeting_night_1">夜深人静，星光替我们守着。</string>
   <string name="chat_empty_greeting_night_2">万籁俱寂，只剩纸上的微光。</string>
   <string name="chat_empty_greeting_night_3">长夜漫漫，从一句轻声开始。</string>
+  <string name="subagent_panel_command_label">命令（长按复制）</string>
+  <string name="subagent_panel_goal_label">目标（长按复制）</string>
+  <string name="subagent_panel_cwd_label">工作目录</string>
+  <string name="subagent_panel_child_session_label">子会话</string>
+  <string name="subagent_panel_current_tool_label">当前工具</string>
+  <string name="subagent_panel_copied">已复制</string>
+  <string name="subagent_panel_stop_action">停止进程</string>
+  <string name="subagent_panel_stop_confirm_prompt">确认停止该进程？</string>
+  <string name="subagent_panel_stop_confirm_action">确认停止</string>
 </resources>
