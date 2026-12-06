@@ -88,9 +88,10 @@ private const val TAG = "ChatVM"
 private const val DRAFT_SAVE_DEBOUNCE_MS = 300L
 private const val AGENT_LOOKUP_RETRY_MS = 30_000L
 
-// Match the executable, optionally after exec. Names in arguments don't identify the process.
+// Match the executable, optionally after `exec` or one-or-more leading `cd <dir> &&` hops.
+// Names in arguments don't identify the process; `cd /tmp && sleep 30` must stay background.
 private val EXTERNAL_AGENT_COMMAND = Regex(
-    """^\s*(?:exec[ \t]+)?(?:[-\w./~+]+/)?(?:codex|agy|antigravity|claude)(?=[ \t\r\n]|$)""",
+    """^\s*(?:(?:cd[ \t]+[^\s&;|]+[ \t]*&&[ \t]*)+)?(?:exec[ \t]+)?(?:[-\w./~+]+/)?(?:codex|agy|antigravity|claude)(?=[ \t\r\n]|$)""",
 )
 
 internal data class HermesChatProcesses(
