@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -59,6 +61,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -637,26 +640,50 @@ private fun ApprovalRequest(ask: HermesAsk, enabled: Boolean, onSubmit: (JsonObj
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "展开") }
         }
     }
-    // 四个按钮固定同一行：宽度按标签长度分配，窄屏整体压缩，不允许「拒绝」掉到第二行
+    val choices = remember(params) { params.choices() }
+    ApprovalChoiceRow(
+        choices = choices,
+        enabled = enabled,
+        onChoose = { choice -> onSubmit(buildJsonObject { put("choice", choice) }) },
+    )
+}
+
+/** 审批四个选择固定同一行：宽度按标签长度分配，窄屏整体压缩，不允许「拒绝」掉到第二行 */
+@Composable
+internal fun ApprovalChoiceRow(
+    choices: List<String>,
+    enabled: Boolean,
+    onChoose: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val choices = remember(params) { params.choices() }
         approvalLabels.forEach { (choice, label) ->
+            val isDeny = choice == "deny"
             FilledTonalButton(
                 enabled = enabled && choice in choices,
-                onClick = { onSubmit(buildJsonObject { put("choice", choice) }) },
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                onClick = { onChoose(choice) },
                 modifier = Modifier.weight(approvalWeights[choice] ?: 1f),
+                colors = if (isDeny) {
+                    ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                } else {
+                    ButtonDefaults.filledTonalButtonColors()
+                },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
             ) {
                 Text(
                     text = label,
+                    // 窄屏四个按钮并排时先缩字号，缩到 10sp 还不够才省略
+                    autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp),
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium,
                 )
             }
         }
