@@ -217,6 +217,8 @@ class HermesGateway internal constructor(
         internal const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
         internal const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
         private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
+        private const val PROCESS_LIST_TIMEOUT_MS = 5_000L
+        private const val PROCESS_KILL_TIMEOUT_MS = 30_000L
         private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
         const val DEFAULT_CLARIFY_TIMEOUT_MS = 3 * 60 * 1000L
         private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
@@ -322,8 +324,15 @@ class HermesGateway internal constructor(
     val sessionMetrics: StateFlow<HermesSessionMetrics?> = _sessionMetrics.asStateFlow()
     private val _todoState = MutableStateFlow<HermesTodoState?>(null)
     val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
+    private val _processRefreshVersion = MutableStateFlow(0L)
+    val processRefreshVersion: StateFlow<Long> = _processRefreshVersion.asStateFlow()
+    val isTurnActive: Boolean get() = synchronized(stateLock) { turn != null }
     val currentStoredSessionId: String?
         get() = synchronized(stateLock) { storedSessionId }
+
+    fun requestProcessRefresh() {
+        _processRefreshVersion.update { it + 1 }
+    }
 
     internal fun currentReplayState(): HermesReplayState = synchronized(stateLock) {
         HermesReplayState(
@@ -1212,6 +1221,7 @@ class HermesGateway internal constructor(
                         resetWatermarkLocked(0L, sessionId)
                         lastTurnEnded = false
                         hasConnectedOnce = true
+                        requestProcessRefresh()
                         _connectionState.value = HermesConnectionState.CONNECTED
                         ready.complete(Unit)
                         return
@@ -1560,6 +1570,7 @@ class HermesGateway internal constructor(
                         lastTurnEnded = true
                     }
                     hasConnectedOnce = true
+                    requestProcessRefresh()
                     _connectionState.value = HermesConnectionState.CONNECTED
                     ready.complete(Unit)
                 }
@@ -1618,7 +1629,9 @@ class HermesGateway internal constructor(
             try {
                 return target.response.await()
             } finally {
-                synchronized(stateLock) { replies.remove(target.id) }
+                synchronized(stateLock) {
+                    if (replies.remove(target.id) != null) link?.forgetReply(target.id)
+                }
             }
         }
 
@@ -1745,7 +1758,8 @@ class HermesGateway internal constructor(
                 beginSession(params["payload"] as? JsonObject)
                 return
             }
-            if (!matchesSession(params.string("session_id"))) return
+            val eventSessionId = params.string("session_id")
+            if (!matchesSession(eventSessionId)) return
             if (replayingEvents) {
                 parkedLiveEvents.add(params)
                 return
@@ -1760,6 +1774,11 @@ class HermesGateway internal constructor(
             val payload = params["payload"] as? JsonObject
             payload?.requestId("execution_generation")?.let { executionGeneration = it }
             if (payload?.get("authority_epoch").unlessNull() != null) canonical = true
+            when (type) {
+                "terminal.close" -> if (eventSessionId != null) requestProcessRefresh()
+                "message.start", "tool.complete", "message.complete", "turn.end", "turn.error" ->
+                    requestProcessRefresh()
+            }
             when (type) {
                 "request.cancel" -> payload?.requestId("id")?.let {
                     settleRequest(it, payload.string("reason"), payload)
@@ -2059,6 +2078,52 @@ class HermesGateway internal constructor(
                     error.string("message") ?: "Hermes 附件请求失败")
             }
             return response["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少附件结果")
+        }
+
+        @Volatile
+        private var processListUnsupported: HermesRpcException? = null
+
+        suspend fun listProcesses(): List<HermesProcess> {
+            processListUnsupported?.let { throw it }
+            val result = try {
+                processRpc("process.list", PROCESS_LIST_TIMEOUT_MS)
+            } catch (e: HermesRpcException) {
+                if (e.code == -32601L) processListUnsupported = e
+                throw e
+            }
+            return parseHermesProcesses(result)
+        }
+
+        suspend fun killProcess(processId: String) {
+            val result = processRpc("process.kill", PROCESS_KILL_TIMEOUT_MS) {
+                put("process_id", processId)
+            }
+            result.string("scope_stop_failed")?.let {
+                throw IOException(result.string("error") ?: "Hermes 无法停止进程所属的 systemd scope：$it")
+            }
+            when (result.string("status")) {
+                "killed", "already_exited" -> Unit
+                "error", "not_found" -> throw IOException(result.string("error") ?: "Hermes 终止进程失败")
+                else -> throw IOException("Hermes process.kill 返回了无法识别的状态")
+            }
+        }
+
+        private suspend fun processRpc(
+            method: String,
+            timeoutMs: Long,
+            fields: JsonObjectBuilder.() -> Unit = {},
+        ): JsonObject {
+            val response = withTimeoutOrNull(timeoutMs) { rpc(method, sessionParams(fields)) }
+                ?: throw IOException("Hermes 请求超时：$method")
+            val error = response["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException(
+                    (error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.string("message") ?: "Hermes 请求失败：$method",
+                    error["data"] as? JsonObject,
+                )
+            }
+            return response["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少 result：$method")
         }
 
         val explicitAttachments get() = sessionAuthority
@@ -2920,6 +2985,28 @@ class HermesGateway internal constructor(
                 btwWaiters.remove(taskId)
             }
         }
+    }
+
+    /** Read the live session without creating or reconnecting one for a poll. */
+    suspend fun listProcesses(): List<HermesProcess> {
+        val current = requireProcessConnection()
+        val processes = current.listProcesses()
+        synchronized(stateLock) {
+            if (connection !== current) throw IOException("Hermes 会话连接已更换")
+        }
+        return processes
+    }
+
+    /** Kill one process by its process.list session_id. The caller receives RPC and process errors. */
+    suspend fun killProcess(processId: String) {
+        require(processId.isNotBlank()) { "进程 ID 不能为空" }
+        requireProcessConnection().killProcess(processId)
+        requestProcessRefresh()
+    }
+
+    private fun requireProcessConnection(): Connection = synchronized(stateLock) {
+        connection?.takeIf { _connectionState.value == HermesConnectionState.CONNECTED }
+            ?: throw IOException("Hermes 会话未连接")
     }
 
     suspend fun interrupt() {

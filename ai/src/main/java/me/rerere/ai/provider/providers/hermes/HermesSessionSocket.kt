@@ -243,6 +243,7 @@ internal class HermesSessionSocket(
     ) {
         var runtimeId: String? = null
         fun send(frame: JsonObject) = wire.send(this, frame)
+        fun forgetReply(id: Long) = wire.forgetReply(this, id)
         fun detach(closeIfIdle: Boolean) = wire.detach(this, closeIfIdle)
     }
 
@@ -286,6 +287,13 @@ internal class HermesSessionSocket(
                 shouldClose
             }
             if (idle) closeTransport(graceful = true)
+        }
+
+        fun forgetReply(link: Link, id: Long) {
+            val localId = JsonPrimitive(id)
+            synchronized(lock) {
+                replies.values.removeAll { it.link === link && it.id == localId }
+            }
         }
 
         fun send(link: Link, frame: JsonObject): Boolean {

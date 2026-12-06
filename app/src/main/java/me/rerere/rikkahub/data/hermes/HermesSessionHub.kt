@@ -24,12 +24,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -43,6 +46,8 @@ import me.rerere.ai.provider.providers.hermes.HermesAuthException
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesProcess
+import me.rerere.ai.provider.providers.hermes.HermesProcessStatus
 import me.rerere.ai.provider.providers.hermes.HermesProvider
 import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
@@ -74,6 +79,9 @@ private const val TAG = "HermesSessionHub"
 const val HERMES_HISTORY_PAGE_SIZE = 30
 private const val HERMES_SESSION_LIST_LIMIT = 100
 private const val HANDLE_IDLE_EVICT_MS = 15_000L
+private const val PROCESS_ACTIVE_POLL_MS = 3_000L
+private const val PROCESS_IDLE_POLL_MS = 15_000L
+private const val PROCESS_REFRESH_MIN_GAP_MS = 1_000L
 private const val PROJECT_PREFS_NAME = "hermes_project_prefs_v1"
 private const val KEY_TARGET_PROJECT_OVERRIDE = "target_project_override"
 
@@ -470,6 +478,13 @@ class HermesSessionHub(
     fun observeTodoState(conversationId: Uuid): StateFlow<HermesTodoState?> =
         getOrCreateHandle(conversationId).todoState
 
+    fun observeProcesses(conversationId: Uuid): StateFlow<List<HermesProcess>> =
+        getOrCreateHandle(conversationId).processes
+
+    fun refreshProcesses(conversationId: Uuid) {
+        handles[conversationId]?.refreshProcesses()
+    }
+
     fun observeHistoryState(conversationId: Uuid): StateFlow<HermesHistoryState> =
         getOrCreateHandle(conversationId).historyState
 
@@ -774,6 +789,8 @@ class HermesSessionHub(
         private var activeGatewayKey: String? = null
         private var gateway: HermesGateway? = null
         private var gatewayForwardJobs: List<Job> = emptyList()
+        private var processWatchJob: Job? = null
+        private var processSessionId: String? = null
         private var watchJob: Job? = null
         private var initialFetchJob: Job? = null
         private var evictJob: Job? = null
@@ -796,6 +813,9 @@ class HermesSessionHub(
 
         private val _todoState = MutableStateFlow<HermesTodoState?>(null)
         val todoState: StateFlow<HermesTodoState?> = _todoState.asStateFlow()
+
+        private val _processes = MutableStateFlow<List<HermesProcess>>(emptyList())
+        val processes: StateFlow<List<HermesProcess>> = _processes.asStateFlow()
 
         private val _historyState = MutableStateFlow(HermesHistoryState())
         val historyState: StateFlow<HermesHistoryState> = _historyState.asStateFlow()
@@ -826,23 +846,28 @@ class HermesSessionHub(
         fun acquire(target: HermesTarget) {
             evictJob?.cancel()
             evictJob = null
-            refCount.incrementAndGet()
             synchronized(attachLock) {
                 if (disposed) return
+                refCount.incrementAndGet()
                 activeTarget = target
             }
             val binding = registry.getByConversationId(conversationId)
             if (binding == null) {
                 // 全新未发送会话：不提前向服务端建空会话，保持空闲等待首条消息。
                 _historyState.value = HermesHistoryState(initialLoading = false, hasMoreOlder = false)
-                return
+            } else {
+                attachBoundSession(target, binding.serverSessionId, forceReloadHistory = !initialHistoryLoaded)
             }
-            attachBoundSession(target, binding.serverSessionId, forceReloadHistory = !initialHistoryLoaded)
+            synchronized(attachLock) { startProcessWatchLocked() }
         }
 
         fun release() {
-            val remaining = refCount.decrementAndGet().coerceAtLeast(0)
-            if (remaining > 0) return
+            synchronized(attachLock) {
+                val remaining = (refCount.get() - 1).coerceAtLeast(0)
+                refCount.set(remaining)
+                if (remaining > 0) return
+                stopProcessWatchLocked()
+            }
             evictJob?.cancel()
             evictJob = scope.launch {
                 delay(HANDLE_IDLE_EVICT_MS)
@@ -868,6 +893,10 @@ class HermesSessionHub(
 
         fun clearBtwEntries() {
             _btwEntries.value = emptyList()
+        }
+
+        fun refreshProcesses() {
+            synchronized(attachLock) { gateway?.requestProcessRefresh() }
         }
 
         fun askBtw(target: HermesTarget, question: String) {
@@ -1316,6 +1345,66 @@ class HermesSessionHub(
                     }
                 },
             )
+            startProcessWatchLocked()
+        }
+
+        private fun startProcessWatchLocked() {
+            val gw = gateway ?: return
+            if (!isReferenced || processWatchJob?.isActive == true) return
+            processWatchJob = scope.launch {
+                gw.connectionState.collectLatest { state ->
+                    if (state == HermesConnectionState.CONNECTED) pollProcesses(gw)
+                }
+            }
+        }
+
+        private suspend fun pollProcesses(gw: HermesGateway) {
+            val pollContext = currentCoroutineContext()
+            while (pollContext.isActive) {
+                val refreshVersion = gw.processRefreshVersion.value
+                val sessionId = synchronized(attachLock) {
+                    pollContext.ensureActive()
+                    val currentId = gw.currentStoredSessionId
+                    if (processSessionId != currentId) {
+                        _processes.value = emptyList()
+                        processSessionId = currentId
+                    }
+                    currentId
+                }
+                try {
+                    val entries = gw.listProcesses()
+                    synchronized(attachLock) {
+                        pollContext.ensureActive()
+                        if (gw.currentStoredSessionId == sessionId) _processes.value = entries
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e !is HermesRpcException || e.code != -32601L) {
+                        Log.w(TAG, "Failed to list Hermes processes for $conversationId", e)
+                    }
+                    delay(PROCESS_IDLE_POLL_MS)
+                    continue
+                }
+
+                val pollInterval = if (gw.isTurnActive || _processes.value.any { it.status == HermesProcessStatus.RUNNING }) {
+                    PROCESS_ACTIVE_POLL_MS
+                } else {
+                    PROCESS_IDLE_POLL_MS
+                }
+                // Coalesce events during an RPC and its cooldown into one follow-up refresh.
+                delay(PROCESS_REFRESH_MIN_GAP_MS)
+                withTimeoutOrNull(pollInterval - PROCESS_REFRESH_MIN_GAP_MS) {
+                    gw.processRefreshVersion.first { it != refreshVersion }
+                }
+            }
+        }
+
+        private fun stopProcessWatchLocked() {
+            processWatchJob?.cancel()
+            processWatchJob = null
+            processSessionId = null
+            _processes.value = emptyList()
         }
 
         private fun startWatchLoop(gw: HermesGateway, target: HermesTarget, bindingServerId: String?) {
@@ -1333,6 +1422,7 @@ class HermesSessionHub(
         }
 
         private fun closeGatewayLocked() {
+            stopProcessWatchLocked()
             watchJob?.cancel()
             watchJob = null
             gatewayForwardJobs.forEach { it.cancel() }

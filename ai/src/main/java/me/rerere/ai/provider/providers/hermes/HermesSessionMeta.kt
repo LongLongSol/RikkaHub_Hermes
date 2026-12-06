@@ -4,9 +4,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -98,6 +100,54 @@ data class HermesProfileSummary(
 ) {
     val label: String get() = displayName.ifBlank { name }
 }
+
+enum class HermesProcessStatus(val wireValue: String) {
+    RUNNING("running"),
+    EXITED("exited"),
+}
+
+/** A null status means unknown. rawStatus retains the server's spelling for display or diagnosis. */
+@Suppress("PropertyName", "ktlint:standard:property-naming")
+data class HermesProcess(
+    val session_id: String,
+    val command: String,
+    val cwd: String?,
+    val pid: Int?,
+    val owner_task_id: String?,
+    val started_at: String?,
+    val uptime_seconds: Long?,
+    val status: HermesProcessStatus?,
+    val output_preview: String?,
+    val output_tail: String?,
+    val rawStatus: String?,
+)
+
+internal fun parseHermesProcesses(result: JsonObject): List<HermesProcess> {
+    val processes = result["processes"] as? JsonArray
+        ?: throw IOException("Hermes process.list 响应缺少 processes 数组")
+    return processes.map { item ->
+        val row = item as? JsonObject ?: throw IOException("Hermes process.list 记录格式无效")
+        val id = row.processText("session_id")?.takeIf { it.isNotBlank() }
+            ?: throw IOException("Hermes process.list 记录缺少 session_id")
+        val rawStatus = row.processText("status")
+        HermesProcess(
+            session_id = id,
+            command = row.processText("command").orEmpty(),
+            cwd = row.processText("cwd"),
+            pid = row.intField("pid"),
+            owner_task_id = row.processText("owner_task_id"),
+            started_at = row.processText("started_at"),
+            uptime_seconds = row.longField("uptime_seconds"),
+            status = HermesProcessStatus.entries.firstOrNull { it.wireValue == rawStatus },
+            output_preview = row.processText("output_preview"),
+            output_tail = row.processText("output_tail"),
+            rawStatus = rawStatus,
+        )
+    }
+}
+
+private fun JsonObject.processText(key: String): String? =
+    (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
 internal fun mergeHermesSessionMetrics(
     existing: HermesSessionMetrics?,
