@@ -1951,4 +1951,26 @@
   <string name="search_page_hermes_backfill_finished">所選範圍的 Hermes 補索引已結束</string>
   <string name="search_page_hermes_cached_only">Hermes 只搜尋本機快取，可能尚未索引完整記錄。</string>
   <string name="search_page_hermes_open_failed">暫時無法定位這則快取訊息，請再試一次。</string>
+  <string name="setting_provider_page_model_selected_count">%1$d / %2$d 個模型</string>
+  <string name="hermes_model_current_tag">目前</string>
+  <string name="hermes_model_deselect_all">全不選</string>
+  <string name="hermes_model_free_tag">免費</string>
+  <string name="hermes_model_go_provider_settings">前往服務商設定</string>
+  <string name="hermes_model_load_failed">讀取 Hermes 模型失敗</string>
+  <string name="hermes_model_manage_in_provider">前往 Hermes 服務商頁勾選可用模型</string>
+  <string name="hermes_model_not_loaded">尚未讀取</string>
+  <string name="hermes_model_picker_none_selected">目前 Hermes 服務商未勾選任何聊天可用模型</string>
+  <string name="hermes_model_picker_provider_unavailable">Hermes 服務商尚未設定或已停用</string>
+  <string name="hermes_model_retry">重試</string>
+  <string name="hermes_model_select_all">全選</string>
+  <string name="hermes_model_selected_count">聊天可用 %1$d / %2$d 個模型</string>
+  <string name="hermes_model_server_empty_hint">Hermes 伺服器暫未回傳可用模型</string>
+  <string name="hermes_model_switch_confirm_fallback">確認切換到此模型嗎？</string>
+  <string name="hermes_model_switch_confirm_title">切換至 %1$s？</string>
+  <string name="hermes_model_switch_deferred">已排隊，下一輪將切換為 %1$s</string>
+  <string name="hermes_model_switch_failed">切換 Hermes 模型失敗</string>
+  <string name="hermes_reasoning_effort_none">關閉</string>
+  <string name="hermes_reasoning_effort_title">推理強度</string>
+  <string name="hermes_reasoning_switch_failed">修改推理強度失敗</string>
+  <string name="hermes_reasoning_unsupported">目前模型不支援調節</string>
 </resources>

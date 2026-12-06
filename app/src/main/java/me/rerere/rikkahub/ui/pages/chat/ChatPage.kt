@@ -77,6 +77,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesSessionMetrics
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.Cancel01
@@ -95,10 +96,12 @@ import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
 import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.chatProvidersForAssistant
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
@@ -110,6 +113,7 @@ import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.extractRunningSubagents
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
+import me.rerere.rikkahub.ui.components.ai.HermesModelPickerSheet
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
@@ -458,6 +462,8 @@ private fun ChatPageContent(
                         settings = setting,
                         assistant = assistant,
                         chatModel = currentChatModel,
+                        hermesTarget = hermesTarget,
+                        hermesSessionMetrics = hermesSessionMetrics,
                         conversation = conversation,
                         bigScreen = bigScreen,
                         drawerState = drawerState,
@@ -827,6 +833,8 @@ private fun TopBar(
     settings: Settings,
     assistant: Assistant,
     chatModel: Model?,
+    hermesTarget: HermesTarget?,
+    hermesSessionMetrics: HermesSessionMetrics?,
     conversation: Conversation,
     drawerState: DrawerState,
     bigScreen: Boolean,
@@ -844,11 +852,15 @@ private fun TopBar(
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
+    val chatProviders = remember(settings, assistant) {
+        settings.chatProvidersForAssistant(assistant)
+    }
     val modelListState = rememberModelListState(
         modelId = chatModel?.id,
-        providers = settings.providers,
+        providers = chatProviders,
         type = ModelType.CHAT,
     )
+    var showHermesModelSheet by remember { mutableStateOf(false) }
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -875,7 +887,11 @@ private fun TopBar(
                 onClick = {
                     focusManager.clearFocus(force = true)
                     keyboardController?.hide()
-                    modelListState.open()
+                    if (hermesTarget != null) {
+                        showHermesModelSheet = true
+                    } else {
+                        modelListState.open()
+                    }
                 },
                 shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
@@ -899,7 +915,24 @@ private fun TopBar(
                             modifier = Modifier.size(16.dp),
                         )
                     }
-                    if (chatModel != null && provider != null) {
+                    if (hermesTarget != null) {
+                        val modelLabel = hermesSessionMetrics?.model?.takeIf { it.isNotBlank() }
+                            ?: assistant.hermesSelectedModel?.takeIf { it.isNotBlank() }
+                            ?: chatModel?.displayName
+                            ?: hermesTarget.model.displayName
+                        val providerLabel = hermesSessionMetrics?.provider?.takeIf { it.isNotBlank() }
+                            ?: assistant.hermesSelectedProvider?.takeIf { it.isNotBlank() }
+                            ?: hermesTarget.provider.name
+                        Text(
+                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / $modelLabel ($providerLabel)",
+                            overflow = TextOverflow.Ellipsis,
+                            maxLines = 1,
+                            color = LocalContentColor.current.copy(0.65f),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 8.sp,
+                            )
+                        )
+                    } else if (chatModel != null && provider != null) {
                         Text(
                             text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${chatModel.displayName} (${provider.name})",
                             overflow = TextOverflow.Ellipsis,
@@ -931,6 +964,17 @@ private fun TopBar(
         },
     )
     ModelListSheet(state = modelListState, onSelect = onUpdateChatModel)
+    if (hermesTarget != null) {
+        HermesModelPickerSheet(
+            visible = showHermesModelSheet,
+            hermesTarget = hermesTarget,
+            assistant = assistant,
+            conversationId = conversation.id,
+            liveModel = hermesSessionMetrics?.model,
+            liveProvider = hermesSessionMetrics?.provider,
+            onDismiss = { showHermesModelSheet = false },
+        )
+    }
     titleState.EditStateContent { title, onUpdate ->
         AlertDialog(
             onDismissRequest = {

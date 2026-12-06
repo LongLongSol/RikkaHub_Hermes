@@ -85,6 +85,72 @@ data class HermesTranscriptSnapshot(
     val requiresTailRefresh: Boolean = false,
 )
 
+/** Hermes 服务端 `hermes_constants.VALID_REASONING_EFFORTS` + `none`（`agent/reasoning_effort.py::EFFORT_LADDER`）。 */
+val HERMES_REASONING_EFFORT_VALUES: List<String> = listOf(
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+data class HermesModelCapability(
+    val fast: Boolean = false,
+    val ultrafast: Boolean = false,
+    val daybreak: Boolean = false,
+    val reasoning: Boolean = true,
+    val canDisableReasoning: Boolean? = null,
+)
+
+data class HermesModelPricing(
+    val input: String = "",
+    val output: String = "",
+    val cache: String? = null,
+    val free: Boolean = false,
+)
+
+data class HermesModelOptionProvider(
+    val slug: String,
+    val name: String,
+    val models: List<String>,
+    val totalModels: Int? = null,
+    val isCurrent: Boolean = false,
+    val isUserDefined: Boolean = false,
+    val aliases: List<String> = emptyList(),
+    val authenticated: Boolean? = null,
+    val warning: String? = null,
+    val featuredModels: List<String> = emptyList(),
+    val unavailableModels: Set<String> = emptySet(),
+    val capabilities: Map<String, HermesModelCapability> = emptyMap(),
+    val pricing: Map<String, HermesModelPricing> = emptyMap(),
+) {
+    fun matchesProvider(id: String): Boolean {
+        val clean = id.trim()
+        if (clean.isEmpty()) return false
+        return slug == clean || name == clean || clean in aliases
+    }
+}
+
+data class HermesModelOptionsResult(
+    val providers: List<HermesModelOptionProvider>,
+    val model: String,
+    val provider: String,
+)
+
+data class HermesModelSwitchOutcome(
+    val applied: Boolean,
+    val model: String? = null,
+    val provider: String? = null,
+    val deferred: Boolean = false,
+    val confirmRequired: Boolean = false,
+    val confirmToken: String? = null,
+    val confirmMessage: String? = null,
+    val warning: String? = null,
+)
+
 class HermesAsk internal constructor(
     val id: JsonPrimitive,
     val method: String,
@@ -343,6 +409,459 @@ class HermesGateway internal constructor(
                 })
             }
             return Closeable { socket.close() } to request
+        }
+
+        /** 读取 Hermes 服务端 `model.options` 的真实服务商与模型清单（含能力位与价格）。 */
+        suspend fun fetchModelOptions(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String? = null,
+            storedSessionId: String? = null,
+            explicitOnly: Boolean = true,
+            includeUnconfigured: Boolean = false,
+            refresh: Boolean = false,
+        ): HermesModelOptionsResult {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+                val sessionId = resolveOptionalSessionIdForRead(wire, storedSessionId, cleanProfile)
+                val result = wire.rpc("model.options", buildJsonObject {
+                    sessionId?.let { put("session_id", it) }
+                    cleanProfile?.let { put("profile", it) }
+                    put("explicit_only", explicitOnly)
+                    put("include_unconfigured", includeUnconfigured)
+                    put("refresh", refresh)
+                })
+                return parseModelOptionsResult(result)
+            } finally {
+                socket.close()
+            }
+        }
+
+        /** 读取当前会话或 profile 的真实 `reasoning` 强度档位（`config.get key=reasoning`）。 */
+        suspend fun fetchReasoningEffort(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String? = null,
+            storedSessionId: String? = null,
+        ): String? {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+                val sessionId = resolveOptionalSessionIdForRead(wire, storedSessionId, cleanProfile)
+                val result = wire.rpc("config.get", buildJsonObject {
+                    put("key", "reasoning")
+                    sessionId?.let { put("session_id", it) }
+                    cleanProfile?.let { put("profile", it) }
+                })
+                return result.string("value")?.trim()?.lowercase()
+            } finally {
+                socket.close()
+            }
+        }
+
+        /**
+         * 将选中的真实模型（及可选上游服务商、推理强度）写回 Hermes 会话：
+         * - 尚未创建服务端会话的草稿：`session.create` 直接携带 `model`/`provider`/`reasoning`（或旧协议 `reasoning_effort`）；
+         * - 已有会话且服务端启用 `session_authority`：走带乐观锁栅栏的 `session.mutate operation=model`；
+         * - 已有会话且服务端为旧 TUI sidecar：走 `config.set key=model`。
+         */
+        suspend fun applySessionModel(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String? = null,
+            draftId: String,
+            storedSessionId: String?,
+            onSessionCreated: (String) -> Unit,
+            model: String,
+            upstreamProvider: String,
+            reasoningEffort: String? = null,
+            confirmToken: String? = null,
+            confirmExpensiveModel: Boolean = false,
+        ): HermesModelSwitchOutcome {
+            val cleanModel = model.trim()
+            if (cleanModel.isEmpty()) throw IOException("模型名不能为空")
+            val cleanUpstream = upstreamProvider.trim()
+            val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanEffort = reasoningEffort?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                if (storedSessionId.isNullOrBlank()) {
+                    return withContext(NonCancellable) {
+                        val createResult = wire.rpc("session.create", buildJsonObject {
+                            put("source", "gui")
+                            put(
+                                if (wire.sessionAuthority) "request_id" else "idempotency_key",
+                                "rikka-model-$draftId-${UUID.randomUUID()}",
+                            )
+                            cleanProfile?.let { put("profile", it) }
+                            put("model", cleanModel)
+                            if (cleanUpstream.isNotEmpty()) put("provider", cleanUpstream)
+                            cleanEffort?.let {
+                                put(if (wire.sessionAuthority) "reasoning" else "reasoning_effort", it)
+                            }
+                        })
+                        val runtime = createResult.string("session_id")
+                            ?: throw IOException("Hermes 响应缺少会话 ID")
+                        onSessionCreated(createResult.string("stored_session_id") ?: runtime)
+                        val info = createResult["info"] as? JsonObject
+                        HermesModelSwitchOutcome(
+                            applied = true,
+                            model = info?.string("model") ?: cleanModel,
+                            provider = info?.string("provider") ?: cleanUpstream.ifEmpty { null },
+                        )
+                    }
+                }
+                if (wire.sessionAuthority) {
+                    val resumeReply = wire.rpc("session.resume", buildJsonObject {
+                        put("session_id", storedSessionId)
+                        put("omit_messages", true)
+                        put("defer_history", true)
+                        cleanProfile?.let { put("profile", it) }
+                    })
+                    val fence = fenceValuesFrom(resumeReply)
+                    val payload = buildJsonObject {
+                        put("model", cleanModel)
+                        if (cleanUpstream.isNotEmpty()) put("provider", cleanUpstream)
+                        cleanEffort?.let { put("reasoning", it) }
+                        confirmToken?.trim()?.takeIf { it.isNotEmpty() }?.let { put("confirm", it) }
+                    }
+                    val result = mutateSessionWithRetry(
+                        wire = wire,
+                        sessionId = storedSessionId,
+                        operation = "model",
+                        payload = payload,
+                        profile = cleanProfile,
+                        expectedRevision = fence?.first ?: 0,
+                        expectedGeneration = fence?.second ?: 0,
+                    )
+                    val needsConfirm = result.string("status") == "confirmation_required" ||
+                        (result["confirm_required"] as? JsonPrimitive)?.booleanOrNull == true
+                    if (needsConfirm) {
+                        return HermesModelSwitchOutcome(
+                            applied = false,
+                            model = result.string("target_model") ?: cleanModel,
+                            provider = result.string("target_provider") ?: cleanUpstream.ifEmpty { null },
+                            confirmRequired = true,
+                            confirmToken = result.string("confirm"),
+                            confirmMessage = result.string("confirm_message") ?: result.string("warning"),
+                        )
+                    }
+                    return HermesModelSwitchOutcome(
+                        applied = true,
+                        model = result.string("model") ?: cleanModel,
+                        provider = result.string("provider") ?: cleanUpstream.ifEmpty { null },
+                        deferred = result.string("status") == "deferred",
+                        warning = result.string("warning"),
+                    )
+                }
+                val runtimeId = resolveLegacyRuntimeIdOrResume(wire, storedSessionId, cleanProfile)
+                val switchValue = buildString {
+                    append(cleanModel)
+                    if (cleanUpstream.isNotEmpty()) append(" --provider ").append(cleanUpstream)
+                    append(" --session")
+                    if (cleanEffort != null) append(" --reasoning ").append(cleanEffort)
+                }
+                val result = wire.rpc("config.set", buildJsonObject {
+                    put("session_id", runtimeId)
+                    put("key", "model")
+                    put("value", switchValue)
+                    if (confirmExpensiveModel) put("confirm_expensive_model", true)
+                    cleanProfile?.let { put("profile", it) }
+                })
+                val needsConfirm = (result["confirm_required"] as? JsonPrimitive)?.booleanOrNull == true
+                if (needsConfirm) {
+                    return HermesModelSwitchOutcome(
+                        applied = false,
+                        model = result.string("value") ?: cleanModel,
+                        provider = cleanUpstream.ifEmpty { null },
+                        confirmRequired = true,
+                        confirmMessage = result.string("confirm_message") ?: result.string("warning"),
+                    )
+                }
+                return HermesModelSwitchOutcome(
+                    applied = true,
+                    model = result.string("value") ?: cleanModel,
+                    provider = cleanUpstream.ifEmpty { null },
+                    deferred = (result["deferred"] as? JsonPrimitive)?.booleanOrNull == true,
+                    warning = result.string("warning"),
+                )
+            } finally {
+                socket.close()
+            }
+        }
+
+        /**
+         * 将选中的推理强度档位写回 Hermes 会话：
+         * - 尚未创建服务端会话的草稿：`session.create` 携带 `reasoning`（或旧协议 `reasoning_effort`）；
+         * - 已有会话且 `session_authority`：走 `session.mutate operation=reasoning`（全局范围走 `config.set key=reasoning scope=global`）；
+         * - 旧 TUI sidecar：走 `config.set key=reasoning`。
+         */
+        suspend fun applyReasoningEffort(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String? = null,
+            draftId: String?,
+            storedSessionId: String?,
+            onSessionCreated: ((String) -> Unit)? = null,
+            effort: String,
+            globalScope: Boolean = false,
+        ): String {
+            val cleanEffort = effort.trim().lowercase()
+            if (cleanEffort !in HERMES_REASONING_EFFORT_VALUES) {
+                throw IOException("不支持的推理强度档位：$effort")
+            }
+            val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                if (!globalScope && storedSessionId.isNullOrBlank()) {
+                    if (draftId == null || onSessionCreated == null) {
+                        throw IOException("当前会话尚未初始化")
+                    }
+                    return withContext(NonCancellable) {
+                        val createResult = wire.rpc("session.create", buildJsonObject {
+                            put("source", "gui")
+                            put(
+                                if (wire.sessionAuthority) "request_id" else "idempotency_key",
+                                "rikka-reasoning-$draftId-${UUID.randomUUID()}",
+                            )
+                            cleanProfile?.let { put("profile", it) }
+                            put(if (wire.sessionAuthority) "reasoning" else "reasoning_effort", cleanEffort)
+                        })
+                        val runtime = createResult.string("session_id")
+                            ?: throw IOException("Hermes 响应缺少会话 ID")
+                        onSessionCreated(createResult.string("stored_session_id") ?: runtime)
+                        cleanEffort
+                    }
+                }
+                if (wire.sessionAuthority) {
+                    val targetSession = storedSessionId?.takeIf { it.isNotBlank() }
+                        ?: throw IOException("共享网关需要活跃会话才能修改推理强度")
+                    val resumeReply = wire.rpc("session.resume", buildJsonObject {
+                        put("session_id", targetSession)
+                        put("omit_messages", true)
+                        put("defer_history", true)
+                        cleanProfile?.let { put("profile", it) }
+                    })
+                    if (globalScope) {
+                        val result = wire.rpc("config.set", buildJsonObject {
+                            put("session_id", targetSession)
+                            put("key", "reasoning")
+                            put("value", cleanEffort)
+                            put("scope", "global")
+                            cleanProfile?.let { put("profile", it) }
+                        })
+                        return result.string("value")?.trim()?.lowercase() ?: cleanEffort
+                    }
+                    val fence = fenceValuesFrom(resumeReply)
+                    val result = mutateSessionWithRetry(
+                        wire = wire,
+                        sessionId = targetSession,
+                        operation = "reasoning",
+                        payload = buildJsonObject { put("effort", cleanEffort) },
+                        profile = cleanProfile,
+                        expectedRevision = fence?.first ?: 0,
+                        expectedGeneration = fence?.second ?: 0,
+                    )
+                    return result.string("effort")?.trim()?.lowercase() ?: cleanEffort
+                }
+                val runtimeId = storedSessionId?.takeIf { it.isNotBlank() }?.let {
+                    resolveLegacyRuntimeIdOrResume(wire, it, cleanProfile)
+                }
+                val result = wire.rpc("config.set", buildJsonObject {
+                    runtimeId?.let { put("session_id", it) }
+                    put("key", "reasoning")
+                    put("value", cleanEffort)
+                    put("scope", if (globalScope) "global" else "session")
+                    cleanProfile?.let { put("profile", it) }
+                })
+                return result.string("value")?.trim()?.lowercase() ?: cleanEffort
+            } finally {
+                socket.close()
+            }
+        }
+
+        private suspend fun resolveOptionalSessionIdForRead(
+            wire: HermesSessionSocket.Wire,
+            storedSessionId: String?,
+            profile: String?,
+        ): String? {
+            val stored = storedSessionId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return if (wire.sessionAuthority) {
+                try {
+                    wire.rpc("session.resume", buildJsonObject {
+                        put("session_id", stored)
+                        put("omit_messages", true)
+                        put("defer_history", true)
+                        profile?.let { put("profile", it) }
+                    })
+                    stored
+                } catch (_: IOException) {
+                    null
+                }
+            } else {
+                try {
+                    (wire.rpc("session.active_list", buildJsonObject {
+                        profile?.let { put("profile", it) }
+                    })["sessions"] as? JsonArray)
+                        ?.filterIsInstance<JsonObject>()
+                        ?.singleOrNull { it.string("session_key") == stored }
+                        ?.string("id")
+                } catch (_: IOException) {
+                    null
+                }
+            }
+        }
+
+        private suspend fun resolveLegacyRuntimeIdOrResume(
+            wire: HermesSessionSocket.Wire,
+            storedSessionId: String,
+            profile: String?,
+        ): String {
+            val active = (wire.rpc("session.active_list", buildJsonObject {
+                profile?.let { put("profile", it) }
+            })["sessions"] as? JsonArray)
+                ?.filterIsInstance<JsonObject>()
+                ?.singleOrNull { it.string("session_key") == storedSessionId }
+                ?.string("id")
+            if (active != null) return active
+            val resumed = wire.rpc("session.resume", buildJsonObject {
+                put("session_id", storedSessionId)
+                put("omit_messages", true)
+                put("defer_history", true)
+                profile?.let { put("profile", it) }
+            })
+            return resumed.string("session_id") ?: throw IOException("Hermes 会话恢复失败")
+        }
+
+        private suspend fun mutateSessionWithRetry(
+            wire: HermesSessionSocket.Wire,
+            sessionId: String,
+            operation: String,
+            payload: JsonObject,
+            profile: String?,
+            expectedRevision: Int,
+            expectedGeneration: Int?,
+        ): JsonObject {
+            fun frame(revision: Int, generation: Int?) = buildJsonObject {
+                put("session_id", sessionId)
+                put("request_id", UUID.randomUUID().toString().replace("-", ""))
+                put("operation", operation)
+                put("expected_revision", revision)
+                generation?.let { put("expected_generation", it) }
+                put("payload", payload)
+                profile?.let { put("profile", it) }
+            }
+            return try {
+                wire.rpc("session.mutate", frame(expectedRevision, expectedGeneration))
+            } catch (e: HermesRpcException) {
+                val reason = e.reason.orEmpty()
+                if (reason != "revision_conflict" && reason != "stale_generation") throw e
+                val revision = e.intField("revision") ?: throw e
+                val generation = e.intField("execution_generation") ?: expectedGeneration
+                wire.rpc("session.mutate", frame(revision, generation))
+            }
+        }
+
+        private fun parseModelOptionsResult(result: JsonObject): HermesModelOptionsResult {
+            val rows = (result["providers"] as? JsonArray)
+                ?: throw IOException("Hermes model.options 响应缺少 providers 列表")
+            val providers = rows.filterIsInstance<JsonObject>().mapNotNull { row ->
+                val slug = row.string("slug") ?: return@mapNotNull null
+                val name = row.string("name") ?: slug
+                val models = (row["models"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim() }
+                    .filter { it.isNotEmpty() }
+                val aliases = (row["aliases"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim() }
+                    .filter { it.isNotEmpty() }
+                val featured = (row["featured_models"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim() }
+                    .filter { it.isNotEmpty() }
+                val unavailable = (row["unavailable_models"] as? JsonArray).orEmpty()
+                    .mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                val capsObj = row["capabilities"] as? JsonObject
+                val capabilities = buildMap {
+                    capsObj?.forEach { (modelName, el) ->
+                        val obj = el as? JsonObject ?: return@forEach
+                        put(
+                            modelName,
+                            HermesModelCapability(
+                                fast = (obj["fast"] as? JsonPrimitive)?.booleanOrNull == true,
+                                ultrafast = (obj["ultrafast"] as? JsonPrimitive)?.booleanOrNull == true,
+                                daybreak = (obj["daybreak"] as? JsonPrimitive)?.booleanOrNull == true,
+                                reasoning = (obj["reasoning"] as? JsonPrimitive)?.booleanOrNull != false,
+                                canDisableReasoning = (obj["can_disable_reasoning"] as? JsonPrimitive)?.booleanOrNull,
+                            ),
+                        )
+                    }
+                }
+                val pricingObj = row["pricing"] as? JsonObject
+                val pricing = buildMap {
+                    pricingObj?.forEach { (modelName, el) ->
+                        val obj = el as? JsonObject ?: return@forEach
+                        put(
+                            modelName,
+                            HermesModelPricing(
+                                input = obj.string("input").orEmpty(),
+                                output = obj.string("output").orEmpty(),
+                                cache = obj.string("cache"),
+                                free = (obj["free"] as? JsonPrimitive)?.booleanOrNull == true,
+                            ),
+                        )
+                    }
+                }
+                HermesModelOptionProvider(
+                    slug = slug,
+                    name = name,
+                    models = models,
+                    totalModels = (row["total_models"] as? JsonPrimitive)?.intOrNull,
+                    isCurrent = (row["is_current"] as? JsonPrimitive)?.booleanOrNull == true,
+                    isUserDefined = (row["is_user_defined"] as? JsonPrimitive)?.booleanOrNull == true,
+                    aliases = aliases,
+                    authenticated = (row["authenticated"] as? JsonPrimitive)?.booleanOrNull,
+                    warning = row.string("warning"),
+                    featuredModels = featured,
+                    unavailableModels = unavailable,
+                    capabilities = capabilities,
+                    pricing = pricing,
+                )
+            }
+            return HermesModelOptionsResult(
+                providers = providers,
+                model = result.string("model").orEmpty(),
+                provider = result.string("provider").orEmpty(),
+            )
         }
 
         private const val TAG = "HermesGateway"

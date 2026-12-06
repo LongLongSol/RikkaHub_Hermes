@@ -23,11 +23,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -41,7 +46,9 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -52,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -61,6 +69,7 @@ import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastForEach
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -70,6 +79,9 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.filterByKeywords
+import me.rerere.ai.provider.providers.hermes.HERMES_REASONING_EFFORT_VALUES
+import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesModelOptionsResult
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -78,6 +90,7 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.DragDropHorizontal
 import me.rerere.hugeicons.stroke.Favourite
 import me.rerere.hugeicons.stroke.Image03
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Text
 import me.rerere.hugeicons.stroke.Tools
@@ -86,17 +99,26 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
+import me.rerere.rikkahub.data.hermes.HermesTarget
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.isHermesModelEnabled
+import me.rerere.rikkahub.data.model.withHermesSelection
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
 import me.rerere.rikkahub.ui.theme.extendColors
 import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.icons.HeartIcon
+import me.rerere.ui.toast.ToastType
+import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+import java.io.IOException
 import kotlin.uuid.Uuid
 
 class ModelListState internal constructor(
@@ -120,8 +142,22 @@ class ModelListState internal constructor(
         get() = modelId?.let { providers.findModelById(it) }
 
     val filteredProviders: List<ProviderSetting>
-        get() = providers.fastFilter { provider ->
-            provider.enabled && provider.models.fastAny { model -> model.type == type }
+        get() {
+            val currentProvider = modelId?.let { providers.findModelById(it)?.findProvider(providers, checkOverwrite = false) }
+            val hasMixedTypes = providers.fastAny { it is ProviderSetting.Hermes } &&
+                providers.fastAny { it !is ProviderSetting.Hermes }
+            val typeScoped = if (hasMixedTypes) {
+                if (currentProvider is ProviderSetting.Hermes) {
+                    providers.fastFilter { it is ProviderSetting.Hermes }
+                } else {
+                    providers.fastFilter { it !is ProviderSetting.Hermes }
+                }
+            } else {
+                providers
+            }
+            return typeScoped.fastFilter { provider ->
+                provider.enabled && provider.models.fastAny { model -> model.type == type }
+            }
         }
 
     fun open() {
@@ -382,9 +418,9 @@ private fun ColumnScope.ModelList(
     // 旧布局再算一次移动，直接改设置会让顺序被反复改回去，看起来就是来回抽搐
     var draggingFavoriteOrder by remember { mutableStateOf<List<Uuid>?>(null) }
     val favoriteModels = (draggingFavoriteOrder ?: settings.value.favoriteModels).mapNotNull { modelId ->
-        val model = settings.value.providers.findModelById(modelId) ?: return@mapNotNull null
+        val model = providers.findModelById(modelId) ?: return@mapNotNull null
         if (model.type != modelType) return@mapNotNull null
-        val provider = model.findProvider(providers = settings.value.providers, checkOverwrite = false) ?: return@mapNotNull null
+        val provider = model.findProvider(providers = providers, checkOverwrite = false) ?: return@mapNotNull null
         model to provider
     }
 
@@ -935,4 +971,653 @@ fun ModelAbilityTag(model: Model) {
             }
         }
     }
+}
+
+private data class HermesPickerLoadState(
+    val loading: Boolean = false,
+    val options: HermesModelOptionsResult? = null,
+    val reasoningEffort: String? = null,
+    val error: String? = null,
+)
+
+private data class PendingHermesModelConfirm(
+    val upstreamProvider: String,
+    val modelId: String,
+    val confirmToken: String?,
+    val message: String,
+)
+
+/**
+ * Hermes 助手（如「珑」）的对话页模型与推理强度选择面板：
+ * - 模型清单直接从服务端 `model.options` 读取，绝不写死；失败时展示错误与重试；
+ * - 按服务商页勾选的 `Assistant.hermesEnabledModels` 过滤聊天可见模型；
+ * - 推理强度使用服务端 `VALID_REASONING_EFFORTS` + `none`，通过 `session.mutate` / `config.set` / `session.create` 真正写回会话。
+ */
+@Composable
+fun HermesModelPickerSheet(
+    visible: Boolean,
+    hermesTarget: HermesTarget,
+    assistant: Assistant,
+    conversationId: Uuid,
+    liveModel: String? = null,
+    liveProvider: String? = null,
+    onDismiss: () -> Unit,
+) {
+    if (!visible) return
+
+    val context = LocalContext.current.applicationContext
+    val okHttpClient: OkHttpClient = koinInject()
+    val registry: HermesSessionRegistry = koinInject()
+    val settingsStore: SettingsStore = koinInject()
+    val navController = LocalNavController.current
+    val toaster = LocalToaster.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+
+    var refreshCount by remember { mutableIntStateOf(0) }
+    var searchKeywords by remember { mutableStateOf("") }
+    var applyingModel by remember { mutableStateOf(false) }
+    var applyingEffort by remember { mutableStateOf(false) }
+    var localEffortOverride by remember(conversationId) { mutableStateOf<String?>(null) }
+    var localModelOverride by remember(conversationId) { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingConfirm by remember { mutableStateOf<PendingHermesModelConfirm?>(null) }
+
+    fun dismiss() {
+        scope.launch {
+            sheetState.hide()
+            onDismiss()
+        }
+    }
+
+    fun storedSessionId(): String? = registry.getByConversationId(conversationId)?.takeIf {
+        it.providerId == hermesTarget.provider.id.toString() && it.profileKey == hermesTarget.profileKey
+    }?.serverSessionId
+
+    fun bindCreatedSession(stored: String) {
+        val existing = registry.getByConversationId(conversationId)
+        if (existing != null && (
+                existing.serverSessionId != stored ||
+                    existing.providerId != hermesTarget.provider.id.toString() ||
+                    existing.profileKey != hermesTarget.profileKey
+                )
+        ) {
+            throw IOException("Hermes 会话已更换")
+        }
+        registry.bind(
+            conversationId = conversationId,
+            providerId = hermesTarget.provider.id,
+            profileKey = hermesTarget.profileKey,
+            serverSessionId = stored,
+            syncedFromServer = true,
+        )
+    }
+
+    val loadKey = remember(
+        hermesTarget.provider.id,
+        hermesTarget.provider.baseUrl,
+        hermesTarget.provider.apiKey,
+        hermesTarget.profileName,
+        conversationId,
+    ) {
+        "${hermesTarget.provider.id}|${hermesTarget.provider.baseUrl}|${hermesTarget.provider.apiKey}|${hermesTarget.profileName}|$conversationId"
+    }
+    val loadState by produceState(
+        HermesPickerLoadState(loading = true),
+        loadKey,
+        refreshCount,
+    ) {
+        value = value.copy(loading = true, error = null)
+        val storedId = storedSessionId()
+        try {
+            val options = HermesGateway.fetchModelOptions(
+                context = context,
+                provider = hermesTarget.provider,
+                client = okHttpClient,
+                profile = hermesTarget.profileName,
+                storedSessionId = storedId,
+                explicitOnly = true,
+                includeUnconfigured = false,
+                refresh = refreshCount > 0,
+            )
+            val effort = try {
+                HermesGateway.fetchReasoningEffort(
+                    context = context,
+                    provider = hermesTarget.provider,
+                    client = okHttpClient,
+                    profile = hermesTarget.profileName,
+                    storedSessionId = storedId,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            value = HermesPickerLoadState(
+                loading = false,
+                options = options,
+                reasoningEffort = effort,
+                error = null,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            value = value.copy(
+                loading = false,
+                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    val activeProvider = localModelOverride?.first
+        ?: loadState.options?.provider?.takeIf { it.isNotBlank() }
+        ?: liveProvider?.takeIf { it.isNotBlank() }
+        ?: assistant.hermesSelectedProvider.orEmpty()
+    val activeModel = localModelOverride?.second
+        ?: loadState.options?.model?.takeIf { it.isNotBlank() }
+        ?: liveModel?.takeIf { it.isNotBlank() }
+        ?: assistant.hermesSelectedModel.orEmpty()
+    val activeEffort = localEffortOverride
+        ?: loadState.reasoningEffort?.takeIf { it.isNotBlank() }
+        ?: assistant.hermesReasoningEffort?.takeIf { it.isNotBlank() }
+
+    val activeCapability = remember(loadState.options, activeProvider, activeModel) {
+        if (activeModel.isBlank()) {
+            null
+        } else {
+            loadState.options?.providers
+                ?.firstOrNull { it.matchesProvider(activeProvider) }
+                ?.capabilities
+                ?.get(activeModel)
+        }
+    }
+    val reasoningSupported = activeCapability?.reasoning != false
+    val effortChoices = remember(activeCapability) {
+        if (activeCapability?.canDisableReasoning == false) {
+            HERMES_REASONING_EFFORT_VALUES.filter { it != "none" }
+        } else {
+            HERMES_REASONING_EFFORT_VALUES
+        }
+    }
+
+    val enabledProviders = remember(loadState.options, assistant.hermesEnabledModels) {
+        loadState.options?.providers.orEmpty().mapNotNull { row ->
+            val models = row.models.filter { modelId ->
+                modelId !in row.unavailableModels && assistant.isHermesModelEnabled(row.slug, modelId)
+            }
+            if (models.isEmpty()) null else row to models
+        }
+    }
+
+    val filteredProviders = remember(enabledProviders, searchKeywords) {
+        val keywords = searchKeywords.trim().split(" ").filter { it.isNotBlank() }
+        if (keywords.isEmpty()) {
+            enabledProviders
+        } else {
+            enabledProviders.mapNotNull { (row, models) ->
+                val providerMatches = keywords.all { kw ->
+                    row.name.contains(kw, ignoreCase = true) || row.slug.contains(kw, ignoreCase = true)
+                }
+                val matched = if (providerMatches) {
+                    models
+                } else {
+                    models.filter { modelId ->
+                        keywords.all { kw ->
+                            modelId.contains(kw, ignoreCase = true) ||
+                                row.name.contains(kw, ignoreCase = true) ||
+                                row.slug.contains(kw, ignoreCase = true)
+                        }
+                    }
+                }
+                if (matched.isEmpty()) null else row to matched
+            }
+        }
+    }
+
+    val lazyListState = rememberLazyListState()
+    val providerPositions = remember(filteredProviders) {
+        var idx = 0
+        buildMap {
+            filteredProviders.forEach { (row, models) ->
+                put(row.slug, idx)
+                idx += 1 + models.size
+            }
+        }
+    }
+
+    fun applyModel(
+        upstreamProvider: String,
+        modelId: String,
+        confirmToken: String? = null,
+        confirmExpensive: Boolean = false,
+    ) {
+        if (applyingModel) return
+        applyingModel = true
+        scope.launch {
+            try {
+                val outcome = HermesGateway.applySessionModel(
+                    context = context,
+                    provider = hermesTarget.provider,
+                    client = okHttpClient,
+                    profile = hermesTarget.profileName,
+                    draftId = conversationId.toString(),
+                    storedSessionId = storedSessionId(),
+                    onSessionCreated = ::bindCreatedSession,
+                    model = modelId,
+                    upstreamProvider = upstreamProvider,
+                    reasoningEffort = activeEffort,
+                    confirmToken = confirmToken,
+                    confirmExpensiveModel = confirmExpensive,
+                )
+                if (outcome.confirmRequired) {
+                    pendingConfirm = PendingHermesModelConfirm(
+                        upstreamProvider = outcome.provider ?: upstreamProvider,
+                        modelId = outcome.model ?: modelId,
+                        confirmToken = outcome.confirmToken,
+                        message = outcome.confirmMessage?.takeIf { it.isNotBlank() }
+                            ?: context.getString(R.string.hermes_model_switch_confirm_fallback),
+                    )
+                    return@launch
+                }
+                val resolvedProvider = outcome.provider ?: upstreamProvider
+                val resolvedModel = outcome.model ?: modelId
+                localModelOverride = resolvedProvider to resolvedModel
+                settingsStore.update { latest ->
+                    latest.withHermesSelection(
+                        assistantId = assistant.id,
+                        provider = resolvedProvider,
+                        model = resolvedModel,
+                    )
+                }
+                if (outcome.deferred) {
+                    toaster.show(
+                        context.getString(R.string.hermes_model_switch_deferred, resolvedModel),
+                        type = ToastType.Info,
+                    )
+                }
+                dismiss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toaster.show(
+                    e.message?.takeIf { it.isNotBlank() }
+                        ?: context.getString(R.string.hermes_model_switch_failed),
+                    type = ToastType.Error,
+                )
+            } finally {
+                applyingModel = false
+            }
+        }
+    }
+
+    fun applyEffort(level: String) {
+        if (applyingEffort || applyingModel) return
+        applyingEffort = true
+        scope.launch {
+            try {
+                val applied = HermesGateway.applyReasoningEffort(
+                    context = context,
+                    provider = hermesTarget.provider,
+                    client = okHttpClient,
+                    profile = hermesTarget.profileName,
+                    draftId = conversationId.toString(),
+                    storedSessionId = storedSessionId(),
+                    onSessionCreated = ::bindCreatedSession,
+                    effort = level,
+                    globalScope = false,
+                )
+                localEffortOverride = applied
+                settingsStore.update { latest ->
+                    latest.withHermesSelection(
+                        assistantId = assistant.id,
+                        reasoningEffort = applied,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toaster.show(
+                    e.message?.takeIf { it.isNotBlank() }
+                        ?: context.getString(R.string.hermes_reasoning_switch_failed),
+                    type = ToastType.Error,
+                )
+            } finally {
+                applyingEffort = false
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(8.dp)
+                .fillMaxHeight(0.85f)
+                .imePadding(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // 顶部搜索与刷新栏
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    OutlinedTextField(
+                        value = searchKeywords,
+                        onValueChange = { searchKeywords = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text(stringResource(R.string.model_list_search_placeholder)) },
+                        shape = RoundedCornerShape(50),
+                        colors = TextFieldDefaults.colors(
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                        ),
+                        leadingIcon = { Icon(HugeIcons.Search01, null) },
+                        maxLines = 1,
+                    )
+                }
+                IconButton(
+                    onClick = { refreshCount++ },
+                    enabled = !loadState.loading && !applyingModel && !applyingEffort,
+                ) {
+                    Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.hermes_model_retry))
+                }
+            }
+
+            if (loadState.loading || applyingModel) {
+                LinearWavyProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                )
+            }
+
+            // 推理强度档位（服务端真实档位：none / minimal / low / medium / high / xhigh / max / ultra）
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.hermes_reasoning_effort_title),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    if (!reasoningSupported) {
+                        Text(
+                            text = stringResource(R.string.hermes_reasoning_unsupported),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (applyingEffort) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                }
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    items(effortChoices, key = { it }) { level ->
+                        FilterChip(
+                            selected = activeEffort == level,
+                            onClick = { applyEffort(level) },
+                            enabled = reasoningSupported && !applyingEffort && !applyingModel,
+                            label = { Text(hermesEffortLabel(level)) },
+                        )
+                    }
+                }
+            }
+
+            // 错误提示 + 重试（绝不回退写死列表）
+            loadState.error?.let { errorMessage ->
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.hermes_model_load_failed),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = { refreshCount++ }) {
+                            Text(stringResource(R.string.hermes_model_retry))
+                        }
+                    }
+                }
+            }
+
+            if (loadState.options != null && enabledProviders.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(horizontal = 16.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                ) {
+                    Text(
+                        text = stringResource(R.string.hermes_model_picker_none_selected),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = {
+                            dismiss()
+                            navController.navigate(
+                                Screen.SettingProviderDetail(hermesTarget.provider.id.toString()),
+                            )
+                        },
+                    ) {
+                        Text(stringResource(R.string.hermes_model_go_provider_settings))
+                    }
+                }
+            } else {
+                LazyColumn(
+                    state = lazyListState,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(8.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    filteredProviders.forEach { (row, models) ->
+                        stickyHeader(key = "hermes-header:${row.slug}") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = row.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = row.slug,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        items(
+                            items = models,
+                            key = { modelId -> "hermes-item:${row.slug}:$modelId" },
+                        ) { modelId ->
+                            val selected = row.matchesProvider(activeProvider) && modelId == activeModel
+                            val cap = row.capabilities[modelId]
+                            val price = row.pricing[modelId]
+                            Card(
+                                onClick = { applyModel(row.slug, modelId) },
+                                enabled = !applyingModel,
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                    contentColor = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                ),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp, horizontal = 16.dp),
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = MaterialTheme.shapes.small,
+                                    ) {
+                                        AutoAIIcon(
+                                            name = modelId,
+                                            modifier = Modifier
+                                                .padding(4.dp)
+                                                .size(32.dp),
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = modelId,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            if (price?.free == true) {
+                                                Tag(type = TagType.SUCCESS) {
+                                                    Text(stringResource(R.string.hermes_model_free_tag))
+                                                }
+                                            }
+                                            if (cap?.fast == true) {
+                                                Tag(type = TagType.WARNING) {
+                                                    Text("Fast")
+                                                }
+                                            }
+                                            if (cap?.reasoning == true) {
+                                                Tag(type = TagType.INFO) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.deepthink),
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(LocalTextStyle.current.lineHeight.toDp()),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (filteredProviders.size > 1) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        items(filteredProviders, key = { it.first.slug }) { (row, _) ->
+                            AssistChip(
+                                onClick = {
+                                    val pos = providerPositions[row.slug] ?: 0
+                                    scope.launch { lazyListState.animateScrollToItem(pos) }
+                                },
+                                label = { Text(row.name) },
+                                leadingIcon = {
+                                    AutoAIIcon(name = row.name, modifier = Modifier.size(16.dp))
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingConfirm?.let { confirm ->
+        AlertDialog(
+            onDismissRequest = { pendingConfirm = null },
+            title = { Text(stringResource(R.string.hermes_model_switch_confirm_title, confirm.modelId)) },
+            text = { Text(confirm.message) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingConfirm = null
+                        applyModel(
+                            upstreamProvider = confirm.upstreamProvider,
+                            modelId = confirm.modelId,
+                            confirmToken = confirm.confirmToken,
+                            confirmExpensive = true,
+                        )
+                    },
+                ) {
+                    Text(stringResource(R.string.confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingConfirm = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun hermesEffortLabel(level: String): String = when (level) {
+    "none" -> stringResource(R.string.hermes_reasoning_effort_none)
+    else -> level
 }

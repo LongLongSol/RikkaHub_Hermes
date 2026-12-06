@@ -40,6 +40,7 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FloatingToolbarDefaults.ScreenOffset
 import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVerticalNestedScroll
@@ -92,6 +93,8 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.filterByKeywords
+import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesModelOptionsResult
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.UIMessage
@@ -104,6 +107,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Share01
@@ -111,6 +115,14 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.account.preserveCredential
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.hermes.normalizeHermesProfileParam
+import me.rerere.rikkahub.data.model.hermesEnabledModelsForProvider
+import me.rerere.rikkahub.data.model.hermesModelKey
+import me.rerere.rikkahub.data.model.withHermesEnabledModels
+import me.rerere.rikkahub.data.model.withNonHermesModelChatEnabled
+import me.rerere.rikkahub.data.model.withNonHermesModelsChatEnabled
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
@@ -148,6 +160,7 @@ import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.formatNumber
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.components.RikkaConfirmDialog
+import okhttp3.OkHttpClient
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
@@ -283,6 +296,8 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                     ProviderDetailTab.MODELS -> {
                         SettingProviderModelPage(
                             provider = provider,
+                            settings = settings,
+                            vm = vm,
                             onEdit = onEdit
                         )
                     }
@@ -453,12 +468,387 @@ private fun SettingProviderConfigPage(
 @Composable
 private fun SettingProviderModelPage(
     provider: ProviderSetting,
+    settings: Settings,
+    vm: SettingVM,
     onEdit: (ProviderSetting) -> Unit
 ) {
-    ModelList(
-        providerSetting = provider,
-        onUpdateProvider = onEdit
-    )
+    if (provider is ProviderSetting.Hermes) {
+        HermesProviderModelPage(
+            provider = provider,
+            settings = settings,
+            vm = vm,
+        )
+    } else {
+        val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
+        ModelList(
+            providerSetting = provider,
+            disabledChatModelIds = currentAssistant.disabledChatModelIds,
+            onUpdateProvider = onEdit,
+            onToggleChatEnabled = { modelId, enabled ->
+                vm.updateSettings { latest -> latest.withNonHermesModelChatEnabled(modelId, enabled) }
+            },
+            onToggleAllChatEnabled = { modelIds, enabled ->
+                vm.updateSettings { latest -> latest.withNonHermesModelsChatEnabled(modelIds, enabled) }
+            },
+        )
+    }
+}
+
+private data class HermesCatalogState(
+    val loading: Boolean = false,
+    val result: HermesModelOptionsResult? = null,
+    val error: String? = null,
+)
+
+@Composable
+private fun HermesProviderModelPage(
+    provider: ProviderSetting.Hermes,
+    settings: Settings,
+    vm: SettingVM,
+) {
+    val context = LocalContext.current.applicationContext
+    val okHttpClient: OkHttpClient = koinInject()
+    val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
+    val profile = remember(currentAssistant, provider.id) {
+        currentAssistant.takeIf { it.hermesProviderId == provider.id }
+            ?.hermesProfileName
+            ?.let(::normalizeHermesProfileParam)
+    }
+    var refreshCount by remember { mutableIntStateOf(0) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val catalogKey = remember(provider.id, provider.baseUrl, provider.apiKey, profile) {
+        "${provider.id}|${provider.baseUrl}|${provider.apiKey}|$profile"
+    }
+    val catalog by produceState(
+        HermesCatalogState(loading = true),
+        catalogKey,
+        refreshCount,
+    ) {
+        value = value.copy(loading = true, error = null)
+        try {
+            val loaded = HermesGateway.fetchModelOptions(
+                context = context,
+                provider = provider,
+                client = okHttpClient,
+                profile = profile,
+                explicitOnly = true,
+                includeUnconfigured = false,
+                refresh = refreshCount > 0,
+            )
+            value = HermesCatalogState(loading = false, result = loaded, error = null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            value = value.copy(
+                loading = false,
+                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    val enabledModels = remember(settings, provider.id) {
+        settings.hermesEnabledModelsForProvider(provider.id)
+    }
+    val providerRows = remember(catalog.result) {
+        catalog.result?.providers.orEmpty().mapNotNull { row ->
+            val available = row.models.filter { it !in row.unavailableModels }
+            if (available.isEmpty()) null else row to available
+        }
+    }
+    val allKeys = remember(providerRows) {
+        buildSet {
+            providerRows.forEach { (row, models) ->
+                models.forEach { add(hermesModelKey(row.slug, it)) }
+            }
+        }
+    }
+    val effectiveEnabled = enabledModels ?: allKeys
+    val checkedCount = remember(allKeys, effectiveEnabled) {
+        allKeys.count { it in effectiveEnabled }
+    }
+    val filteredRows = remember(providerRows, searchQuery) {
+        val keywords = searchQuery.trim().split(" ").filter { it.isNotBlank() }
+        if (keywords.isEmpty()) {
+            providerRows
+        } else {
+            providerRows.mapNotNull { (row, models) ->
+                val providerMatches = keywords.all { kw ->
+                    row.name.contains(kw, ignoreCase = true) || row.slug.contains(kw, ignoreCase = true)
+                }
+                val matchedModels = if (providerMatches) {
+                    models
+                } else {
+                    models.filter { modelId ->
+                        keywords.all { kw ->
+                            modelId.contains(kw, ignoreCase = true) ||
+                                row.name.contains(kw, ignoreCase = true) ||
+                                row.slug.contains(kw, ignoreCase = true)
+                        }
+                    }
+                }
+                if (matchedModels.isEmpty()) null else row to matchedModels
+            }
+        }
+    }
+
+    fun updateSelection(next: Set<String>) {
+        vm.updateSettings { latest -> latest.withHermesEnabledModels(provider.id, next) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                placeholder = { Text(stringResource(R.string.setting_provider_page_filter_placeholder)) },
+                leadingIcon = { Icon(HugeIcons.Search01, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(HugeIcons.Cancel01, contentDescription = "Clear")
+                        }
+                    }
+                },
+            )
+            IconButton(
+                onClick = { refreshCount++ },
+                enabled = !catalog.loading,
+            ) {
+                Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.hermes_model_retry))
+            }
+        }
+
+        if (catalog.loading) {
+            LinearWavyProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+
+        catalog.error?.let { errorMessage ->
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.hermes_model_load_failed),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = { refreshCount++ }) {
+                        Text(stringResource(R.string.hermes_model_retry))
+                    }
+                }
+            }
+        }
+
+        if (allKeys.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.hermes_model_selected_count, checkedCount, allKeys.size),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(
+                    onClick = {
+                        if (checkedCount < allKeys.size) {
+                            updateSelection(allKeys)
+                        } else {
+                            updateSelection(emptySet())
+                        }
+                    },
+                ) {
+                    Text(
+                        text = if (checkedCount < allKeys.size) {
+                            stringResource(R.string.hermes_model_select_all)
+                        } else {
+                            stringResource(R.string.hermes_model_deselect_all)
+                        },
+                    )
+                }
+            }
+        }
+
+        if (!catalog.loading && catalog.error == null && filteredRows.isEmpty()) {
+            ExtensionEmptyState(
+                message = stringResource(R.string.setting_provider_page_no_models),
+                description = stringResource(R.string.hermes_model_server_empty_hint),
+                icon = HugeIcons.Package01,
+            )
+        } else {
+            val currentServerModel = catalog.result?.model.orEmpty()
+            val currentServerProvider = catalog.result?.provider.orEmpty()
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                filteredRows.forEach { (row, models) ->
+                    val rowKeys = models.map { hermesModelKey(row.slug, it) }
+                    val rowCheckedCount = rowKeys.count { it in effectiveEnabled }
+                    val allRowChecked = rowKeys.isNotEmpty() && rowCheckedCount == rowKeys.size
+                    item(key = "hermes-provider:${row.slug}") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp, bottom = 2.dp, start = 4.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = row.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${row.slug} · $rowCheckedCount / ${models.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    val next = if (allRowChecked) {
+                                        effectiveEnabled - rowKeys.toSet()
+                                    } else {
+                                        effectiveEnabled + rowKeys
+                                    }
+                                    updateSelection(next)
+                                },
+                            ) {
+                                Text(
+                                    text = if (allRowChecked) {
+                                        stringResource(R.string.hermes_model_deselect_all)
+                                    } else {
+                                        stringResource(R.string.hermes_model_select_all)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = models,
+                        key = { _, modelId -> "hermes-model:${row.slug}:$modelId" },
+                    ) { index, modelId ->
+                        val key = hermesModelKey(row.slug, modelId)
+                        val checked = key in effectiveEnabled
+                        val cap = row.capabilities[modelId]
+                        val price = row.pricing[modelId]
+                        val isCurrent = row.matchesProvider(currentServerProvider) && modelId == currentServerModel
+                        Surface(
+                            onClick = {
+                                val next = if (checked) effectiveEnabled - key else effectiveEnabled + key
+                                updateSelection(next)
+                            },
+                            shape = cardGroupItemShape(index, models.size),
+                            color = CustomColors.listItemColors.containerColor,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, top = 10.dp, end = 8.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                AutoAIIcon(
+                                    name = modelId,
+                                    modifier = Modifier.size(32.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = modelId,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (isCurrent) {
+                                            Tag(type = TagType.SUCCESS) {
+                                                Text(stringResource(R.string.hermes_model_current_tag))
+                                            }
+                                        }
+                                        if (price?.free == true) {
+                                            Tag(type = TagType.INFO) {
+                                                Text(stringResource(R.string.hermes_model_free_tag))
+                                            }
+                                        }
+                                        if (cap?.fast == true) {
+                                            Tag(type = TagType.WARNING) {
+                                                Text("Fast")
+                                            }
+                                        }
+                                        if (cap?.reasoning == true) {
+                                            Tag(type = TagType.INFO) {
+                                                Text(stringResource(R.string.setting_provider_page_reasoning))
+                                            }
+                                        }
+                                    }
+                                }
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { nextChecked ->
+                                        val next = if (nextChecked) effectiveEnabled + key else effectiveEnabled - key
+                                        updateSelection(next)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -486,7 +876,10 @@ private fun SettingProviderAdvancedPage(
 @Composable
 private fun ModelList(
     providerSetting: ProviderSetting,
-    onUpdateProvider: (ProviderSetting) -> Unit
+    disabledChatModelIds: Set<Uuid>,
+    onUpdateProvider: (ProviderSetting) -> Unit,
+    onToggleChatEnabled: (Uuid, Boolean) -> Unit,
+    onToggleAllChatEnabled: (Collection<Uuid>, Boolean) -> Unit,
 ) {
     val providerManager = koinInject<ProviderManager>()
     // 增删、排序已添加的模型不影响远端列表，去掉 models 再作为 key，避免每次编辑都重新请求
@@ -510,7 +903,13 @@ private fun ModelList(
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        onUpdateProvider(providerSetting.moveMove(from.index, to.index))
+        val fromId = from.key as? Uuid ?: return@rememberReorderableLazyListState
+        val toId = to.key as? Uuid ?: return@rememberReorderableLazyListState
+        val fromIndex = providerSetting.models.indexOfFirst { it.id == fromId }
+        val toIndex = providerSetting.models.indexOfFirst { it.id == toId }
+        if (fromIndex >= 0 && toIndex >= 0 && fromIndex != toIndex) {
+            onUpdateProvider(providerSetting.moveMove(fromIndex, toIndex))
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -534,6 +933,36 @@ private fun ModelList(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 state = lazyListState
             ) {
+                item(key = "chat-selection-summary") {
+                    val allIds = providerSetting.models.map { it.id }
+                    val enabledCount = allIds.count { it !in disabledChatModelIds }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.hermes_model_selected_count, enabledCount, allIds.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(
+                            onClick = {
+                                onToggleAllChatEnabled(allIds, enabledCount < allIds.size)
+                            },
+                        ) {
+                            Text(
+                                text = if (enabledCount < allIds.size) {
+                                    stringResource(R.string.hermes_model_select_all)
+                                } else {
+                                    stringResource(R.string.hermes_model_deselect_all)
+                                },
+                            )
+                        }
+                    }
+                }
                 items(providerSetting.models, key = { it.id }) { item ->
                     ReorderableItem(
                         state = reorderableLazyListState,
@@ -541,7 +970,12 @@ private fun ModelList(
                     ) { isDragging ->
                         ModelCard(
                             model = item,
+                            chatEnabled = item.id !in disabledChatModelIds,
+                            onToggleChatEnabled = { enabled ->
+                                onToggleChatEnabled(item.id, enabled)
+                            },
                             onDelete = {
+                                onToggleChatEnabled(item.id, true)
                                 onUpdateProvider(providerSetting.delModel(item))
                             },
                             onEdit = { editedModel ->
@@ -1281,6 +1715,8 @@ private fun ModelContextLengthSelector(
 private fun ModelCard(
     model: Model,
     modifier: Modifier = Modifier,
+    chatEnabled: Boolean = true,
+    onToggleChatEnabled: ((Boolean) -> Unit)? = null,
     onDelete: () -> Unit,
     onEdit: (Model) -> Unit,
     parentProvider: ProviderSetting
@@ -1421,6 +1857,13 @@ private fun ModelCard(
                     ModelModalityTag(model = model)
                     ModelAbilityTag(model = model)
                 }
+            }
+
+            onToggleChatEnabled?.let { onToggle ->
+                Checkbox(
+                    checked = chatEnabled,
+                    onCheckedChange = onToggle,
+                )
             }
 
             ItemActionMenu(

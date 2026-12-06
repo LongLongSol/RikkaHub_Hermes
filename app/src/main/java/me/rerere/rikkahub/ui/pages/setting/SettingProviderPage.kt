@@ -87,6 +87,9 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.RECOMMENDED_PROVIDERS
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.isHermesAssistant
+import me.rerere.rikkahub.data.model.providersForAssistant
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
@@ -113,19 +116,30 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var searchQuery by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ProviderSetting?>(null) }
+    val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
+    val isHermesAssistant = remember(settings, currentAssistant) { settings.isHermesAssistant(currentAssistant) }
+    val scopedProviders = remember(settings, currentAssistant) { settings.providersForAssistant(currentAssistant) }
+    val hasHermesProvider = remember(settings.providers) { settings.providers.any { it is ProviderSetting.Hermes } }
+
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newProviders = settings.providers.toMutableList().apply {
-            add(to.index, removeAt(from.index))
+        val fromId = from.key as? Uuid ?: return@rememberReorderableLazyListState
+        val toId = to.key as? Uuid ?: return@rememberReorderableLazyListState
+        vm.updateSettings { latest ->
+            val list = latest.providers.toMutableList()
+            val fromIndex = list.indexOfFirst { it.id == fromId }
+            val toIndex = list.indexOfFirst { it.id == toId }
+            if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return@updateSettings latest
+            list.add(toIndex, list.removeAt(fromIndex))
+            latest.copy(providers = list)
         }
-        vm.updateSettings { it.copy(providers = newProviders) }
     }
 
-    val filteredProviders = remember(settings.providers, searchQuery) {
+    val filteredProviders = remember(scopedProviders, searchQuery) {
         if (searchQuery.isBlank()) {
-            settings.providers
+            scopedProviders
         } else {
-            settings.providers.filter { provider ->
+            scopedProviders.filter { provider ->
                 provider.name.contains(searchQuery, ignoreCase = true)
             }
         }
@@ -163,16 +177,23 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                     BackButton()
                 },
                 actions = {
-                    // 推荐提供商保留固定 id，读盘后才能按 id 补回不落盘的描述
-                    RecommendProviderButton(
-                        addedIds = settings.providers.map { it.id }.toSet(),
+                    if (!isHermesAssistant) {
+                        // 推荐提供商保留固定 id，读盘后才能按 id 补回不落盘的描述
+                        RecommendProviderButton(
+                            addedIds = settings.providers.map { it.id }.toSet(),
+                        ) { provider ->
+                            addProvider(provider.copyProvider())
+                        }
+                        ImportProviderButton {
+                            if (it !is ProviderSetting.Hermes) {
+                                addProvider(it.copyProvider(Uuid.random()))
+                            }
+                        }
+                    }
+                    AddButton(
+                        hermesOnly = isHermesAssistant,
+                        includeHermesOption = isHermesAssistant || !hasHermesProvider,
                     ) { provider ->
-                        addProvider(provider.copyProvider())
-                    }
-                    ImportProviderButton {
-                        addProvider(it.copyProvider(Uuid.random()))
-                    }
-                    AddButton { provider ->
                         addProvider(provider)
                         navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
                     }
@@ -238,6 +259,11 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                                 .fillMaxWidth()
                                 .then(longPressReorder(isDragging, enabled = searchQuery.isBlank())),
                             provider = provider,
+                            enabledChatModelCount = if (provider is ProviderSetting.Hermes) {
+                                null
+                            } else {
+                                provider.models.count { it.id !in currentAssistant.disabledChatModelIds }
+                            },
                             onClick = {
                                 navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
                             },
@@ -577,17 +603,27 @@ private fun handleImageQRCode(
 
 // 新建时只选类型，其余配置到详情页里填
 @Composable
-private fun AddButton(onAdd: (ProviderSetting) -> Unit) {
+private fun AddButton(
+    hermesOnly: Boolean = false,
+    includeHermesOption: Boolean = true,
+    onAdd: (ProviderSetting) -> Unit,
+) {
     var showSheet by remember { mutableStateOf(false) }
-    val templates = remember {
-        listOf(
-            ProviderSetting.OpenAI(),
-            ProviderSetting.Google(),
-            ProviderSetting.Claude(),
-            ProviderSetting.ChatGPT(),
-            ProviderSetting.Grok(),
-            ProviderSetting.Hermes(),
-        )
+    val templates = remember(hermesOnly, includeHermesOption) {
+        if (hermesOnly) {
+            listOf(ProviderSetting.Hermes())
+        } else {
+            buildList {
+                add(ProviderSetting.OpenAI())
+                add(ProviderSetting.Google())
+                add(ProviderSetting.Claude())
+                add(ProviderSetting.ChatGPT())
+                add(ProviderSetting.Grok())
+                if (includeHermesOption) {
+                    add(ProviderSetting.Hermes())
+                }
+            }
+        }
     }
 
     IconButton(
@@ -692,6 +728,7 @@ private fun ProviderSetting.typeName(): String = when (this) {
 private fun ProviderItem(
     provider: ProviderSetting,
     modifier: Modifier = Modifier,
+    enabledChatModelCount: Int? = null,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -769,10 +806,18 @@ private fun ProviderItem(
                     } else {
                         Tag(type = TagType.INFO) {
                             Text(
-                                stringResource(
-                                    R.string.setting_provider_page_model_count,
-                                    provider.models.size
-                                )
+                                if (enabledChatModelCount != null && enabledChatModelCount != provider.models.size) {
+                                    stringResource(
+                                        R.string.setting_provider_page_model_selected_count,
+                                        enabledChatModelCount,
+                                        provider.models.size,
+                                    )
+                                } else {
+                                    stringResource(
+                                        R.string.setting_provider_page_model_count,
+                                        provider.models.size,
+                                    )
+                                }
                             )
                         }
                     }

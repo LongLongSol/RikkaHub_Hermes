@@ -1984,4 +1984,26 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="search_page_hermes_backfill_finished">所选范围的 Hermes 补索引已结束</string>
   <string name="search_page_hermes_cached_only">Hermes 只搜索本地缓存，可能尚未索引全量历史。</string>
   <string name="search_page_hermes_open_failed">暂时无法定位这条缓存消息，请重试。</string>
+  <string name="setting_provider_page_model_selected_count">%1$d / %2$d 个模型</string>
+  <string name="hermes_model_current_tag">当前</string>
+  <string name="hermes_model_deselect_all">全不选</string>
+  <string name="hermes_model_free_tag">免费</string>
+  <string name="hermes_model_go_provider_settings">前往服务商配置</string>
+  <string name="hermes_model_load_failed">读取 Hermes 模型失败</string>
+  <string name="hermes_model_manage_in_provider">前往 Hermes 服务商页勾选可用模型</string>
+  <string name="hermes_model_not_loaded">尚未读取</string>
+  <string name="hermes_model_picker_none_selected">当前 Hermes 服务商未勾选任何聊天可用模型</string>
+  <string name="hermes_model_picker_provider_unavailable">Hermes 服务商尚未配置或已禁用</string>
+  <string name="hermes_model_retry">重试</string>
+  <string name="hermes_model_select_all">全选</string>
+  <string name="hermes_model_selected_count">聊天可用 %1$d / %2$d 个模型</string>
+  <string name="hermes_model_server_empty_hint">Hermes 服务端暂未返回可用模型</string>
+  <string name="hermes_model_switch_confirm_fallback">确认切换到该模型吗？</string>
+  <string name="hermes_model_switch_confirm_title">切换到 %1$s？</string>
+  <string name="hermes_model_switch_deferred">已排队，下一轮将切换为 %1$s</string>
+  <string name="hermes_model_switch_failed">切换 Hermes 模型失败</string>
+  <string name="hermes_reasoning_effort_none">关闭</string>
+  <string name="hermes_reasoning_effort_title">推理强度</string>
+  <string name="hermes_reasoning_switch_failed">修改推理强度失败</string>
+  <string name="hermes_reasoning_unsupported">当前模型不支持调节</string>
 </resources>
