@@ -1,16 +1,12 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
 import android.util.Log
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -47,9 +43,9 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesBtwEntry
-import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Assistant
@@ -196,10 +192,14 @@ class ChatVM(
         launchDraftSync()
 
         // 记住对话ID, 方便下次启动恢复
-        context.writeStringPreference("lastConversationId", _conversationId.toString())
+        if (!hermesSessionHub.sideQuestions.isSideQuestion(id)) {
+            context.writeStringPreference("lastConversationId", _conversationId.toString())
+        }
     }
 
     override fun onCleared() {
+        sideQuestionTabScopes.values.forEach { it.viewModelStore.clear() }
+        sideQuestionTabScopes.clear()
         voiceSession.stop()
         flushDraft()
         if (hermesAttached) {
@@ -580,12 +580,39 @@ class ChatVM(
     var sideQuestionError by mutableStateOf<String?>(null)
         private set
 
-    /** 新建成功后置为新会话 ID，ChatPage 消费它进入该侧问；消费后调用 [consumeOpenedSideQuestion]。 */
-    var openedSideQuestionConversationId by mutableStateOf<Uuid?>(null)
+    internal var rightBrowserState by mutableStateOf(RightBrowserState())
+        private set
+
+    private val sideQuestionTabScopes = mutableMapOf<String, SideQuestionTabScope>()
+    internal var routedSideQuestionTabId by mutableStateOf<String?>(null)
+        private set
+
+    internal fun openRoutedSideQuestion(entry: HermesSideQuestion): Boolean {
+        if (routedSideQuestionTabId != null) return true
+        val next = rightBrowserState.openSideQuestion(entry) ?: return false
+        routedSideQuestionTabId = next.activeTabId
+        updateRightBrowserState { next }
+        return true
+    }
+
+    internal fun sideQuestionTabScope(tabId: String): SideQuestionTabScope =
+        sideQuestionTabScopes.getOrPut(tabId) { SideQuestionTabScope() }
+
+    internal fun updateRightBrowserState(update: (RightBrowserState) -> RightBrowserState) {
+        val next = update(rightBrowserState)
+        for (tabId in sideQuestionTabScopes.keys.toList()) {
+            if (next.tabs.none { it.id == tabId }) {
+                sideQuestionTabScopes.remove(tabId)?.viewModelStore?.clear()
+            }
+        }
+        rightBrowserState = next
+    }
+
+    var openedSideQuestion by mutableStateOf<HermesSideQuestion?>(null)
         private set
 
     fun consumeOpenedSideQuestion() {
-        openedSideQuestionConversationId = null
+        openedSideQuestion = null
     }
 
     fun dismissSideQuestionError() {
@@ -594,7 +621,7 @@ class ChatVM(
 
     /** 新建侧问：服务端在**此刻**对主对话做分支快照，返回属于它自己的独立会话。 */
     fun createHermesSideQuestion() {
-        if (sideQuestionBusy) return
+        if (sideQuestionBusy || openedSideQuestion != null) return
         if (isSideQuestion.value) {
             sideQuestionError = "侧问里不能再开侧问，先把它提升为主问"
             return
@@ -608,8 +635,7 @@ class ChatVM(
         sideQuestionError = null
         viewModelScope.launch {
             try {
-                val entry = hermesSessionHub.createSideQuestion(_conversationId, target)
-                openedSideQuestionConversationId = Uuid.parse(entry.conversationId)
+                openedSideQuestion = hermesSessionHub.createSideQuestion(_conversationId, target)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -642,6 +668,10 @@ class ChatVM(
             return
         }
         sideQuestionError = null
+        updateRightBrowserState { state ->
+            val tab = state.tabs.firstOrNull { it.sideQuestion?.conversationId == entry.conversationId }
+            if (tab == null) state else state.closeTab(tab.id)
+        }
     }
 
     fun toggleMessageFavorite(node: MessageNode) {

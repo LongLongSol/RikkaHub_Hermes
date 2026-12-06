@@ -93,11 +93,12 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
 import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
@@ -127,14 +128,21 @@ import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import kotlin.uuid.Uuid
 
+private const val SideQuestionTabLimitMessage = "最多同时打开 ${MaxSideQuestionTabs} 个侧问标签，请先关闭一个"
+
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
+    val hermesHub: HermesSessionHub = koinInject()
+    val sideQuestionRoute = remember(id, text, files, nodeId) {
+        hermesHub.sideQuestionFor(id)?.let { SideQuestionRoute(it, text, files, nodeId) }
+    }
     val vm: ChatVM = koinViewModel(
         parameters = {
-            parametersOf(id.toString())
+            parametersOf(sideQuestionRoute?.entry?.parentConversationId ?: id.toString())
         }
     )
     val navController = LocalNavController.current
+    val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
 
     val setting by vm.settings.collectAsStateWithLifecycle()
@@ -190,14 +198,20 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     // 处理传入的 files 和 text 参数，和草稿的先后由 VM 决定
     LaunchedEffect(files, text) {
-        vm.applyIncomingContent(files, text?.base64Decode())
+        if (sideQuestionRoute == null) vm.applyIncomingContent(files, text?.base64Decode())
+    }
+    LaunchedEffect(vm, sideQuestionRoute) {
+        if (sideQuestionRoute != null && !vm.openRoutedSideQuestion(sideQuestionRoute.entry)) {
+            toaster.show(SideQuestionTabLimitMessage, type = ToastType.Warning)
+        }
     }
 
     val chatListState = rememberLazyListState()
-    LaunchedEffect(nodeId, conversation.messageNodes.size) {
+    val mainNodeId = nodeId.takeIf { sideQuestionRoute == null }
+    LaunchedEffect(mainNodeId, conversation.messageNodes.size) {
         if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
-            if (nodeId != null) {
-                val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
+            if (mainNodeId != null) {
+                val index = conversation.messageNodes.indexOfFirst { it.id == mainNodeId }
                 if (index >= 0) {
                     chatListState.scrollToItem(index)
                 }
@@ -235,6 +249,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     currentChatModel = currentChatModel,
                     bigScreen = true,
                     errors = errors,
+                    sideQuestionRoute = sideQuestionRoute,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
                 )
@@ -268,6 +283,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     currentChatModel = currentChatModel,
                     bigScreen = false,
                     errors = errors,
+                    sideQuestionRoute = sideQuestionRoute,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
                 )
@@ -295,6 +311,7 @@ private fun ChatPageContent(
     assistant: Assistant,
     currentChatModel: Model?,
     errors: List<ChatError>,
+    sideQuestionRoute: SideQuestionRoute?,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
 ) {
@@ -307,23 +324,13 @@ private fun ChatPageContent(
     val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
     val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
-    val hermesBtwEntries by vm.hermesBtwEntries.collectAsStateWithLifecycle()
     val hermesSideQuestions by vm.hermesSideQuestions.collectAsStateWithLifecycle()
     val isSideQuestion by vm.isSideQuestion.collectAsStateWithLifecycle()
-
-    // 新建侧问成功后直接进入它：这条分支会话已经带着冻结的主对话快照，用户从第一句侧问开始。
-    LaunchedEffect(vm.openedSideQuestionConversationId) {
-        val target = vm.openedSideQuestionConversationId ?: return@LaunchedEffect
-        vm.consumeOpenedSideQuestion()
-        navController.navigate(
-            Screen.Chat(
-                id = target.toString(),
-                text = null,
-                files = emptyList(),
-                nodeId = null,
-            ),
-        )
+    val mainErrors = remember(errors, hermesSideQuestions) {
+        val childIds = hermesSideQuestions.mapTo(HashSet()) { it.conversationId }
+        errors.filterNot { it.conversationId?.toString()?.let(childIds::contains) == true }
     }
+
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val runningSubagents = remember(conversation.messageNodes) {
@@ -335,8 +342,27 @@ private fun ChatPageContent(
     val isHermes = currentProvider is ProviderSetting.Hermes
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
-    var previewMode by rememberSaveable { mutableStateOf(false) }
-    var rightBrowserState by remember(conversation.id) { mutableStateOf(RightBrowserState()) }
+    var previewMode by rememberSaveable { mutableStateOf(sideQuestionRoute != null) }
+    val rightBrowserState = vm.rightBrowserState
+    fun openSideQuestion(entry: HermesSideQuestion, newlyCreated: Boolean = false) {
+        val next = vm.rightBrowserState.openSideQuestion(entry)
+        if (next != null) {
+            vm.updateRightBrowserState { next }
+        } else {
+            val message = if (newlyCreated) {
+                "侧问已创建，可从侧问列表打开。$SideQuestionTabLimitMessage"
+            } else {
+                SideQuestionTabLimitMessage
+            }
+            toaster.show(message, type = ToastType.Warning)
+        }
+    }
+
+    LaunchedEffect(vm.openedSideQuestion) {
+        val entry = vm.openedSideQuestion ?: return@LaunchedEffect
+        openSideQuestion(entry, newlyCreated = true)
+        vm.consumeOpenedSideQuestion()
+    }
     val previewProgress = rememberPreviewSwipeProgress(previewMode)
     val currentPreviewMode by rememberUpdatedState(previewMode)
     val layoutDirection = LocalLayoutDirection.current
@@ -387,8 +413,8 @@ private fun ChatPageContent(
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
     BackHandler(previewMode) {
-        val result = rightBrowserState.navigateBack()
-        rightBrowserState = result.state
+        val result = vm.rightBrowserState.navigateBack()
+        vm.updateRightBrowserState { result.state }
         if (result.shouldExitRightScreen) {
             previewMode = false
         }
@@ -615,9 +641,15 @@ private fun ChatPageContent(
                 processingStatus = processingStatus,
                 settings = setting,
                 hazeState = hazeState,
-                errors = errors,
+                errors = mainErrors,
                 onDismissError = onDismissError,
-                onClearAllErrors = onClearAllErrors,
+                onClearAllErrors = {
+                    if (mainErrors.size == errors.size) {
+                        onClearAllErrors()
+                    } else {
+                        mainErrors.forEach { onDismissError(it.id) }
+                    }
+                },
                 onRegenerate = {
                     chatScrollAnchor.anchorTurnOf(conversation.messageNodes, it.id)
                     vm.regenerateAtMessage(it)
@@ -686,23 +718,26 @@ private fun ChatPageContent(
                         sideQuestions = hermesSideQuestions,
                         sideQuestionBusy = vm.sideQuestionBusy,
                         sideQuestionError = vm.sideQuestionError,
-                        onCreateSideQuestion = vm::createHermesSideQuestion,
-                        onPromoteSideQuestion = vm::promoteHermesSideQuestion,
-                        onOpenSideQuestion = { entry ->
-                            // 侧问是独立会话：推进导航栈而不是替换，返回键能回到原主对话。
-                            navController.navigate(
-                                Screen.Chat(
-                                    id = entry.conversationId,
-                                    text = null,
-                                    files = emptyList(),
-                                    nodeId = null,
-                                ),
-                            )
+                        onCreateSideQuestion = {
+                            if (vm.rightBrowserState.canOpenSideQuestionTab) {
+                                vm.createHermesSideQuestion()
+                            } else {
+                                toaster.show(SideQuestionTabLimitMessage, type = ToastType.Warning)
+                            }
                         },
+                        onPromoteSideQuestion = vm::promoteHermesSideQuestion,
+                        onOpenSideQuestion = { openSideQuestion(it) },
                         onRenameSideQuestion = vm::renameHermesSideQuestion,
                         onDismissSideQuestionError = vm::dismissSideQuestionError,
                         state = rightBrowserState,
-                        onStateChange = { rightBrowserState = it },
+                        sideQuestionContent = { tabId, entry ->
+                            RightBrowserSideQuestion(
+                                entry = entry,
+                                tabScope = vm.sideQuestionTabScope(tabId),
+                                route = sideQuestionRoute?.takeIf { vm.routedSideQuestionTabId == tabId },
+                            )
+                        },
+                        onStateChange = vm::updateRightBrowserState,
                         onExitRightScreen = { previewMode = false },
                     )
                 }
@@ -738,7 +773,7 @@ private fun ChatPageContent(
 }
 
 @Composable
-private fun ChatFilesDrawer(
+internal fun ChatFilesDrawer(
     inputState: ChatInputState,
     conversation: Conversation,
     assistant: Assistant,

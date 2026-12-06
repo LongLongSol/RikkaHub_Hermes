@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+
+internal const val MaxSideQuestionTabs = 8
+
 internal enum class RightBrowserDestination(
     val title: String,
     val subtitle: String,
@@ -30,6 +34,11 @@ internal enum class RightBrowserDestination(
         subtitle = "支线临时提问",
         keywords = listOf("btw", "side", "侧问", "提问"),
     ),
+    SIDE_QUESTION(
+        title = "侧问",
+        subtitle = "侧问会话",
+        keywords = emptyList(),
+    ),
 }
 
 internal val RightBrowserStartEntries: List<RightBrowserDestination> = listOf(
@@ -52,6 +61,7 @@ internal fun filterStartPageEntries(query: String): List<RightBrowserDestination
 internal data class RightBrowserTab(
     val id: String,
     val destination: RightBrowserDestination,
+    val sideQuestion: HermesSideQuestion? = null,
 )
 
 internal data class RightBrowserBackResult(
@@ -70,10 +80,27 @@ internal data class RightBrowserState(
     val activeTab: RightBrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 
-    fun openNewTab(destination: RightBrowserDestination = RightBrowserDestination.START): RightBrowserState {
+    val canOpenSideQuestionTab: Boolean
+        get() = tabs.count { it.destination == RightBrowserDestination.SIDE_QUESTION } < MaxSideQuestionTabs
+
+    fun openSideQuestion(entry: HermesSideQuestion): RightBrowserState? {
+        val existing = tabs.firstOrNull { it.sideQuestion?.conversationId == entry.conversationId }
+        if (existing != null) return selectTab(existing.id)
+        if (!canOpenSideQuestionTab) return null
+        return appendTab(RightBrowserDestination.SIDE_QUESTION, entry)
+    }
+
+    fun openNewTab(destination: RightBrowserDestination = RightBrowserDestination.START): RightBrowserState =
+        appendTab(destination)
+
+    private fun appendTab(
+        destination: RightBrowserDestination,
+        sideQuestion: HermesSideQuestion? = null,
+    ): RightBrowserState {
         val newTab = RightBrowserTab(
             id = "tab-$nextTabNumber",
             destination = destination,
+            sideQuestion = sideQuestion,
         )
         return copy(
             tabs = tabs + newTab,

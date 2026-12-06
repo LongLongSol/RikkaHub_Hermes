@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,7 +34,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,7 +64,6 @@ import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
-import me.rerere.rikkahub.data.hermes.HermesBtwEntry
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
@@ -79,7 +83,8 @@ internal fun RightBrowserScreen(
     onRenameSideQuestion: (HermesSideQuestion, String) -> Unit,
     onDismissSideQuestionError: () -> Unit,
     state: RightBrowserState,
-    onStateChange: (RightBrowserState) -> Unit,
+    sideQuestionContent: @Composable (tabId: String, entry: HermesSideQuestion) -> Unit,
+    onStateChange: ((RightBrowserState) -> RightBrowserState) -> Unit,
     onExitRightScreen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -91,6 +96,8 @@ internal fun RightBrowserScreen(
     }
     var selectedDiff by remember(conversation.id) { mutableStateOf<ConversationDiffEntry?>(null) }
     var selectedDeliverable by remember(conversation.id) { mutableStateOf<ConversationDeliverable?>(null) }
+    val sideQuestionsById = remember(sideQuestions) { sideQuestions.associateBy { it.conversationId } }
+    val activeTab = state.activeTab
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -104,21 +111,22 @@ internal fun RightBrowserScreen(
         ) {
             RightBrowserTabBar(
                 state = state,
-                onSelectTab = { tabId -> onStateChange(state.selectTab(tabId)) },
-                onCloseTab = { tabId -> onStateChange(state.closeTab(tabId)) },
-                onNewTab = { onStateChange(state.openNewTab(RightBrowserDestination.START)) },
+                sideQuestionsById = sideQuestionsById,
+                onSelectTab = { tabId -> onStateChange { it.selectTab(tabId) } },
+                onCloseTab = { tabId -> onStateChange { it.closeTab(tabId) } },
+                onNewTab = { onStateChange { it.openNewTab() } },
                 onNavigateBack = {
-                    val result = state.navigateBack()
-                    onStateChange(result.state)
-                    if (result.shouldExitRightScreen) {
-                        onExitRightScreen()
+                    onStateChange {
+                        val result = it.navigateBack()
+                        if (result.shouldExitRightScreen) onExitRightScreen()
+                        result.state
                     }
                 },
                 onCloseAction = {
-                    val result = state.closeActiveOrExit()
-                    onStateChange(result.state)
-                    if (result.shouldExitRightScreen) {
-                        onExitRightScreen()
+                    onStateChange {
+                        val result = it.closeActiveOrExit()
+                        if (result.shouldExitRightScreen) onExitRightScreen()
+                        result.state
                     }
                 },
             )
@@ -128,7 +136,7 @@ internal fun RightBrowserScreen(
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                when (state.activeTab.destination) {
+                when (activeTab.destination) {
                     RightBrowserDestination.START -> {
                         RightBrowserStartPage(
                             changesCount = recentDiffs.size,
@@ -136,7 +144,7 @@ internal fun RightBrowserScreen(
                             btwCount = sideQuestions.size,
                             sideQuestions = sideQuestions,
                             onOpenDestination = { destination ->
-                                onStateChange(state.openNewTab(destination))
+                                onStateChange { it.openNewTab(destination) }
                             },
                             onOpenSideQuestion = onOpenSideQuestion,
                         )
@@ -183,6 +191,15 @@ internal fun RightBrowserScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
+
+                    RightBrowserDestination.SIDE_QUESTION -> {
+                        val entry = activeTab.sideQuestion
+                        if (entry != null) {
+                            key(activeTab.id) {
+                                sideQuestionContent(activeTab.id, sideQuestionsById[entry.conversationId] ?: entry)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -206,6 +223,7 @@ internal fun RightBrowserScreen(
 @Composable
 private fun RightBrowserTabBar(
     state: RightBrowserState,
+    sideQuestionsById: Map<String, HermesSideQuestion>,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onNewTab: () -> Unit,
@@ -229,13 +247,15 @@ private fun RightBrowserTabBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             state.tabs.forEach { tab ->
-                val active = tab.id == state.activeTab.id
-                RightBrowserTabChip(
-                    tab = tab,
-                    active = active,
-                    onClick = { onSelectTab(tab.id) },
-                    onClose = { onCloseTab(tab.id) },
-                )
+                key(tab.id) {
+                    RightBrowserTabChip(
+                        tab = tab,
+                        title = tab.displayTitle(sideQuestionsById),
+                        active = tab.id == state.activeTab.id,
+                        onClick = { onSelectTab(tab.id) },
+                        onClose = { onCloseTab(tab.id) },
+                    )
+                }
             }
         }
 
@@ -290,10 +310,11 @@ private fun RightBrowserTabBar(
                 ) {
                     state.tabs.forEach { tab ->
                         val active = tab.id == state.activeTab.id
+                        val title = tab.displayTitle(sideQuestionsById)
                         DropdownMenuItem(
                             text = {
                                 Text(
-                                    text = tab.destination.title,
+                                    text = title,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                     color = if (active) {
                                         MaterialTheme.colorScheme.primary
@@ -317,7 +338,7 @@ private fun RightBrowserTabBar(
                             trailingIcon = {
                                 Icon(
                                     imageVector = HugeIcons.Cancel01,
-                                    contentDescription = "关闭${tab.destination.title}",
+                                    contentDescription = "关闭$title",
                                     modifier = Modifier
                                         .size(16.dp)
                                         .clip(CircleShape)
@@ -372,10 +393,16 @@ private fun RightBrowserTabBar(
 @Composable
 private fun RightBrowserTabChip(
     tab: RightBrowserTab,
+    title: String,
     active: Boolean,
     onClick: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val isSideQuestion = tab.destination == RightBrowserDestination.SIDE_QUESTION
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    LaunchedEffect(isSideQuestion, active) {
+        if (isSideQuestion && active) bringIntoViewRequester.bringIntoView()
+    }
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
@@ -391,7 +418,8 @@ private fun RightBrowserTabChip(
         },
         modifier = Modifier
             .height(34.dp)
-            .semantics { contentDescription = "标签：${tab.destination.title}" },
+            .bringIntoViewRequester(bringIntoViewRequester)
+            .semantics { contentDescription = "标签：$title" },
     ) {
         Row(
             modifier = Modifier.padding(start = 10.dp, end = 6.dp),
@@ -400,9 +428,18 @@ private fun RightBrowserTabChip(
         ) {
             Icon(
                 imageVector = tab.destination.icon(),
-                contentDescription = tab.destination.title,
+                contentDescription = if (isSideQuestion) null else title,
                 modifier = Modifier.size(16.dp),
             )
+            if (isSideQuestion) {
+                Text(
+                    text = title,
+                    modifier = Modifier.widthIn(max = 112.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Box(
                 modifier = Modifier
                     .size(20.dp)
@@ -412,12 +449,18 @@ private fun RightBrowserTabChip(
             ) {
                 Icon(
                     imageVector = HugeIcons.Cancel01,
-                    contentDescription = "关闭${tab.destination.title}标签",
+                    contentDescription = "关闭${title}标签",
                     modifier = Modifier.size(12.dp),
                 )
             }
         }
     }
+}
+
+private fun RightBrowserTab.displayTitle(sideQuestionsById: Map<String, HermesSideQuestion>): String {
+    val original = sideQuestion ?: return destination.title
+    val entry = sideQuestionsById[original.conversationId] ?: original
+    return if (entry.title == "侧问 ${entry.label}") entry.title else "${entry.label} ${entry.title}"
 }
 
 @Composable
@@ -744,5 +787,5 @@ private fun RightBrowserDestination.icon(): ImageVector = when (this) {
     RightBrowserDestination.HISTORY -> HugeIcons.Clock01
     RightBrowserDestination.CHANGES -> HugeIcons.FileEdit
     RightBrowserDestination.FILES -> HugeIcons.File02
-    RightBrowserDestination.BTW -> HugeIcons.Message01
+    RightBrowserDestination.BTW, RightBrowserDestination.SIDE_QUESTION -> HugeIcons.Message01
 }
