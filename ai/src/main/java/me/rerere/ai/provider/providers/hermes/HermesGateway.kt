@@ -50,6 +50,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -2192,32 +2193,80 @@ class HermesGateway internal constructor(
         private val toolIds = mutableSetOf<String>()
         private var textId: String? = null
         private var reasoningId: String? = null
+        private var reasoningHasContent = false
+        private var reasoningTrailingNewlines = 0
+        private var leakedReasoningStarted = false
         private val emittedText = StringBuilder()
+        private val textFilter = LeakedThinkingTextFilter(
+            onText = ::emitTextDelta,
+            onReasoning = ::emitLeakedReasoningDelta,
+            onReasoningDone = ::endReasoning,
+        )
 
         fun seedText(text: String?) {
-            if (text != null && emittedText.isEmpty()) emittedText.append(text)
+            if (!text.isNullOrEmpty() && emittedText.isEmpty()) {
+                emittedText.append(text)
+                textFilter.markMidBlock()
+            }
         }
 
         fun text(delta: String) {
-            endReasoning()
-            val id = textId ?: UUID.randomUUID().toString().also { textId = it }
-            events.trySend(StreamChunk.TextDelta(id, delta))
+            if (delta.isEmpty()) return
             emittedText.append(delta)
+            textFilter.feed(delta)
         }
 
         fun reasoning(delta: String) {
             endText()
-            val id = reasoningId ?: UUID.randomUUID().toString().also {
-                reasoningId = it
-                events.trySend(StreamChunk.ReasoningStart(it))
-            }
-            events.trySend(StreamChunk.ReasoningDelta(id, delta))
+            emitReasoningDelta(delta)
         }
 
         fun reasoningAvailable(text: String) {
             if (text.isEmpty()) return
             reasoning(text)
             endReasoning()
+        }
+
+        private fun emitTextDelta(delta: String) {
+            if (delta.isEmpty()) return
+            endReasoning()
+            val id = textId ?: UUID.randomUUID().toString().also { textId = it }
+            events.trySend(StreamChunk.TextDelta(id, delta))
+        }
+
+        private fun emitLeakedReasoningDelta(delta: String) {
+            if (delta.isEmpty()) return
+            if (!leakedReasoningStarted) {
+                leakedReasoningStarted = true
+                if (reasoningId != null && reasoningHasContent && reasoningTrailingNewlines < 2) {
+                    val separator = if (reasoningTrailingNewlines == 1) "\n" else "\n\n"
+                    emitReasoningDelta(separator)
+                }
+            }
+            emitReasoningDelta(delta)
+        }
+
+        private fun emitReasoningDelta(delta: String) {
+            if (delta.isEmpty()) return
+            val id = reasoningId ?: UUID.randomUUID().toString().also {
+                reasoningId = it
+                events.trySend(StreamChunk.ReasoningStart(it))
+            }
+            events.trySend(StreamChunk.ReasoningDelta(id, delta))
+            reasoningHasContent = true
+            reasoningTrailingNewlines = countTrailingNewlines(delta, reasoningTrailingNewlines)
+        }
+
+        private fun countTrailingNewlines(delta: String, previous: Int): Int {
+            var count = 0
+            for (i in delta.length - 1 downTo 0) {
+                if (delta[i] == '\n') {
+                    count++
+                } else if (delta[i] != '\r') {
+                    return count
+                }
+            }
+            return previous + count
         }
 
         fun toolStart(payload: JsonObject) {
@@ -2434,6 +2483,8 @@ class HermesGateway internal constructor(
         }
 
         private fun endText() {
+            textFilter.finishBlock()
+            leakedReasoningStarted = false
             textId?.let { events.trySend(StreamChunk.TextEnd(it)) }
             textId = null
         }
@@ -2441,6 +2492,9 @@ class HermesGateway internal constructor(
         private fun endReasoning() {
             reasoningId?.let { events.trySend(StreamChunk.ReasoningEnd(it)) }
             reasoningId = null
+            reasoningHasContent = false
+            reasoningTrailingNewlines = 0
+            leakedReasoningStarted = false
         }
     }
 
@@ -2977,5 +3031,263 @@ class HermesGateway internal constructor(
             active.finished.complete(Unit)
             turn = null
         }
+    }
+}
+
+/**
+ * 防御 Hermes 服务端正文块开头混入缺少闭合 `>` 的残缺思考标记（如 `<thinking...`）。
+ *
+ * 仅在每个新正文块开头探测：命中 `<thinking` / `<think` / `<reasoning`（大小写不敏感、且紧随字符不是 `>`）时，
+ * 丢弃该残缺标记，将紧随其后的第一段（至首个空行，或最多 [maxReasoningChars] 个字符 / 块结束）路由到 reasoning 通道，
+ * 其余内容照常作为正文发出；完整标签（`<thinking>` 等）与不确定边界一律退回正文，避免吞掉正常回答。
+ */
+internal class LeakedThinkingTextFilter(
+    private val onText: (String) -> Unit,
+    private val onReasoning: (String) -> Unit,
+    private val onReasoningDone: () -> Unit,
+    private val maxReasoningChars: Int = MAX_REASONING_CHARS,
+) {
+    private enum class State {
+        PROBING,
+        REASONING_PARAGRAPH,
+        PASSTHROUGH,
+    }
+
+    private var state: State = State.PROBING
+    private val probeBuffer = StringBuilder()
+    private val pendingBreak = StringBuilder()
+    private var reasoningCharsEmitted = 0
+
+    fun markMidBlock() {
+        if (state == State.PROBING && probeBuffer.isEmpty()) {
+            state = State.PASSTHROUGH
+        }
+    }
+
+    fun feed(delta: String) {
+        if (delta.isEmpty()) return
+        when (state) {
+            State.PASSTHROUGH -> onText(delta)
+            State.PROBING -> {
+                probeBuffer.append(delta)
+                resolveProbe(eof = false)
+            }
+            State.REASONING_PARAGRAPH -> feedReasoningParagraph(delta)
+        }
+    }
+
+    fun finishBlock() {
+        when (state) {
+            State.PROBING -> {
+                if (probeBuffer.isNotEmpty()) {
+                    resolveProbe(eof = true)
+                }
+            }
+            State.REASONING_PARAGRAPH -> flushReasoningParagraph()
+            State.PASSTHROUGH -> Unit
+        }
+        reset()
+    }
+
+    private fun reset() {
+        state = State.PROBING
+        probeBuffer.clear()
+        pendingBreak.clear()
+        reasoningCharsEmitted = 0
+    }
+
+    private fun resolveProbe(eof: Boolean) {
+        if (probeBuffer.isEmpty()) return
+        val raw = probeBuffer.toString()
+        var start = 0
+        while (start < raw.length && raw[start].isAsciiWhitespace()) {
+            start++
+        }
+        if (start == raw.length) {
+            if (eof || raw.length > MAX_LEADING_WHITESPACE) {
+                flushProbeAsText(raw)
+            }
+            return
+        }
+        if (start > MAX_LEADING_WHITESPACE) {
+            flushProbeAsText(raw)
+            return
+        }
+
+        val lower = raw.substring(start).lowercase(Locale.ROOT)
+        when {
+            lower.startsWith(TAG_THINKING) -> {
+                handleMatchedTag(raw, start, lower, TAG_THINKING, eof)
+            }
+            lower.startsWith(TAG_REASONING) -> {
+                handleMatchedTag(raw, start, lower, TAG_REASONING, eof)
+            }
+            lower.startsWith(TAG_THINK) -> {
+                if (TAG_THINKING.startsWith(lower)) {
+                    if (!eof) return
+                    if (lower.length == TAG_THINK.length) {
+                        probeBuffer.clear()
+                        state = State.PASSTHROUGH
+                    } else {
+                        enterReasoningParagraph(raw.substring(start + TAG_THINK.length), eof = true)
+                    }
+                } else {
+                    handleMatchedTag(raw, start, lower, TAG_THINK, eof)
+                }
+            }
+            TAG_THINKING.startsWith(lower) || TAG_REASONING.startsWith(lower) -> {
+                if (eof) flushProbeAsText(raw)
+            }
+            else -> flushProbeAsText(raw)
+        }
+    }
+
+    private fun handleMatchedTag(
+        raw: String,
+        start: Int,
+        lower: String,
+        tag: String,
+        eof: Boolean,
+    ) {
+        if (lower.length == tag.length) {
+            if (eof) {
+                probeBuffer.clear()
+                state = State.PASSTHROUGH
+            }
+            return
+        }
+        if (lower[tag.length] == '>') {
+            flushProbeAsText(raw)
+        } else {
+            enterReasoningParagraph(raw.substring(start + tag.length), eof)
+        }
+    }
+
+    private fun flushProbeAsText(raw: String) {
+        probeBuffer.clear()
+        state = State.PASSTHROUGH
+        onText(raw)
+    }
+
+    private fun enterReasoningParagraph(remainder: String, eof: Boolean) {
+        probeBuffer.clear()
+        state = State.REASONING_PARAGRAPH
+        reasoningCharsEmitted = 0
+        pendingBreak.clear()
+        if (remainder.isNotEmpty()) {
+            feedReasoningParagraph(remainder)
+        }
+        if (eof && state == State.REASONING_PARAGRAPH) {
+            flushReasoningParagraph()
+        }
+    }
+
+    private fun feedReasoningParagraph(chunk: String) {
+        if (chunk.isEmpty()) return
+        val data = if (pendingBreak.isEmpty()) {
+            chunk
+        } else {
+            val combined = pendingBreak.toString() + chunk
+            pendingBreak.clear()
+            combined
+        }
+
+        val remaining = maxReasoningChars - reasoningCharsEmitted
+        if (remaining <= 0) {
+            state = State.PASSTHROUGH
+            onReasoningDone()
+            onText(data)
+            return
+        }
+
+        val lfIndex = data.indexOf("\n\n").takeIf { it in 0..remaining }
+        val crlfIndex = data.indexOf("\r\n\r\n").takeIf { it in 0..remaining }
+        val breakIndex: Int
+        val breakLen: Int
+        when {
+            lfIndex != null && (crlfIndex == null || lfIndex < crlfIndex) -> {
+                breakIndex = lfIndex
+                breakLen = 2
+            }
+            crlfIndex != null -> {
+                breakIndex = crlfIndex
+                breakLen = 4
+            }
+            else -> {
+                breakIndex = -1
+                breakLen = 0
+            }
+        }
+
+        if (breakIndex >= 0) {
+            if (breakIndex > 0) {
+                emitReasoning(data.substring(0, breakIndex))
+            }
+            state = State.PASSTHROUGH
+            onReasoningDone()
+            val after = data.substring(breakIndex + breakLen)
+            if (after.isNotEmpty()) {
+                onText(after)
+            }
+            return
+        }
+
+        val holdLen = trailingBreakPrefixLength(data)
+        if (data.length > remaining || (data.length == remaining && holdLen == 0)) {
+            var cut = remaining
+            if (cut > 0 && cut < data.length && data[cut - 1].isHighSurrogate() && data[cut].isLowSurrogate()) {
+                cut -= 1
+            }
+            if (cut > 0) {
+                emitReasoning(data.substring(0, cut))
+            }
+            state = State.PASSTHROUGH
+            onReasoningDone()
+            val rest = data.substring(cut)
+            if (rest.isNotEmpty()) {
+                onText(rest)
+            }
+            return
+        }
+
+        val emitLen = data.length - holdLen
+        if (emitLen > 0) {
+            emitReasoning(data.substring(0, emitLen))
+        }
+        if (holdLen > 0) {
+            pendingBreak.append(data.substring(emitLen))
+        }
+    }
+
+    private fun flushReasoningParagraph() {
+        if (pendingBreak.isNotEmpty()) {
+            val tail = pendingBreak.toString()
+            pendingBreak.clear()
+            emitReasoning(tail)
+        }
+    }
+
+    private fun emitReasoning(text: String) {
+        if (text.isEmpty()) return
+        reasoningCharsEmitted += text.length
+        onReasoning(text)
+    }
+
+    private fun Char.isAsciiWhitespace(): Boolean =
+        this == ' ' || this == '\t' || this == '\r' || this == '\n'
+
+    private fun trailingBreakPrefixLength(s: String): Int = when {
+        s.endsWith("\r\n\r") -> 3
+        s.endsWith("\r\n") -> 2
+        s.endsWith("\n") || s.endsWith("\r") -> 1
+        else -> 0
+    }
+
+    companion object {
+        internal const val MAX_REASONING_CHARS = 400
+        private const val MAX_LEADING_WHITESPACE = 8
+        private const val TAG_THINKING = "<thinking"
+        private const val TAG_THINK = "<think"
+        private const val TAG_REASONING = "<reasoning"
     }
 }

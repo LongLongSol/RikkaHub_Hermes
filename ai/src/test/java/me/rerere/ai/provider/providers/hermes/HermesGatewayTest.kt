@@ -2082,6 +2082,265 @@ class HermesGatewayTest {
         Unit
     }
 
+    @Test
+    fun `malformed thinking tag strips marker routes first paragraph to reasoning and preserves answer text`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-leak-real")
+                put("stored_session_id", "st-leak-real")
+            })
+            withTimeout(2_000L) { connecting.await() }
+
+            val collected = async(Dispatchers.Default) { gateway.submit("查看双槽复制状态").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            val fullRaw = "<thinkingThat's just size estimation. I need the dispat\nch.\n\n" +
+                "Let me search for callers.\n\n" +
+                "双槽的复制正在重跑，这次排除了正确的路径。"
+            ws.emitEvent("message.delta", "rt-leak-real", buildJsonObject { put("text", "<think") })
+            ws.emitEvent(
+                "message.delta",
+                "rt-leak-real",
+                buildJsonObject { put("text", "ingThat's just size estimation. I need the dispat\nch.\n") },
+            )
+            ws.emitEvent(
+                "message.delta",
+                "rt-leak-real",
+                buildJsonObject { put("text", "\nLet me search for callers.\n\n双槽的复制正在重跑，这次排除了正确的路径。") },
+            )
+            ws.emitEvent("message.complete", "rt-leak-real", buildJsonObject { put("text", fullRaw) })
+
+            val chunks = withTimeout(2_000L) { collected.await() }
+            val handler = StreamChunkHandler()
+            var messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("查看双槽复制状态"))))
+            chunks.forEach { messages = handler.handle(messages, it) }
+            val assistant = messages.last()
+
+            val reasoning = assistant.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+            assertEquals("That's just size estimation. I need the dispat\nch.", reasoning.reasoning)
+            assertNotNull(reasoning.finishedAt)
+
+            val bodyText = assistant.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+            assertFalse("Body text must not expose malformed tag", bodyText.contains("<thinking", ignoreCase = true))
+            assertTrue("Answer text must remain visible", bodyText.contains("双槽的复制正在重跑，这次排除了正确的路径。"))
+            assertEquals(
+                "Let me search for callers.\n\n双槽的复制正在重跑，这次排除了正确的路径。",
+                bodyText,
+            )
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `malformed thinking without blank line caps reasoning at 400 chars so glued answer stays visible`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-leak-cap")
+                put("stored_session_id", "st-leak-cap")
+            })
+            withTimeout(2_000L) { connecting.await() }
+
+            val collected = async(Dispatchers.Default) { gateway.submit("长推理黏着").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            val longThought = "a".repeat(LeakedThinkingTextFilter.MAX_REASONING_CHARS)
+            val gluedAnswer = "双槽的复制正在重跑，这次排除了正确的路径。"
+            ws.emitEvent(
+                "message.delta",
+                "rt-leak-cap",
+                buildJsonObject { put("text", "<THINKING$longThought$gluedAnswer") },
+            )
+            ws.emitEvent("turn.end", "rt-leak-cap", buildJsonObject {})
+
+            val chunks = withTimeout(2_000L) { collected.await() }
+            val reasoningText = chunks.filterIsInstance<StreamChunk.ReasoningDelta>().joinToString("") { it.text }
+            val bodyText = chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+            assertEquals(longThought, reasoningText)
+            assertEquals(gluedAnswer, bodyText)
+            assertFalse(bodyText.contains("<thinking", ignoreCase = true))
+            assertFalse(reasoningText.contains("<thinking", ignoreCase = true))
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `pure text and reasoning delta stream remain unchanged`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-pure-text")
+                put("stored_session_id", "st-pure-text")
+            })
+            withTimeout(2_000L) { connecting.await() }
+
+            val collected = async(Dispatchers.Default) { gateway.submit("普通问答").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            ws.emitEvent("reasoning.delta", "rt-pure-text", buildJsonObject { put("text", "服务端思考") })
+            ws.emitEvent("message.delta", "rt-pure-text", buildJsonObject { put("text", "普通回答第一段。\n\n") })
+            ws.emitEvent(
+                "message.delta",
+                "rt-pure-text",
+                buildJsonObject { put("text", "第二段包含 <div> 和 1 < 2，正文里提到 <thinking 也不应误伤。") },
+            )
+            ws.emitEvent("turn.end", "rt-pure-text", buildJsonObject {})
+
+            val chunks = withTimeout(2_000L) { collected.await() }
+            val reasoningText = chunks.filterIsInstance<StreamChunk.ReasoningDelta>().joinToString("") { it.text }
+            val bodyText = chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+            assertEquals("服务端思考", reasoningText)
+            assertEquals("普通回答第一段。\n\n第二段包含 <div> 和 1 < 2，正文里提到 <thinking 也不应误伤。", bodyText)
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `complete closed thinking tags pass through text stream unchanged`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-closed-tag")
+                put("stored_session_id", "st-closed-tag")
+            })
+            withTimeout(2_000L) { connecting.await() }
+
+            val collected = async(Dispatchers.Default) { gateway.submit("完整标签").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            ws.emitEvent("message.delta", "rt-closed-tag", buildJsonObject { put("text", "<think") })
+            ws.emitEvent("message.delta", "rt-closed-tag", buildJsonObject { put("text", "ing>完整思考内容</thinking>最终回答") })
+            ws.emitEvent("turn.end", "rt-closed-tag", buildJsonObject {})
+
+            val chunks = withTimeout(2_000L) { collected.await() }
+            assertTrue(chunks.filterIsInstance<StreamChunk.ReasoningDelta>().isEmpty())
+            val bodyText = chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
+            assertEquals("<thinking>完整思考内容</thinking>最终回答", bodyText)
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `leaked thinking tag after server reasoning delta and after tool call filters each new text block`() = runBlocking {
+        val server = FakeHermesServer()
+        val gateway = server.newGateway()
+        try {
+            val connecting = async(Dispatchers.Default) { gateway.ensureConnected() }
+            val ws = server.awaitSocket(0)
+            ws.emitGatewayReady()
+            ws.awaitClientMethod("client.capabilities")
+            val createReq = ws.awaitClientMethod("session.create")
+            ws.replyResult(createReq.id, buildJsonObject {
+                put("session_id", "rt-leak-multi")
+                put("stored_session_id", "st-leak-multi")
+            })
+            withTimeout(2_000L) { connecting.await() }
+
+            val collected = async(Dispatchers.Default) { gateway.submit("多段工具轮次").toList() }
+            val submitReq = ws.awaitClientMethod("prompt.submit")
+            ws.replyResult(submitReq.id, buildJsonObject {})
+
+            ws.emitEvent("reasoning.delta", "rt-leak-multi", buildJsonObject { put("text", "server reasoning") })
+            ws.emitEvent("message.delta", "rt-leak-multi", buildJsonObject { put("text", "<thinkingextra thought\n\nStep 1 done.") })
+            ws.emitEvent("tool.start", "rt-leak-multi", buildJsonObject {
+                put("tool_id", "t-leak")
+                put("name", "search")
+            })
+            ws.emitEvent("tool.complete", "rt-leak-multi", buildJsonObject {
+                put("tool_id", "t-leak")
+                put("name", "search")
+                put("result", buildJsonObject { put("ok", true) })
+            })
+            ws.emitEvent("message.delta", "rt-leak-multi", buildJsonObject { put("text", "<reasoningcheck output\n\nFinal answer.") })
+            ws.emitEvent("turn.end", "rt-leak-multi", buildJsonObject {})
+
+            val chunks = withTimeout(2_000L) { collected.await() }
+            val handler = StreamChunkHandler()
+            var messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("多段工具轮次"))))
+            chunks.forEach { messages = handler.handle(messages, it) }
+            val assistant = messages.last()
+
+            val reasonings = assistant.parts.filterIsInstance<UIMessagePart.Reasoning>().map { it.reasoning }
+            val texts = assistant.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
+            assertEquals(listOf("server reasoning\n\nextra thought", "check output"), reasonings)
+            assertEquals(listOf("Step 1 done.", "Final answer."), texts)
+        } finally {
+            gateway.close()
+        }
+        Unit
+    }
+
+    @Test
+    fun `leaked thinking filter handles char-by-char prefixes variants and never drops uncertain text`() {
+        fun runFilter(input: String, chunkSize: Int = 1): Pair<String, String> {
+            val reasoning = StringBuilder()
+            val text = StringBuilder()
+            val filter = LeakedThinkingTextFilter(
+                onText = { text.append(it) },
+                onReasoning = { reasoning.append(it) },
+                onReasoningDone = {},
+            )
+            var i = 0
+            while (i < input.length) {
+                val end = minOf(i + chunkSize, input.length)
+                filter.feed(input.substring(i, end))
+                i = end
+            }
+            filter.finishBlock()
+            return reasoning.toString() to text.toString()
+        }
+
+        // Complete tags (<think>, <thinking>, <reasoning>) remain in text verbatim even when split char-by-char.
+        assertEquals("" to "<think>inner</think>ans", runFilter("<think>inner</think>ans"))
+        assertEquals("" to "<thinking>inner</thinking>ans", runFilter("<thinking>inner</thinking>ans"))
+        assertEquals("" to "<Reasoning>inner</Reasoning>ans", runFilter("<Reasoning>inner</Reasoning>ans"))
+
+        // Malformed <think / <reasoning variants (including <think followed by 'i' that isn't <thinking).
+        assertEquals("it's a test" to "Answer", runFilter("<thinkit's a test\n\nAnswer"))
+        assertEquals("Checking" to "Done", runFilter("<REASONINGChecking\r\n\r\nDone"))
+
+        // Incomplete prefix at EOF is flushed to text (never dropped), while bare malformed tag is discarded.
+        assertEquals("" to "<thi", runFilter("<thi"))
+        assertEquals("" to "", runFilter("<thinking"))
+    }
+
     // ---- Test Fakes ----
 
     private fun replayEvent(type: String, sessionId: String, payload: JsonObject, seq: Long): JsonObject =
