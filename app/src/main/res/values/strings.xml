@@ -2016,4 +2016,16 @@
   <string name="right_browser_action_new_side_question">New side question</string>
   <string name="right_browser_side_question_tab_limit">You can open up to %1$d side question tabs at once. Close one first.</string>
   <string name="right_browser_btw_hermes_disconnected">Current conversation is not connected to Hermes</string>
+  <string name="chat_empty_greeting_morning_1">Before the mist lifts, leave a mark.</string>
+  <string name="chat_empty_greeting_morning_2">First light breaks; anything may begin.</string>
+  <string name="chat_empty_greeting_morning_3">Fresh paper, cool air from afar.</string>
+  <string name="chat_empty_greeting_noon_1">High sun; a quiet harbor for thought.</string>
+  <string name="chat_empty_greeting_noon_2">Still afternoon; words cast clear shadows.</string>
+  <string name="chat_empty_greeting_noon_3">The world hums; this page stays open.</string>
+  <string name="chat_empty_greeting_dusk_1">Dusk settles; there is no rush to speak.</string>
+  <string name="chat_empty_greeting_dusk_2">Last light; time to gather loose threads.</string>
+  <string name="chat_empty_greeting_dusk_3">Lamps flicker on; leave the noise outside.</string>
+  <string name="chat_empty_greeting_night_1">Deep night; quiet stars keep the watch.</string>
+  <string name="chat_empty_greeting_night_2">All is still, save a faint glow on the page.</string>
+  <string name="chat_empty_greeting_night_3">The night runs deep; begin in a whisper.</string>
 </resources>

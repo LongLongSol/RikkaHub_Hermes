@@ -2,8 +2,8 @@ package me.rerere.rikkahub.ui.components.ai
 
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -75,10 +75,11 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.ui.components.DotLoading
 
-// 与顶部 TopAppBar 内 48dp 汉堡胶囊视觉等高（整条 52dp = 40dp 胶囊 + 上下各 6dp）
+// 与顶部 TopAppBar 内 48dp 汉堡胶囊及输入栏视觉等高（整条 52dp = 40dp 胶囊 + 上下各 6dp）
 private val STATUS_BAR_MIN_HEIGHT = 52.dp
 private val STATUS_CHIP_MIN_HEIGHT = 40.dp
-private val STATUS_CHIP_ICON_SIZE = 18.dp
+private val STATUS_CHIP_ICON_SIZE = 16.dp
+private val STATUS_CHIP_CORNER_RADIUS = 28.dp
 
 /**
  * 中屏顶部常驻状态条上的四个位（从左到右固定顺序）：
@@ -196,6 +197,19 @@ private fun buildUsageSlot(metrics: HermesSessionMetrics?): ChatStatusTopSlot {
     )
 }
 
+private fun formatCompactCount(count: Int): String = when {
+    count < 1_000 -> count.toString()
+    count < 10_000 -> {
+        val tenths = count / 100
+        val whole = tenths / 10
+        val frac = tenths % 10
+        if (frac == 0) "${whole}k" else "$whole.${frac}k"
+    }
+
+    count < 1_000_000 -> "${count / 1_000}k"
+    else -> "${count / 1_000_000}M"
+}
+
 private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
     val items = todoState?.items.orEmpty()
     val hasItems = items.isNotEmpty()
@@ -204,7 +218,7 @@ private fun buildTodoSlot(todoState: HermesTodoState?): ChatStatusTopSlot {
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.TODO,
         label = "待办",
-        badge = "$completed/${items.size}",
+        badge = "${formatCompactCount(completed)}/${formatCompactCount(items.size)}",
         enabled = hasItems,
         tone = if (running) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
@@ -216,7 +230,7 @@ private fun buildBackgroundSlot(tasks: List<BackgroundTaskUi>, countAllTasks: Bo
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.BACKGROUND,
         label = "后台任务",
-        badge = "$displayCount",
+        badge = formatCompactCount(displayCount),
         enabled = tasks.isNotEmpty(),
         tone = if (runningCount > 0) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
@@ -231,7 +245,7 @@ private fun buildSubagentSlot(
     return ChatStatusTopSlot(
         panel = ChatStatusPanel.SUBAGENT,
         label = "子代理",
-        badge = "$total",
+        badge = formatCompactCount(total),
         enabled = total > 0,
         tone = if (running) ChatStatusSlotTone.ACTIVE else ChatStatusSlotTone.NORMAL,
     )
@@ -269,7 +283,6 @@ fun ChatStatusTopBar(
     }
 
     var barHeightPx by remember { mutableIntStateOf(0) }
-    val scrollState = rememberScrollState()
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val panelWidth = (maxWidth - 24.dp).coerceAtMost(420.dp)
@@ -279,7 +292,6 @@ fun ChatStatusTopBar(
                 .fillMaxWidth()
                 .heightIn(min = STATUS_BAR_MIN_HEIGHT)
                 .onGloballyPositioned { coordinates -> barHeightPx = coordinates.size.height }
-                .horizontalScroll(scrollState, enabled = scrollState.maxValue in 1 until Int.MAX_VALUE)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -291,6 +303,7 @@ fun ChatStatusTopBar(
                     onClick = {
                         onExpandedPanelChange(if (expandedPanel == slot.panel) null else slot.panel)
                     },
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -363,6 +376,7 @@ private fun ChatStatusSlotChip(
     slot: ChatStatusTopSlot,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val enabled = slot.enabled
     val disabledColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
@@ -384,7 +398,14 @@ private fun ChatStatusSlotChip(
         selected -> MaterialTheme.colorScheme.secondaryContainer
         slot.tone == ChatStatusSlotTone.ERROR -> MaterialTheme.colorScheme.errorContainer
         !enabled -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.6f)
-        else -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.9f)
+        else -> MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val border = when {
+        selected || slot.tone == ChatStatusSlotTone.ERROR -> null
+        else -> BorderStroke(
+            width = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (enabled) 0.5f else 0.28f),
+        )
     }
     val desc = buildString {
         append(slot.label)
@@ -392,22 +413,25 @@ private fun ChatStatusSlotChip(
         append(slot.badge)
         if (!enabled) append("（无内容）")
     }
-    val shape = RoundedCornerShape(50)
+    val shape = RoundedCornerShape(STATUS_CHIP_CORNER_RADIUS)
 
     Surface(
         shape = shape,
         color = containerColor,
         contentColor = contentColor,
-        modifier = Modifier
+        border = border,
+        modifier = modifier
             .heightIn(min = STATUS_CHIP_MIN_HEIGHT)
             .clip(shape)
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .semantics { contentDescription = desc },
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         ) {
             Icon(
                 imageVector = slot.panel.icon(),
@@ -417,10 +441,11 @@ private fun ChatStatusSlotChip(
             )
             Text(
                 text = slot.badge,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 color = contentColor,
                 maxLines = 1,
                 softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
