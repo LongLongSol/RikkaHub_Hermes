@@ -12,7 +12,9 @@ import me.rerere.rikkahub.data.db.migrations.Migration_15_16
 import me.rerere.rikkahub.data.db.migrations.Migration_27_28
 import me.rerere.rikkahub.data.db.migrations.Migration_30_31
 import me.rerere.rikkahub.data.db.migrations.Migration_32_33
+import me.rerere.rikkahub.data.db.migrations.Migration_34_35
 import me.rerere.rikkahub.data.db.migrations.Migration_6_7
+import me.rerere.rikkahub.data.db.migrations.createHermesSearchCache
 import java.io.File
 
 /** Shared schema, migrations and extensions for the app and staged backup validation. */
@@ -29,8 +31,13 @@ internal object AppDatabaseFactory {
                 Migration_27_28,
                 Migration_30_31,
                 Migration_32_33,
+                Migration_34_35,
             )
             .addCallback(object : RoomDatabase.Callback() {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    createHermesSearchCache(db)
+                }
+
                 override fun onOpen(db: SupportSQLiteDatabase) {
                     // 旧版本搜索用 jieba 分词，会把词典解压到这里（约 14MB），现在不再需要
                     File(context.filesDir, "simple_dict").takeIf { it.exists() }?.deleteRecursively()

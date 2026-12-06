@@ -1972,4 +1972,11 @@
   <string name="hermes_cron_page_resume">Resume</string>
   <string name="hermes_cron_page_delete_title">Delete scheduled task?</string>
   <string name="hermes_cron_page_delete_message">Delete “%1$s” from Hermes?</string>
+  <string name="search_page_hermes_backfill">Backfill Hermes index</string>
+  <string name="search_page_hermes_backfill_desc">Download and index all available history for Hermes conversations already listed in the selected scope. You can cancel and keep the pages already indexed.</string>
+  <string name="search_page_hermes_backfill_progress">Indexing Hermes conversations (%1$d / %2$d)</string>
+  <string name="search_page_hermes_backfill_partial">Could not finish indexing %1$d Hermes conversations</string>
+  <string name="search_page_hermes_backfill_finished">Hermes index backfill finished for the selected scope</string>
+  <string name="search_page_hermes_cached_only">Hermes search uses cached history. Some messages may be unindexed.</string>
+  <string name="search_page_hermes_open_failed">Could not locate the cached message. Try again.</string>
 </resources>

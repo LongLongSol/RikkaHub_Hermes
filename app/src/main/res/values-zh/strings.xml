@@ -1974,4 +1974,11 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_cron_page_resume">恢复</string>
   <string name="hermes_cron_page_delete_title">删除定时任务？</string>
   <string name="hermes_cron_page_delete_message">确定从 Hermes 删除「%1$s」吗？</string>
+  <string name="search_page_hermes_backfill">补索引</string>
+  <string name="search_page_hermes_backfill_desc">分页下载并索引所选范围内已同步的 Hermes 会话历史。可随时取消，已写入的索引会保留。</string>
+  <string name="search_page_hermes_backfill_progress">正在补索引（%1$d / %2$d 个会话）</string>
+  <string name="search_page_hermes_backfill_partial">有 %1$d 个 Hermes 会话未能完成补索引</string>
+  <string name="search_page_hermes_backfill_finished">所选范围的 Hermes 补索引已结束</string>
+  <string name="search_page_hermes_cached_only">Hermes 只搜索本地缓存，可能尚未索引全量历史。</string>
+  <string name="search_page_hermes_open_failed">暂时无法定位这条缓存消息，请重试。</string>
 </resources>

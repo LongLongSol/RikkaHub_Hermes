@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -58,18 +59,15 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.navigateToChatPage
-import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import kotlin.uuid.Uuid
 
 @Composable
 fun SearchPage(vm: SearchVM = koinViewModel()) {
     val navController = LocalNavController.current
     val focusRequester = remember { FocusRequester() }
     var showRebuildDialog by remember { mutableStateOf(false) }
+    var showBackfillDialog by remember { mutableStateOf(false) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     LaunchedEffect(Unit) {
@@ -98,6 +96,26 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
             }
         )
     }
+    if (showBackfillDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackfillDialog = false },
+            title = { Text(stringResource(R.string.search_page_hermes_backfill)) },
+            text = { Text(stringResource(R.string.search_page_hermes_backfill_desc)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBackfillDialog = false
+                    vm.backfillHermesIndex()
+                }) {
+                    Text(stringResource(R.string.confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBackfillDialog = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -111,7 +129,7 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                     )
                     IconButton(
                         onClick = { showRebuildDialog = true },
-                        enabled = !vm.isRebuilding,
+                        enabled = !vm.isRebuilding && vm.backfillProgress == null,
                     ) {
                         Icon(
                             HugeIcons.Refresh01,
@@ -174,8 +192,47 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                 }
             }
 
+            val progress = vm.backfillProgress
+            val failures = vm.backfillFailures
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = when {
+                        progress != null -> stringResource(
+                            R.string.search_page_hermes_backfill_progress, progress.first, progress.second,
+                        )
+                        failures != null && failures > 0 -> stringResource(R.string.search_page_hermes_backfill_partial, failures)
+                        failures == 0 -> stringResource(R.string.search_page_hermes_backfill_finished)
+                        else -> stringResource(R.string.search_page_hermes_cached_only)
+                    },
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (progress != null) {
+                    TextButton(onClick = vm::cancelBackfill) { Text(stringResource(R.string.cancel)) }
+                } else {
+                    TextButton(
+                        enabled = !vm.isRebuilding,
+                        onClick = { showBackfillDialog = true },
+                    ) {
+                        Text(stringResource(R.string.search_page_hermes_backfill))
+                    }
+                }
+            }
+            if (vm.openFailed) {
+                Text(
+                    stringResource(R.string.search_page_hermes_open_failed),
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
             Box(modifier = Modifier.weight(1f)) {
-                if (vm.isLoading || vm.isRebuilding) {
+                if (vm.isLoading || vm.isRebuilding || vm.isOpeningResult || progress != null) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
@@ -216,7 +273,9 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = stringResource(R.string.search_page_no_results),
+                                text = stringResource(
+                                    if (vm.searchFailed) R.string.error_title_operation else R.string.search_page_no_results
+                                ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -233,11 +292,9 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                                 SearchResultItem(
                                     result = result,
                                     onClick = {
-                                        navigateToChatPage(
-                                            navController,
-                                            chatId = Uuid.parse(result.conversationId),
-                                            nodeId = Uuid.parse(result.nodeId),
-                                        )
+                                        vm.openResult(result) { conversationId, nodeId ->
+                                            navigateToChatPage(navController, chatId = conversationId, nodeId = nodeId)
+                                        }
                                     }
                                 )
                             }

@@ -1,15 +1,19 @@
 package me.rerere.rikkahub.data.db.fts
 
-import android.util.Log
+import android.os.CancellationSignal
 import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.model.Conversation
 import java.time.Instant
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class MessageSearchResult(
     val nodeId: String,
@@ -21,12 +25,10 @@ data class MessageSearchResult(
 )
 
 enum class MessageSearchSort(val orderBy: String) {
-    RELEVANCE("message_fts.rank, conversation.update_at DESC"),
-    NEWEST_FIRST("conversation.update_at DESC, message_fts.rank"),
-    OLDEST_FIRST("conversation.update_at ASC, message_fts.rank"),
+    RELEVANCE("score, conversation_updated_at DESC"),
+    NEWEST_FIRST("conversation_updated_at DESC, score"),
+    OLDEST_FIRST("conversation_updated_at ASC, score"),
 }
-
-private const val TAG = "MessageFtsManager"
 
 /**
  * 建立消息索引用到的表，每次打开数据库时调用。
@@ -58,7 +60,11 @@ internal fun createMessageFtsTables(db: SupportSQLiteDatabase) {
         db.execSQL("CREATE INDEX index_message_fts_rowid_conversation_id ON message_fts_rowid(conversation_id)")
         // 旧版本建好的索引只需补上对应关系，读一遍 message_fts 的内容表，不用重新分词
         db.execSQL(
-            "INSERT INTO message_fts_rowid(fts_rowid, conversation_id) SELECT rowid, conversation_id FROM message_fts"
+            """
+            INSERT INTO message_fts_rowid(fts_rowid, conversation_id)
+            SELECT rowid, conversation_id FROM message_fts
+            WHERE NOT EXISTS (SELECT 1 FROM hermes_search_message WHERE fts_rowid = message_fts.rowid)
+            """.trimIndent()
         )
         db.setTransactionSuccessful()
     } finally {
@@ -128,7 +134,8 @@ class MessageFtsManager(private val database: AppDatabase) {
     }
 
     suspend fun deleteAll() = database.withTransaction {
-        db.execSQL("DELETE FROM message_fts")
+        // The local rebuild reads message_node. Hermes has a separate cache and keeps its postings.
+        db.execSQL("DELETE FROM message_fts WHERE rowid IN (SELECT fts_rowid FROM message_fts_rowid)")
         db.execSQL("DELETE FROM message_fts_rowid")
     }
 
@@ -138,45 +145,67 @@ class MessageFtsManager(private val database: AppDatabase) {
         // 只搜这些助手的对话，null 表示不限
         assistantIds: Collection<String>? = null,
     ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
-        val results = mutableListOf<MessageSearchResult>()
-        if (assistantIds != null && assistantIds.isEmpty()) return@withContext results
-        val matchQuery = buildFtsMatchQuery(keyword, ::simpleQuery) ?: return@withContext results
+        if (assistantIds != null && assistantIds.isEmpty()) return@withContext emptyList()
+        val matchQuery = buildFtsMatchQuery(keyword, ::simpleQuery) ?: return@withContext emptyList()
         val assistantFilter = if (assistantIds != null) {
             "AND conversation.assistant_id IN (${assistantIds.joinToString { "?" }})"
         } else {
             ""
         }
-        // 标题和更新时间以会话表为准，改标题、发消息都不用改写索引
-        val cursor = db.query(
+        // Start with FTS postings, then look up conversation metadata by primary key.
+        // Deduplicate within the same conversation before clipping to 50 results.
+        val query = SimpleSQLiteQuery(
             """
+            WITH matches AS (
+                SELECT MIN(message_fts.rowid) AS fts_rowid, conversation.title,
+                       conversation.update_at AS conversation_updated_at,
+                       message_fts.rank AS score
+                FROM message_fts
+                CROSS JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
+                WHERE message_fts.text MATCH ?
+                $assistantFilter
+                GROUP BY message_fts.conversation_id, message_fts.text
+            ),
+            top_matches AS (
+                SELECT fts_rowid, title, conversation_updated_at, score FROM matches
+                ORDER BY ${sort.orderBy}, fts_rowid
+                LIMIT 50
+            )
             SELECT message_fts.node_id, message_fts.message_id, message_fts.conversation_id,
-                   conversation.title, conversation.update_at,
+                   top_matches.title, top_matches.conversation_updated_at,
                    simple_snippet(message_fts, 0, '[', ']', '...', 30) AS snippet
-            FROM message_fts
-            JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
+            FROM top_matches
+            CROSS JOIN message_fts ON message_fts.rowid = top_matches.fts_rowid
             WHERE message_fts.text MATCH ?
-            $assistantFilter
-            ORDER BY ${sort.orderBy}
-            LIMIT 50
+            ORDER BY ${sort.orderBy}, fts_rowid
             """.trimIndent(),
-            arrayOf(matchQuery, *assistantIds.orEmpty().toTypedArray())
+            arrayOf(matchQuery, *assistantIds.orEmpty().toTypedArray(), matchQuery)
         )
-        Log.i(TAG, "search: $keyword")
-        cursor.use {
-            while (it.moveToNext()) {
-                results.add(
-                    MessageSearchResult(
-                        nodeId = it.getString(0),
-                        messageId = it.getString(1),
-                        conversationId = it.getString(2),
-                        title = it.getString(3),
-                        updateAt = Instant.ofEpochMilli(it.getLong(4)),
-                        snippet = it.getString(5),
-                    )
-                )
+        suspendCancellableCoroutine { continuation ->
+            val signal = CancellationSignal()
+            continuation.invokeOnCancellation { signal.cancel() }
+            try {
+                val results = db.query(query, signal).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) {
+                            add(
+                                MessageSearchResult(
+                                    nodeId = cursor.getString(0),
+                                    messageId = cursor.getString(1),
+                                    conversationId = cursor.getString(2),
+                                    title = cursor.getString(3),
+                                    updateAt = Instant.ofEpochMilli(cursor.getLong(4)),
+                                    snippet = cursor.getString(5),
+                                )
+                            )
+                        }
+                    }
+                }
+                continuation.resume(results)
+            } catch (e: Exception) {
+                if (continuation.isActive) continuation.resumeWithException(e)
             }
         }
-        results
     }
 
     // simple 扩展生成的查询，带拼音展开和前缀匹配
@@ -216,7 +245,7 @@ private fun nearQuery(text: String): String {
 
 private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
 
-private fun UIMessage.extractFtsText(): String =
+internal fun UIMessage.extractFtsText(): String =
     parts.filterIsInstance<UIMessagePart.Text>()
         .joinToString("\n") { it.text }
         .take(10_000)
