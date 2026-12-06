@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -439,7 +441,7 @@ fun ChatDrawerContent(
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -447,44 +449,63 @@ fun ChatDrawerContent(
             ) {
                 val openBot = { openHermesBot() }
                 Surface(
-                    onClick = openBot,
-                    enabled = !openingHermes,
                     shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(end = 12.dp),
+                        modifier = Modifier.fillMaxSize(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        UIAvatar(
-                            name = HERMES_BOT_NAME,
-                            value = hermesBot?.avatar ?: Avatar.Dummy,
-                            onClick = openBot,
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clickable(
+                                    enabled = !openingHermes,
+                                    onClick = openBot,
+                                )
+                                .padding(start = 10.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            UIAvatar(
+                                name = HERMES_BOT_NAME,
+                                value = hermesBot?.avatar ?: Avatar.Dummy,
+                                onClick = openBot,
+                            )
+                            Text(
+                                text = HERMES_BOT_NAME,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        DrawerAssistantSwitch(
+                            settings = settings,
+                            onSelectAssistant = { assistant ->
+                                val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
+                                scope.launch {
+                                    updateJob.join()
+                                    val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                                        Uuid.random()
+                                    } else {
+                                        repo.getConversationsOfAssistant(assistant.id)
+                                            .first()
+                                            .firstOrNull()
+                                            ?.id ?: Uuid.random()
+                                    }
+                                    navigateToChatPage(navController, id)
+                                }
+                            },
+                            modifier = Modifier.fillMaxHeight(),
                         )
-                        Text(HERMES_BOT_NAME, style = MaterialTheme.typography.labelLarge)
                     }
                 }
-
-                Spacer(Modifier.weight(1f))
-
-                DrawerAssistantSwitch(
-                    settings = settings,
-                    onSelectAssistant = { assistant ->
-                        val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
-                        scope.launch {
-                            updateJob.join()
-                            val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                                Uuid.random()
-                            } else {
-                                repo.getConversationsOfAssistant(assistant.id)
-                                    .first()
-                                    .firstOrNull()
-                                    ?.id ?: Uuid.random()
-                            }
-                            navigateToChatPage(navController, id)
-                        }
-                    },
-                )
 
                 DrawerAction(
                     icon = {
