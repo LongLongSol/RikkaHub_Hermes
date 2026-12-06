@@ -650,6 +650,10 @@ class HermesSessionHub(
             if (!notFound) throw e
         }
         registry.removeByConversationId(conversationId)
+        // 删掉的如果本身是侧问，索引里那条也跟着失效：不清掉的话右屏会留一条点不开的条目。
+        sideQuestions.byConversationId(conversationId.toString())?.let {
+            sideQuestions.remove(it.serverSessionId)
+        }
     }
 
     /**
