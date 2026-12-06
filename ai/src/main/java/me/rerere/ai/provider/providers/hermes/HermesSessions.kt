@@ -518,16 +518,43 @@ class HermesSessions(
     }
 
     /**
+     * 读会话当前的乐观锁栅栏值（`revision`、`execution_generation`）。
+     *
+     * `session.mutate` 对 `rename` / `branch` 等操作强制要求这两个字段
+     * （`persistence/sqlite/authority/_mutation.py`：缺任何一个直接 `invalid_params`），
+     * 而网关不替客户端补。值只能从服务端拿：`session.resume` 回包把它们放在顶层
+     * （有的版本嵌在 `handle` 里，两种都认）。
+     *
+     * 取不到时返回 null —— 调用方退回 0，让 [mutate] 的 `revision_conflict`/
+     * `stale_generation` 重试从服务端把真值带回来再打一次。
+     */
+    private suspend fun fenceOf(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        profile: String? = null,
+    ): Pair<Int, Int?>? {
+        val reply = runCatching {
+            wire.rpc("session.resume", buildJsonObject {
+                put("session_id", id)
+                put("omit_messages", true)
+                put("defer_history", true)
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+            })
+        }.getOrNull() ?: return null
+        return fenceValuesFrom(reply)
+    }
+
+    /**
      * 从 `parentId` 派生一个独立会话：服务端把**当前那一刻**的整条活跃转录复制进新会话，
      * 之后父子各写各的，互不影响 —— 这就是侧问要的「快照冻结」。返回新会话的存储 ID。
      *
-     * 两条路，按网关能力先后：
-     * 1. `session.branch_stored`（TUI/canonical 网关都提供的整会话分支）：服务端自己读父会话转录
-     *    并复制，客户端不过一段历史，也不需要栅栏值；
-     * 2. 老网关没有上面那个方法时，退回 canonical 的 `session.mutate operation=branch`：它要求
-     *    `expected_revision` / `expected_generation`（`persistence/sqlite/authority/_mutation.py`
-     *    对 branch 缺 generation 直接 `invalid_params`），先 `session.resume` 读栅栏值；读不到就
-     *    用 0 猜一次，让服务端把真值随冲突回执带回来重打（[mutate] 里已有的重试）。
+     * 只有一条路：canonical 的 `session.mutate operation=branch`。TUI 侧车的
+     * `session.branch` 和 `session.branch_stored` 都不在 canonical 白名单里
+     * （`tui_gateway/ws_legacy_fallback.py` 把 `session.*` 排除在 legacy 回退之外，
+     * 对线上网关实测 `session.branch_stored` 回 -32601 unknown method），不要再加回来。
+     *
+     * mutate 要求 `expected_revision` / `expected_generation`，先用 [fenceOf] 读；
+     * 读不到就用 0 猜一次，让服务端把真值随冲突回执带回来重打（[mutate] 里的重试）。
      */
     suspend fun branch(
         parentId: String,
@@ -535,64 +562,42 @@ class HermesSessions(
         profile: String? = null,
     ): String {
         val wire = socket.connect()
-        val stored = runCatching {
-            // 契约 `SessionBranchStoredParams` 只收 parent_session_id / source / cwd / idempotency_key，
-            // 标题不在里面（子会话标题由服务端谱系命名），所以拿回子会话后再单独改名。
-            wire.rpc("session.branch_stored", buildJsonObject {
-                put("parent_session_id", parentId)
-                put("source", "gui")
-                put("idempotency_key", newRequestId())
-                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-            })
-        }
-        stored.getOrNull()?.let { reply ->
-            val childId = reply.string("stored_session_id") ?: reply.string("session_id")
-            if (childId != null) {
-                runCatching { renameStored(childId, title, profile = profile) }
-                return childId
-            }
-        }
-        stored.exceptionOrNull()?.let { error ->
-            // 只有「网关没这个方法」才值得退到 mutate；真正的拒绝（没消息、主对话在跑、权限）直接抛。
-            val unknown = error is HermesRpcException &&
-                (error.code == -32601L || error.message.orEmpty().contains("unknown method"))
-            if (!unknown) throw error
-        }
-        val handle = wire.rpc("session.resume", buildJsonObject {
-            put("session_id", parentId)
-            put("omit_messages", true)
-            put("defer_history", true)
-            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-        })
-        // 栅栏值优先取 resume 回包里的 handle；已订阅的会话回包可能不带这两个键，
-        // 那就先用 0 猜一次，让 [mutate] 的 revision_conflict / stale_generation 重试从服务端
-        // 拿回真实值再打第二次 —— 栅栏值的权威始终在服务端。
-        val nested = handle["handle"] as? JsonObject ?: handle["session"] as? JsonObject
-        fun fence(key: String): Int? =
-            (handle[key] as? JsonPrimitive)?.intOrNull
-                ?: (nested?.get(key) as? JsonPrimitive)?.intOrNull
-        val revision = fence("revision") ?: 0
-        val generation = fence("execution_generation") ?: 0
+        val fence = fenceOf(wire, parentId, profile)
         val result = mutate(
             id = parentId,
             operation = "branch",
             payload = buildJsonObject { put("title", title) },
             profile = profile,
-            expectedRevision = revision,
-            expectedGeneration = generation,
+            expectedRevision = fence?.first ?: 0,
+            expectedGeneration = fence?.second ?: 0,
         )
-        return result.string("branched_session_id")
+        val childId = result.string("branched_session_id")
             ?: throw IOException("Hermes 响应缺少分支会话 ID")
+        // 子会话标题由服务端谱系命名，把客户端想要的标题补上去。补名失败不影响分支本身
+        // （本地索引仍有标题），但改名本身不再静默：renameStored 抛错说明栅栏值或权限有问题。
+        runCatching { renameStored(childId, title, profile = profile) }
+        return childId
     }
 
-    /** 改标题（canonical：`session.mutate operation=rename`）。 */
-    suspend fun renameStored(id: String, title: String, profile: String? = null): String =
-        mutate(
+    /**
+     * 改标题（canonical：`session.mutate operation=rename`）。
+     *
+     * `rename` 同样强制 `expected_revision` / `expected_generation`：不传时服务端回
+     * `invalid_params`（`data.fields=["expected_revision"]`），以前这里被 runCatching 吞掉，
+     * 只有本地标题生效，下一次会话同步又被服务端标题盖回去。现在先读栅栏值再改。
+     */
+    suspend fun renameStored(id: String, title: String, profile: String? = null): String {
+        val wire = socket.connect()
+        val fence = fenceOf(wire, id, profile)
+        return mutate(
             id = id,
             operation = "rename",
             payload = buildJsonObject { put("title", title) },
             profile = profile,
+            expectedRevision = fence?.first ?: 0,
+            expectedGeneration = fence?.second ?: 0,
         ).string("title") ?: title
+    }
 
     suspend fun delete(id: String, profile: String? = null) {
         val result = socket.connect().rpc("session.delete", buildJsonObject {
@@ -771,6 +776,19 @@ class HermesSessions(
         if (profile.isNullOrBlank()) "$connKey:active_session" else "$connKey:active_session:$profile"
 
     override fun close() = socket.close()
+}
+
+/**
+ * 从 `session.resume` 回包里取乐观锁栅栏值。值可能在顶层，也可能嵌在 `handle` / `session` 里
+ * （不同网关版本两种都出现过）；没有 `revision` 就当没读到，交给调用方退回 0 猜一次。
+ */
+internal fun fenceValuesFrom(reply: JsonObject): Pair<Int, Int?>? {
+    val nested = reply["handle"] as? JsonObject ?: reply["session"] as? JsonObject
+    fun value(key: String): Int? =
+        (reply[key] as? JsonPrimitive)?.intOrNull
+            ?: (nested?.get(key) as? JsonPrimitive)?.intOrNull
+    val revision = value("revision") ?: return null
+    return revision to value("execution_generation")
 }
 
 internal fun parseHermesMessagesPage(

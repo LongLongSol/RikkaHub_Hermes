@@ -619,7 +619,14 @@ class HermesSessionHub(
             .let { "新建侧问失败：$it" }
     }
 
-    /** 重命名侧问：服务端标题（canonical `session.mutate operation=rename`）+ 本地列表标题。 */
+    /**
+     * 重命名侧问：先改服务端标题（canonical `session.mutate operation=rename`，带栅栏值），
+     * 成功后才改本地索引与会话标题。
+     *
+     * 顺序不能反过来：会话同步会用服务端标题覆盖本地标题
+     * （`syncSessionsForAssistantInternal → upsertRemoteSummary`），服务端没改成的话，
+     * 本地改名下一次同步就被盖回去。服务端失败时直接抛给调用方显示，不静默吞掉。
+     */
     suspend fun renameSideQuestion(
         entry: HermesSideQuestion,
         target: HermesTarget,
@@ -627,12 +634,26 @@ class HermesSessionHub(
     ): HermesSideQuestion {
         val clean = title.trim()
         if (clean.isEmpty()) return entry
-        runCatching { sessionsFor(target.provider).renameStored(entry.serverSessionId, clean, profile = target.profileName) }
+        try {
+            sessionsFor(target.provider).renameStored(entry.serverSessionId, clean, profile = target.profileName)
+        } catch (e: HermesRpcException) {
+            throw IOException(renameRefusalMessage(e.reason, e.message), e)
+        }
         val updated = sideQuestions.rename(entry.serverSessionId, clean) ?: entry
         runCatching {
             Uuid.parse(entry.conversationId).let { conversationRepo.updateTitle(it, clean) }
         }
         return updated
+    }
+
+    private fun renameRefusalMessage(reason: String?, message: String?): String = when (reason) {
+        "not_found" -> "服务端找不到这条侧问会话，可能已经被删除"
+        "session_busy", "busy", "turn_running" -> "侧问正在运行，等这一轮结束再改名"
+        "permission_denied" -> "服务端不允许改这个会话的标题"
+        else -> listOfNotNull(reason?.takeIf { it.isNotBlank() }, message?.takeIf { it.isNotBlank() })
+            .joinToString("：")
+            .ifBlank { "未知原因" }
+            .let { "重命名失败：$it" }
     }
 
     /**

@@ -172,10 +172,10 @@ internal fun RightBrowserBtwSection(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = if (isHermes) {
-                            "点右上「新建侧问」冻结当前主对话，之后可以在里面连续追问；主对话再怎么变都不会流进来。"
-                        } else {
-                            "当前会话未连接 Hermes，切换至 Hermes 会话后即可开侧问。"
+                        text = when {
+                            isSideQuestion -> "这条会话本身就是主对话的侧问快照，这里没有可列的侧问。要平等成一条主对话，用列表里的「提升为主问」。"
+                            isHermes -> "点右上「新建侧问」冻结当前主对话，之后可以在里面连续追问；主对话再怎么变都不会流进来。"
+                            else -> "当前会话未连接 Hermes，切换至 Hermes 会话后即可开侧问。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
