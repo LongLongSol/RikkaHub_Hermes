@@ -307,21 +307,6 @@ class HermesSessions(
         )
     }
 
-    /**
-     * 读取服务端看板（`GET /api/plugins/kanban/board`，Hermes 的 kanban 是内置插件，路由前缀为 `/api/plugins/kanban/`）。
-     * 旧版服务端没有这个插件路由时抛 [HermesRestUnsupportedException]，调用方据此显示占位。
-     */
-    suspend fun kanbanBoard(profile: String? = null): HermesKanbanBoard {
-        val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
-        val url = baseUrl.newBuilder()
-            .addPathSegments("api/plugins/kanban/board")
-            .apply {
-                profile?.takeIf { it.isNotBlank() }?.let { addQueryParameter("profile", it) }
-            }
-            .build()
-        return parseHermesKanbanBoard(restGetJson(url.toString()))
-    }
-
     private suspend fun restGetJson(url: String): JsonObject = withContext(Dispatchers.IO) {
         val firstToken = tokenResolver.invoke(null)?.takeIf { it.isNotBlank() } ?: provider.apiKey
         try {

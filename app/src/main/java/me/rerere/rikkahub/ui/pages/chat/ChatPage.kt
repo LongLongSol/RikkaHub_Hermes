@@ -73,7 +73,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
@@ -332,7 +331,6 @@ private fun ChatPageContent(
     }
     val hermesError by vm.hermesError.collectAsStateWithLifecycle()
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
-    val hermesKanbanState by vm.hermesKanbanState.collectAsStateWithLifecycle()
     val runningSubagents = remember(conversation.messageNodes) {
         extractRunningSubagents(conversation)
     }
@@ -341,15 +339,6 @@ private fun ChatPageContent(
     val currentProvider = hermesTarget?.provider ?: currentChatModel?.findProvider(setting.providers)
     val isHermes = currentProvider is ProviderSetting.Hermes
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
-
-    // 看板是全局数据：进页面先拉一次，之后每 20 秒刷一次，离开页面自动停
-    LaunchedEffect(isHermes) {
-        if (!isHermes) return@LaunchedEffect
-        while (true) {
-            vm.refreshHermesKanban()
-            delay(20_000L)
-        }
-    }
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     var rightBrowserState by remember(conversation.id) { mutableStateOf(RightBrowserState()) }
@@ -487,7 +476,6 @@ private fun ChatPageContent(
                             todoState = hermesTodoState,
                             backgroundTasks = backgroundTasks,
                             runningSubagents = runningSubagents,
-                            kanban = hermesKanbanState,
                             expandedPanel = expandedStatusPanel,
                             onExpandedPanelChange = { expandedStatusPanel = it },
                             onRetryConnect = vm::retryHermesConnect,

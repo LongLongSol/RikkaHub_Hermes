@@ -49,7 +49,6 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesBtwEntry
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
-import me.rerere.rikkahub.data.hermes.HermesKanbanUiState
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
@@ -115,14 +114,6 @@ class ChatVM(
 
     val hermesTodoState: StateFlow<HermesTodoState?> =
         hermesSessionHub.observeTodoState(_conversationId)
-
-    /** 顶部状态条「看板任务」：服务端看板的未完成任务（与 todo_list 是两个数据源）。 */
-    val hermesKanbanState: StateFlow<HermesKanbanUiState> =
-        hermesSessionHub.observeKanbanState(_conversationId)
-
-    fun refreshHermesKanban() {
-        hermesSessionHub.refreshKanban(_conversationId)
-    }
 
     val hermesHistoryState: StateFlow<HermesHistoryState> =
         hermesSessionHub.observeHistoryState(_conversationId)
