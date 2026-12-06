@@ -1,11 +1,16 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.content.MediaType
@@ -13,39 +18,41 @@ import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.BasicAlertDialog
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,48 +71,51 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import me.rerere.ui.toast.ToastType
 import dev.chrisbanes.haze.HazeState
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.collectLatest
-import me.rerere.ai.provider.Model
-import me.rerere.ai.provider.ModelAbility
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.ComputerTerminal01
-import me.rerere.hugeicons.stroke.Zap
+import me.rerere.hugeicons.stroke.Mic01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
-import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionContext
-import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionItem
-import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionList
-import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionProvider
 import me.rerere.rikkahub.ui.components.ui.KeepScreenOn
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionRecordAudio
@@ -113,25 +124,22 @@ import me.rerere.rikkahub.ui.context.LocalASRState
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.ChatInputState
-import me.rerere.rikkahub.utils.SoundEffectPlayer
-import org.koin.compose.koinInject
 import me.rerere.rikkahub.ui.pages.chat.VoicePhase
 import me.rerere.rikkahub.ui.pages.chat.VoiceSessionState
-import kotlin.uuid.Uuid
+import me.rerere.rikkahub.utils.SoundEffectPlayer
+import me.rerere.ui.toast.ToastType
+import org.koin.compose.koinInject
 
 @Composable
 fun ChatInput(
     state: ChatInputState,
     loading: Boolean,
     settings: Settings,
-    // 会话视角下的助手和模型：会话开始后以会话上固定的配置为准
-    assistant: Assistant,
-    chatModel: Model?,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
-    completionProviders: List<ChatCompletionProvider> = emptyList(),
-    onUpdateAssistant: (Assistant) -> Unit,
-    onMoreClick: () -> Unit,
+    attachmentDrawerOpen: Boolean,
+    onAttachmentDrawerOpenChange: (Boolean) -> Unit,
+    attachmentDrawer: @Composable (dismiss: () -> Unit) -> Unit,
     onCancelClick: () -> Unit,
     onSendClick: () -> Unit,
     onLongSendClick: () -> Unit,
@@ -140,9 +148,8 @@ fun ChatInput(
     onBeginEditQueuedMessage: (Uuid) -> QueuedMessage? = { null },
     onFinishEditQueuedMessage: (Uuid, List<UIMessagePart>?) -> Unit = { _, _ -> },
     onResumeMessageQueue: () -> Unit = {},
-    runningBackgroundTasks: Int = 0,
-    onShowBackgroundTasks: () -> Unit = {},
     onStartVoiceMode: (() -> Unit)? = null,
+    allowKeyboardRestore: Boolean = true,
     voiceState: VoiceSessionState = VoiceSessionState(),
     onStopVoiceMode: () -> Unit = {},
     hermesDictationEnabled: Boolean = false,
@@ -156,23 +163,102 @@ fun ChatInput(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
-    val themeShape = MaterialTheme.shapes.largeIncreased
-    val containerShape = RoundedCornerShape(
-        topStart = themeShape.topStart,
-        topEnd = themeShape.topEnd,
-        bottomEnd = themeShape.bottomEnd,
-        bottomStart = themeShape.bottomStart,
-    )
-    fun sendMessage() {
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeTarget = WindowInsets.imeAnimationTarget
+    val navigationBars = WindowInsets.navigationBars
+    val focusRequester = remember { FocusRequester() }
+    var keyboardHeight by remember { mutableIntStateOf(0) }
+    var drawerHeight by remember { mutableIntStateOf(0) }
+    var drawerPlaced by remember { mutableStateOf(false) }
+    var restoreKeyboard by remember { mutableStateOf(false) }
+
+    LaunchedEffect(imeInsets, imeTarget, navigationBars, density) {
+        snapshotFlow {
+            val ime = imeInsets.getBottom(density)
+            val target = imeTarget.getBottom(density)
+            val nav = navigationBars.getBottom(density)
+            ime.takeIf { ime > nav && ime == target } ?: 0
+        }.collect { height ->
+            if (height > 0) keyboardHeight = height
+        }
+    }
+
+    fun toggleDrawer() {
+        if (attachmentDrawerOpen) {
+            onAttachmentDrawerOpenChange(false)
+        } else {
+            val ime = imeInsets.getBottom(density)
+            val nav = navigationBars.getBottom(density)
+            val target = imeTarget.getBottom(density)
+            val keyboardVisible = ime > nav || target > nav
+            restoreKeyboard = restoreKeyboard || keyboardVisible
+            drawerHeight = if (keyboardVisible) {
+                if (target > nav) keyboardHeight = target
+                maxOf(ime, target, drawerHeight)
+            } else {
+                drawerHeight.takeIf { it > 0 } ?: keyboardHeight.takeIf { it > nav }
+                    ?: with(density) { 280.dp.roundToPx() }
+            }
+            drawerPlaced = false
+            onAttachmentDrawerOpenChange(true)
+        }
+    }
+
+    fun dismissDrawerWithoutKeyboard() {
+        restoreKeyboard = false
+        drawerHeight = 0
+        if (attachmentDrawerOpen) onAttachmentDrawerOpenChange(false)
+    }
+
+    BackHandler(enabled = attachmentDrawerOpen) {
+        onAttachmentDrawerOpenChange(false)
+    }
+
+    LaunchedEffect(attachmentDrawerOpen, drawerPlaced) {
+        if (attachmentDrawerOpen && drawerPlaced) {
+            // 等底部占位完成布局，再让系统开始隐藏键盘。
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
+
+    LaunchedEffect(attachmentDrawerOpen, allowKeyboardRestore, drawerHeight) {
+        if (attachmentDrawerOpen || drawerHeight == 0) return@LaunchedEffect
+        if (restoreKeyboard && allowKeyboardRestore && keyboardController != null) {
+            focusRequester.requestFocus()
+            keyboardController.show()
+            // 系统键盘接管同一块空间。硬件键盘等场景没有软键盘回调。
+            withTimeoutOrNull(1_000L) {
+                snapshotFlow {
+                    val ime = imeInsets.getBottom(density)
+                    ime > navigationBars.getBottom(density) && ime == imeTarget.getBottom(density)
+                }.first { it }
+            }
+        }
+        drawerHeight = 0
+        restoreKeyboard = false
+    }
+
+    val bottomInsets = imeInsets.union(navigationBars)
+        .union(WindowInsets(bottom = drawerHeight))
+        .only(WindowInsetsSides.Bottom)
+
+    val containerShape = MaterialTheme.shapes.largeIncreased
+    fun finishInput() {
+        dismissDrawerWithoutKeyboard()
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        if (loading && state.isEmpty()) onCancelClick() else onSendClick()
+    }
+
+    fun sendMessage() {
+        finishInput()
+        if (loading && (state.isEmpty() || sendBlocked)) onCancelClick() else onSendClick()
     }
 
     fun sendMessageWithoutAnswer() {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        if (loading && state.isEmpty()) onCancelClick() else onLongSendClick()
+        finishInput()
+        if (loading && (state.isEmpty() || sendBlocked)) onCancelClick() else onLongSendClick()
     }
 
     val asr = LocalASRState.current
@@ -208,169 +294,195 @@ fun ChatInput(
 
     // 底部渐变遮罩：从输入区顶部一直过渡到屏幕底部（键盘弹出时到键盘上沿），避免消息透到系统导航栏
     val scrimColor = MaterialTheme.colorScheme.background
-    val imeInsets = WindowInsets.ime
     Surface(
         color = Color.Transparent,
-        modifier = Modifier.drawWithCache {
+        modifier = modifier.drawWithCache {
             val brush = Brush.verticalGradient(
                 colors = listOf(scrimColor.copy(alpha = 0f), scrimColor),
                 startY = 0f,
-                endY = (size.height - imeInsets.getBottom(this)).coerceAtLeast(1f),
+                endY = (size.height - bottomInsets.getBottom(this)).coerceAtLeast(1f),
             )
             onDrawBehind { drawRect(brush) }
         },
     ) {
-        Column(
-            modifier = modifier
-                .imePadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 6.dp)
-                .padding(bottom = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            MessageQueuePanel(
-                state = messageQueue,
-                onRemove = onRemoveQueuedMessage,
-                onBeginEdit = onBeginEditQueuedMessage,
-                onFinishEdit = onFinishEditQueuedMessage,
-                onResume = onResumeMessageQueue,
-            )
-            aboveInput()
-            Surface(
+        Box(Modifier.fillMaxWidth()) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(containerShape)
-                    .chatInputHaze(
-                        hazeState = hazeState,
-                        displaySetting = settings.displaySetting,
-                        containerColor = containerColor,
-                        shape = containerShape,
-                    ),
-                shape = containerShape,
-                tonalElevation = 0.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                color = if (settings.displaySetting.enableBlurEffect) Color.Transparent else containerColor,
+                    .windowInsetsPadding(bottomInsets)
+                    .padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                MessageQueuePanel(
+                    state = messageQueue,
+                    onRemove = onRemoveQueuedMessage,
+                    onBeginEdit = onBeginEditQueuedMessage,
+                    onFinishEdit = onFinishEditQueuedMessage,
+                    onResume = onResumeMessageQueue,
+                )
+                aboveInput()
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(containerShape)
+                        .chatInputHaze(
+                            hazeState = hazeState,
+                            displaySetting = settings.displaySetting,
+                            containerColor = containerColor,
+                            shape = containerShape,
+                        ),
+                    shape = containerShape,
+                    tonalElevation = 0.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                    color = if (settings.displaySetting.enableBlurEffect) Color.Transparent else containerColor,
                 ) {
-                    if (voiceState.phase != VoicePhase.Off) {
-                        VoiceModeRow(
-                            state = voiceState,
-                            onStop = onStopVoiceMode,
-                            onRetry = { onStartVoiceMode?.invoke() },
-                        )
-                        androidx.compose.material3.HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        )
-                    }
-                    if (state.messageContent.isNotEmpty()) {
-                        MediaFileInputRow(state = state)
-                    }
-
-                    TextInputRow(
-                        state = state,
-                        assistant = assistant,
-                        completionProviders = completionProviders,
-                        onSendMessage = { sendMessage() },
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    Column(
+                        modifier = Modifier.padding(horizontal = 3.dp, vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            ActionIconButton(onClick = onMoreClick) {
-                                Icon(
-                                    imageVector = HugeIcons.Add01,
-                                    contentDescription = stringResource(R.string.more_options),
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
+                        if (voiceState.phase != VoicePhase.Off) {
+                            VoiceModeRow(
+                                state = voiceState,
+                                onStop = onStopVoiceMode,
+                                onRetry = { onStartVoiceMode?.invoke() },
+                            )
+                            androidx.compose.material3.HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                            )
+                        }
+                        if (state.messageContent.isNotEmpty()) {
+                            MediaFileInputRow(state = state)
+                        }
 
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                // Reasoning
-                                if (chatModel?.abilities?.contains(ModelAbility.REASONING) == true) {
-                                    ReasoningButton(
-                                        reasoningLevel = assistant.reasoningLevel,
-                                        onUpdateReasoningLevel = {
-                                            onUpdateAssistant(assistant.copy(reasoningLevel = it))
-                                        },
-                                        onlyIcon = true,
+                        EditMessageRow(state)
+
+                        ComposerField(
+                            state = state,
+                            modifier = Modifier
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { focus ->
+                                    if (focus.isFocused && attachmentDrawerOpen) {
+                                        restoreKeyboard = true
+                                        onAttachmentDrawerOpenChange(false)
+                                    }
+                                },
+                            onSendMessage = { if (!sendBlocked) sendMessage() },
+                            leading = {
+                                IconToggleButton(
+                                    checked = attachmentDrawerOpen,
+                                    onCheckedChange = { toggleDrawer() },
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.Add01,
+                                        contentDescription = stringResource(R.string.more_options),
+                                        modifier = Modifier.size(22.dp),
                                     )
                                 }
-                            }
-
-                            if (runningBackgroundTasks > 0) {
-                                BackgroundTasksButton(
-                                    running = runningBackgroundTasks,
-                                    onClick = onShowBackgroundTasks,
-                                )
-                            }
-                        }
-
-                        if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
-                            AsrButton(
-                                state = asrState,
-                                onClick = {
-                                    when (asrState.status) {
-                                        ASRStatus.Listening -> asr.stop()
-                                        ASRStatus.Idle, ASRStatus.Error -> {
-                                            if (!asrPermission.allRequiredPermissionsGranted) {
-                                                asrPermission.requestPermissions()
-                                            } else {
-                                                asrBaseText = state.textContent.text.toString()
-                                                asr.start { transcript ->
-                                                    val spacer =
-                                                        if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
-                                                    state.setMessageText(asrBaseText + spacer + transcript)
+                            },
+                            trailing = {
+                                if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
+                                    AsrButton(
+                                        state = asrState,
+                                        onClick = {
+                                            when (asrState.status) {
+                                                ASRStatus.Listening -> asr.stop()
+                                                ASRStatus.Idle, ASRStatus.Error -> {
+                                                    if (!asrPermission.allRequiredPermissionsGranted) {
+                                                        asrPermission.requestPermissions()
+                                                    } else {
+                                                        asrBaseText = state.textContent.text.toString()
+                                                        asr.start { transcript ->
+                                                            val spacer =
+                                                                if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
+                                                            state.setMessageText(asrBaseText + spacer + transcript)
+                                                        }
+                                                    }
                                                 }
+
+                                                ASRStatus.Connecting, ASRStatus.Stopping -> {}
                                             }
                                         }
-
-                                        ASRStatus.Connecting, ASRStatus.Stopping -> {}
+                                    )
+                                } else if (hermesDictationEnabled && !voiceState.isActive) {
+                                    HermesDictation(
+                                        enabled = !sendBlocked,
+                                        onStatus = onHermesDictationStatus,
+                                        onTranscript = { transcript ->
+                                            val existing = state.textContent.text.toString()
+                                            val spacer = if (existing.isBlank() || transcript.isBlank()) "" else " "
+                                            state.setMessageText(existing + spacer + transcript)
+                                        },
+                                    )
+                                } else {
+                                    IconButton(onClick = {}, enabled = false) {
+                                        Icon(HugeIcons.Mic01, stringResource(R.string.asr_button_content_description))
                                     }
                                 }
-                            )
-                        } else if (hermesDictationEnabled && !voiceState.isActive) {
-                            HermesDictation(
-                                enabled = !sendBlocked,
-                                onStatus = onHermesDictationStatus,
-                                onTranscript = { transcript ->
-                                    val existing = state.textContent.text.toString()
-                                    val spacer = if (existing.isBlank() || transcript.isBlank()) "" else " "
-                                    state.setMessageText(existing + spacer + transcript)
-                                },
-                            )
-                        }
 
-                        // 录音中熄屏会截断语音输入；两种情况共用一个，各放一个的话先结束的那个会清掉亮屏标记
+                                AnimatedVisibility(
+                                    visible = !asrState.isRecording,
+                                    enter = fadeIn() + scaleIn(),
+                                    exit = fadeOut() + scaleOut(),
+                                ) {
+                                    SendButton(
+                                        loading = loading,
+                                        empty = state.isEmpty(),
+                                        blocked = sendBlocked,
+                                        onClick = { sendMessage() },
+                                        onLongClick = { sendMessageWithoutAnswer() },
+                                        onVoiceClick = onStartVoiceMode?.takeIf {
+                                            voiceState.phase == VoicePhase.Off
+                                        }?.let { startVoice ->
+                                            {
+                                                finishInput()
+                                                startVoice()
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        )
+
                         if (loading || asrState.isRecording) {
                             KeepScreenOn()
                         }
+                    }
+                }
+            }
 
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .windowInsetsBottomHeight(bottomInsets)
+                    .clipToBounds(),
+            ) {
+                if (attachmentDrawerOpen) {
+                    val reveal = remember { MutableTransitionState(false).apply { targetState = true } }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .onGloballyPositioned { drawerPlaced = true },
+                    ) {
                         AnimatedVisibility(
-                            visible = !asrState.isRecording,
-                            enter = fadeIn() + scaleIn(),
-                            exit = fadeOut() + scaleOut(),
+                            visibleState = reveal,
+                            enter = expandVertically(expandFrom = Alignment.Top),
                         ) {
-                            SendButton(
-                                loading = loading,
-                                empty = state.isEmpty() || sendBlocked,
-                                onClick = { sendMessage() },
-                                onLongClick = { sendMessageWithoutAnswer() },
-                            )
+                            Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .navigationBarsPadding()
+                                        .pointerInput(onAttachmentDrawerOpenChange) {
+                                            detectTapGestures { onAttachmentDrawerOpenChange(false) }
+                                        }
+                                        .padding(top = 8.dp),
+                                ) {
+                                    attachmentDrawer(::dismissDrawerWithoutKeyboard)
+                                }
+                            }
                         }
                     }
                 }
@@ -383,407 +495,227 @@ fun ChatInput(
 private fun SendButton(
     loading: Boolean,
     empty: Boolean,
+    blocked: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    modifier: Modifier = Modifier,
+    onVoiceClick: (() -> Unit)?,
 ) {
-    val showStop = loading && empty
+    val showStop = loading && (empty || blocked)
+    val showVoice = empty && !showStop
+    val enabled = showStop || (!blocked && (!showVoice || onVoiceClick != null))
     val containerColor = when {
         showStop -> MaterialTheme.colorScheme.errorContainer
-        empty -> MaterialTheme.colorScheme.surfaceContainerHigh
-        else -> MaterialTheme.colorScheme.primary
+        enabled -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val contentColor = when {
         showStop -> MaterialTheme.colorScheme.onErrorContainer
-        empty -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-        else -> MaterialTheme.colorScheme.onPrimary
+        enabled -> MaterialTheme.colorScheme.onPrimary
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
     }
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(38.dp)
-            .testTag("chat_send_button")
-            .clip(CircleShape)
-            .combinedClickable(
-                enabled = showStop || !empty,
-                onClick = onClick,
-                onLongClick = onLongClick,
-            )
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            shape = CircleShape,
-            color = containerColor,
-            content = {},
-        )
-        Icon(
-            imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-            contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
-            tint = contentColor,
-            modifier = Modifier.size(22.dp)
-        )
-    }
-}
-
-@Composable
-private fun BackgroundTasksButton(
-    running: Int,
-    onClick: () -> Unit,
-) {
-    BadgedBox(
-        modifier = Modifier.padding(horizontal = 2.dp),
-        badge = {
-            Badge(
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            ) { Text(running.toString()) }
-        },
-    ) {
-        ActionIconButton(onClick = onClick) {
-            Icon(
-                imageVector = HugeIcons.ComputerTerminal01,
-                contentDescription = stringResource(R.string.background_tasks_running, running),
-                modifier = Modifier.size(22.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ActionIconButton(
-    onClick: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        modifier = Modifier.size(38.dp),
-        shape = CircleShape,
-        tonalElevation = 0.dp,
-        color = Color.Transparent,
-    ) {
+    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
         Box(
-            modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(38.dp)
+                .testTag("chat_send_button")
+                .clip(CircleShape)
+                .background(containerColor)
+                .combinedClickable(
+                    enabled = enabled,
+                    onClick = { if (showVoice) onVoiceClick?.invoke() else onClick() },
+                    onLongClick = onLongClick.takeIf { !showVoice },
+                ),
         ) {
-            content()
+            if (showVoice) {
+                val label = stringResource(R.string.chat_page_voice_title)
+                Canvas(Modifier.size(22.dp).semantics { contentDescription = label }) {
+                    val heights = listOf(0.25f, 0.55f, 0.85f, 0.55f, 0.25f)
+                    heights.forEachIndexed { index, fraction ->
+                        val x = size.width * (index + 1) / (heights.size + 1)
+                        val half = size.height * fraction / 2
+                        drawLine(
+                            color = contentColor,
+                            start = Offset(x, center.y - half),
+                            end = Offset(x, center.y + half),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+            } else {
+                Icon(
+                    imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
+                    contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
+                    tint = contentColor,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun TextInputRow(
+private fun EditMessageRow(state: ChatInputState) {
+    var isEditingReasoning by remember { mutableStateOf(false) }
+    if (state.isEditing()) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = stringResource(R.string.editing))
+                Spacer(Modifier.weight(1f))
+                if (state.editingReasoning != null) {
+                    TextButton(onClick = { isEditingReasoning = true }) {
+                        Text(stringResource(R.string.chat_input_edit_reasoning))
+                    }
+                }
+                Icon(
+                    imageVector = HugeIcons.Cancel01,
+                    contentDescription = stringResource(R.string.cancel_edit),
+                    modifier = Modifier.clickable { state.clearInput() }
+                )
+            }
+        }
+    }
+
+    val reasoningState = state.editingReasoning
+    if (isEditingReasoning && reasoningState != null) {
+        ReasoningEditor(textState = reasoningState) { isEditingReasoning = false }
+    }
+}
+
+@Composable
+private fun ComposerField(
     state: ChatInputState,
-    assistant: Assistant,
-    completionProviders: List<ChatCompletionProvider>,
+    modifier: Modifier,
     onSendMessage: () -> Unit,
+    leading: @Composable () -> Unit,
+    trailing: @Composable RowScope.() -> Unit,
 ) {
     val settings = LocalSettings.current
     val filesManager: FilesManager = koinInject()
-    val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
-        settings.getQuickMessagesOfAssistant(assistant)
-    }
-
-    var isEditingReasoning by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+    val receiveContentListener = remember(
+        settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
     ) {
-        if (state.isEditing()) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(text = stringResource(R.string.editing))
-                    Spacer(Modifier.weight(1f))
-                    if (state.editingReasoning != null) {
-                        TextButton(onClick = { isEditingReasoning = true }) {
-                            Text(stringResource(R.string.chat_input_edit_reasoning))
-                        }
-                    }
-                    Icon(
-                        imageVector = HugeIcons.Cancel01,
-                        contentDescription = stringResource(R.string.cancel_edit),
-                        modifier = Modifier.clickable { state.clearInput() }
-                    )
-                }
-            }
-        }
-
-        var isFocused by remember { mutableStateOf(false) }
-        var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
-        val receiveContentListener = remember(
-            settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
-        ) {
-            ReceiveContentListener { transferableContent ->
-                when {
-                    transferableContent.hasMediaType(MediaType.Image) -> {
-                        transferableContent.consume { item ->
-                            val uri = item.uri
-                            if (uri != null) {
-                                state.addImages(
-                                    filesManager.createChatFilesByContents(
-                                        listOf(uri)
-                                    )
+        ReceiveContentListener { transferableContent ->
+            when {
+                transferableContent.hasMediaType(MediaType.Image) -> {
+                    transferableContent.consume { item ->
+                        val uri = item.uri
+                        if (uri != null) {
+                            state.addImages(
+                                filesManager.createChatFilesByContents(
+                                    listOf(uri)
                                 )
-                            }
-                            uri != null
-                        }
-                    }
-
-                    settings.displaySetting.pasteLongTextAsFile && transferableContent.hasMediaType(MediaType.Text) -> {
-                        transferableContent.consume { item ->
-                            val text = item.text?.toString()
-                            if (text != null && text.length > settings.displaySetting.pasteLongTextThreshold) {
-                                val document = filesManager.createChatTextFile(text)
-                                state.addFiles(listOf(document))
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    }
-
-                    else -> transferableContent
-                }
-            }
-        }
-
-        LaunchedEffect(completionProviders, isFocused) {
-            if (!isFocused || completionProviders.isEmpty()) {
-                completionList = null
-                return@LaunchedEffect
-            }
-
-            snapshotFlow {
-                ChatCompletionContext(
-                    text = state.textContent.text.toString(),
-                    selection = state.textContent.selection,
-                )
-            }.collectLatest { context ->
-                val lists = completionProviders.mapNotNull { provider ->
-                    try {
-                        provider.complete(context)
-                            ?.takeIf { it.items.isNotEmpty() }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
-                val primary = lists.firstOrNull()
-                completionList = primary?.let { list ->
-                    val mergedItems = lists
-                        .filter { it.replacementRange == list.replacementRange }
-                        .flatMap { it.items }
-                        .distinctBy { it.label to it.insertText }
-                        .sortedWith(
-                            compareByDescending<ChatCompletionItem> { it.sortScore }
-                                .thenBy { it.label.length }
-                                .thenBy { it.label.lowercase() }
-                        )
-                        .take(8)
-                    list.copy(items = mergedItems)
-                }
-            }
-        }
-
-        completionList?.takeIf { it.items.isNotEmpty() }?.let { list ->
-            CompletionPopup(
-                completionList = list,
-                onItemClick = { item ->
-                    state.applyCompletion(list.replacementRange, item)
-                    completionList = null
-                },
-            )
-        }
-
-        TextField(
-            state = state.textContent,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("chat_input")
-                .contentReceiver(receiveContentListener)
-                .onFocusChanged {
-                    isFocused = it.isFocused
-                },
-            shape = MaterialTheme.shapes.largeIncreased,
-            placeholder = {
-                Text(stringResource(R.string.chat_input_placeholder))
-            },
-            lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 2, maxHeightInLines = 2),
-            // 文字贴边：默认内边距 16dp 太松，两行输入框里一半是空白
-            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Sentences,
-                imeAction = if (settings.displaySetting.sendOnEnter) ImeAction.Send else ImeAction.Default
-            ),
-            onKeyboardAction = {
-                if (settings.displaySetting.sendOnEnter && !state.isEmpty()) {
-                    onSendMessage()
-                }
-            },
-            colors = TextFieldDefaults.colors().copy(
-                unfocusedIndicatorColor = Color.Transparent,
-                focusedIndicatorColor = Color.Transparent,
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-            ),
-            leadingIcon = if (quickMessages.isNotEmpty()) {
-                {
-                    QuickMessageButton(quickMessages = quickMessages, state = state)
-                }
-            } else null,
-        )
-        val reasoningState = state.editingReasoning
-        if (isEditingReasoning && reasoningState != null) {
-            ReasoningEditor(textState = reasoningState) {
-                isEditingReasoning = false
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompletionPopup(
-    completionList: ChatCompletionList,
-    onItemClick: (ChatCompletionItem) -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 280.dp),
-        shape = RoundedCornerShape(18.dp),
-        tonalElevation = 2.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-        ) {
-            items(
-                items = completionList.items,
-                key = { item -> "${item.label}:${item.insertText}" },
-            ) { item ->
-                Surface(
-                    onClick = { onItemClick(item) },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = Color.Transparent,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        item.icon?.let { icon ->
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
                             )
                         }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
+                        uri != null
+                    }
+                }
+
+                settings.displaySetting.pasteLongTextAsFile && transferableContent.hasMediaType(MediaType.Text) -> {
+                    transferableContent.consume { item ->
+                        val text = item.text?.toString()
+                        if (text != null && text.length > settings.displaySetting.pasteLongTextThreshold) {
+                            val document = filesManager.createChatTextFile(text)
+                            state.addFiles(listOf(document))
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+
+                else -> transferableContent
+            }
+        }
+    }
+
+    val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+    val textMeasurer = rememberTextMeasurer()
+    val horizontalPadding = 6.dp
+    Layout(
+        modifier = Modifier.fillMaxWidth(),
+        content = {
+            Box { leading() }
+            Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
+            BasicTextField(
+                state = state.textContent,
+                modifier = modifier
+                    .fillMaxWidth()
+                    .testTag("chat_input")
+                    .contentReceiver(receiveContentListener),
+                textStyle = textStyle,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 10),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = if (settings.displaySetting.sendOnEnter) ImeAction.Send else ImeAction.Default,
+                ),
+                onKeyboardAction = {
+                    if (settings.displaySetting.sendOnEnter && !state.isEmpty()) onSendMessage()
+                },
+                decorator = { innerTextField ->
+                    Box(
+                        modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (state.textContent.text.isEmpty()) {
                             Text(
-                                text = item.label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
+                                text = stringResource(R.string.chat_input_placeholder),
+                                style = textStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            item.detail?.let { detail ->
-                                Text(
-                                    text = detail,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                         }
+                        innerTextField()
                     }
-                }
-            }
-        }
-    }
-}
-
-private fun ChatInputState.applyCompletion(
-    replacementRange: TextRange,
-    item: ChatCompletionItem,
-) {
-    val textLength = textContent.text.length
-    val start = replacementRange.min.coerceIn(0, textLength)
-    val end = replacementRange.max.coerceIn(start, textLength)
-    textContent.edit {
-        replace(start, end, item.insertText)
-        selection = TextRange(start + item.insertText.length)
-    }
-}
-
-@Composable
-private fun QuickMessageButton(
-    quickMessages: List<QuickMessage>,
-    state: ChatInputState,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val hapticFeedback = LocalHapticFeedback.current
-    IconButton(
-        onClick = {
-            expanded = !expanded
-        }) {
-        Icon(HugeIcons.Zap, null)
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .widthIn(min = 200.dp, max = 360.dp)
-        ) {
-            quickMessages.forEach { quickMessage ->
-                // 短按追加到输入框末尾，长按替换输入框内容
-                Surface(
-                    color = Color.Transparent,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .combinedClickable(
-                            onClick = {
-                                state.appendText(quickMessage.content)
-                                expanded = false
-                            },
-                            onLongClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                state.setMessageText(quickMessage.content)
-                                expanded = false
-                            },
-                        ),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp)
-                    ) {
-                        Text(
-                            text = quickMessage.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = quickMessage.content,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
+                },
+            )
+        },
+    ) { measurables, constraints ->
+        val width = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val left = measurables[0].measure(loose)
+        val right = measurables[1].measure(loose.copy(maxWidth = width - left.width))
+        val inlineWidth = width - left.width - right.width
+        val text = state.textContent.text.toString()
+        // 始终按单行位置测量，避免切到全宽后又因文字放得下而切回来。
+        val multiline = text.isNotEmpty() && textMeasurer.measure(
+            text = text,
+            style = textStyle,
+            maxLines = 1,
+            constraints = Constraints(maxWidth = (inlineWidth - 2 * horizontalPadding.roundToPx()).coerceAtLeast(0)),
+        ).hasVisualOverflow
+        val toolbarHeight = maxOf(left.height, right.height)
+        val input = measurables[2].measure(
+            loose.copy(
+                maxWidth = if (multiline) width else inlineWidth,
+                maxHeight = if (multiline && loose.hasBoundedHeight) {
+                    (loose.maxHeight - toolbarHeight).coerceAtLeast(0)
+                } else {
+                    loose.maxHeight
+                },
+            )
+        )
+        val toolbarTop = if (multiline) input.height else 0
+        val height = if (multiline) input.height + toolbarHeight else maxOf(input.height, toolbarHeight)
+        val controlsCenter = toolbarTop + (height - toolbarTop) / 2
+        layout(width, height) {
+            left.placeRelative(0, controlsCenter - left.height / 2)
+            right.placeRelative(width - right.width, controlsCenter - right.height / 2)
+            input.placeRelative(
+                x = if (multiline) 0 else left.width,
+                y = if (multiline) 0 else controlsCenter - input.height / 2,
+            )
         }
     }
 }

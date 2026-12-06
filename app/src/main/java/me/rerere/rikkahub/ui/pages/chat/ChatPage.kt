@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,19 +28,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.currentWindowDpSize
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -98,7 +97,6 @@ import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
 import me.rerere.rikkahub.data.hermes.importHermesAttachment
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.SessionActivity
@@ -114,7 +112,6 @@ import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
-import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -305,7 +302,6 @@ private fun ChatPageContent(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val filesManager: FilesManager = koinInject()
-    val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
     val hermesTarget by vm.hermesTarget.collectAsStateWithLifecycle()
     val hermesConnectionState by vm.hermesConnectionState.collectAsStateWithLifecycle()
@@ -350,8 +346,10 @@ private fun ChatPageContent(
     val showCenterScreen by remember { derivedStateOf { previewProgress.value < 1f } }
     val focusManager = LocalFocusManager.current
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
+    var attachmentDrawerOpen by remember(conversation.id) { mutableStateOf(false) }
     LaunchedEffect(previewMode) {
         if (previewMode) {
+            attachmentDrawerOpen = false
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
         }
@@ -359,7 +357,6 @@ private fun ChatPageContent(
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
-    var showFilesSheet by remember { mutableStateOf(false) }
     var showBackgroundTasksSheet by remember { mutableStateOf(false) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var importingAttachments by remember { mutableStateOf(false) }
@@ -369,7 +366,7 @@ private fun ChatPageContent(
         setting = setting,
         onAttachmentAdded = {
             attachmentError = null
-            showFilesSheet = false
+            attachmentDrawerOpen = false
         },
         importAttachment = if (isHermes) {
             { uri, image -> importHermesAttachment(context, filesManager, uri, image) }
@@ -379,18 +376,6 @@ private fun ChatPageContent(
         onAttachmentError = { err -> attachmentError = err.hermesAttachmentMessage() },
         onImporting = { importingAttachments = it },
     )
-
-    val completionProviders = remember(assistant.workspaceId, conversation.workspaceCwd, workspaceRepository) {
-        assistant.workspaceId?.let { workspaceId ->
-            listOf(
-                WorkspaceCompletionProvider(
-                    workspaceId = workspaceId.toString(),
-                    repository = workspaceRepository,
-                    currentCwd = conversation.workspaceCwd,
-                )
-            )
-        }.orEmpty()
-    }
 
     // 列表滚到标题栏下面时才显示胶囊背景，空页面或在顶部时按钮直接浮在背景上
     val chatScrollAnchor = remember(setting.displaySetting.chatScrollMode) {
@@ -488,7 +473,25 @@ private fun ChatPageContent(
             bottomBar = {
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
+                val canStartVoiceMode = setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true
                 ChatInput(
+                    attachmentDrawerOpen = attachmentDrawerOpen,
+                    onAttachmentDrawerOpenChange = { attachmentDrawerOpen = it },
+                    allowKeyboardRestore = !previewMode,
+                    attachmentDrawer = { dismiss ->
+                        ChatFilesDrawer(
+                            inputState = inputState,
+                            conversation = conversation,
+                            assistant = assistant,
+                            chatModel = currentChatModel,
+                            vm = vm,
+                            attachmentPickerActions = attachmentPickerActions,
+                            onStartVoiceMode = onStartVoiceMode.takeIf {
+                                canStartVoiceMode && voiceState.phase == VoicePhase.Off
+                            },
+                            onDismiss = dismiss,
+                        )
+                    },
                     aboveInput = {
                         if (isHermes) {
                             val hermesProvider = currentProvider
@@ -558,14 +561,9 @@ private fun ChatPageContent(
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
                     onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                     onResumeMessageQueue = vm::resumeMessageQueue,
-                    runningBackgroundTasks = 0,
-                    onShowBackgroundTasks = { showBackgroundTasksSheet = true },
                     loading = loadingJob != null,
                     settings = setting,
-                    assistant = assistant,
-                    chatModel = currentChatModel,
                     hazeState = hazeState,
-                    completionProviders = completionProviders,
                     onCancelClick = {
                         vm.stopGeneration()
                     },
@@ -597,15 +595,18 @@ private fun ChatPageContent(
                         }
                         inputState.clearInput()
                     },
-                    onUpdateAssistant = vm::updateAssistant,
-                    onMoreClick = {
-                        showFilesSheet = true
-                    },
                 )
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize()) {
+            val dismissDrawerOnTap = if (attachmentDrawerOpen) {
+                Modifier.pointerInput(Unit) {
+                    detectTapGestures { attachmentDrawerOpen = false }
+                }
+            } else {
+                Modifier
+            }
+            Box(modifier = Modifier.fillMaxSize().then(dismissDrawerOnTap)) {
                 ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
@@ -643,10 +644,6 @@ private fun ChatPageContent(
                 },
                 onUpdateMessage = { newNode ->
                     vm.selectMessageNode(newNode.id, newNode.selectIndex)
-                },
-                onClickSuggestion = { suggestion ->
-                    inputState.exitEditing()
-                    inputState.setMessageText(suggestion)
                 },
                 onTranslate = { message, locale ->
                     vm.translateMessage(message, locale)
@@ -740,93 +737,56 @@ private fun ChatPageContent(
                 onDismiss = { showBackgroundTasksSheet = false },
             )
         }
-
-        if (showFilesSheet) {
-            ChatFilesPickerSheet(
-                inputState = inputState,
-                setting = setting,
-                conversation = conversation,
-                assistant = assistant,
-                chatModel = currentChatModel,
-                vm = vm,
-                attachmentPickerActions = attachmentPickerActions,
-                onStartVoiceMode = onStartVoiceMode,
-                onDismiss = { showFilesSheet = false },
-            )
-        }
     }
 }
 
 @Composable
-private fun ChatFilesPickerSheet(
+private fun ChatFilesDrawer(
     inputState: ChatInputState,
-    setting: Settings,
     conversation: Conversation,
     assistant: Assistant,
     chatModel: Model?,
     vm: ChatVM,
     attachmentPickerActions: ChatAttachmentPickerActions,
-    onStartVoiceMode: () -> Unit,
+    onStartVoiceMode: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
     var showCompressDialog by remember { mutableStateOf(false) }
 
-    fun dismissAll() {
-        showCompressDialog = false
-        onDismiss()
-    }
-
-    val filesSheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
+    FilesPicker(
+        conversation = conversation,
+        state = inputState,
+        assistant = assistant,
+        chatModel = chatModel,
+        mcpManager = vm.mcpManager,
+        onCompressContext = vm::handleCompressContext,
+        onUpdateAssistant = vm::updateAssistant,
+        onUpdateWorkspaceCwd = vm::updateWorkspaceCwd,
+        onUpdateSearchMode = { mode ->
+            vm.updateSearch(
+                enableWebSearch = mode == SearchMode.LOCAL,
+                builtInSearch = mode == SearchMode.BUILT_IN,
+            )
+        },
+        onUpdateSearchService = { index ->
+            vm.updateSettings { it.copy(searchServiceSelected = index) }
+        },
+        showCompressDialog = showCompressDialog,
+        onShowCompressDialogChange = { showCompressDialog = it },
+        onDismiss = onDismiss,
+        onTakePic = attachmentPickerActions.onTakePicture,
+        onPickImage = attachmentPickerActions.onPickImage,
+        onPickVideo = attachmentPickerActions.onPickVideo,
+        onPickAudio = attachmentPickerActions.onPickAudio,
+        onPickFile = attachmentPickerActions.onPickFile,
+        onSketch = attachmentPickerActions.onSketch,
+        onStartVoiceMode = onStartVoiceMode?.let { start ->
+            {
+                onDismiss()
+                start()
+            }
+        },
     )
-    ModalBottomSheet(
-        sheetState = filesSheetState,
-        onDismissRequest = { dismissAll() },
-    ) {
-        FilesPicker(
-            conversation = conversation,
-            state = inputState,
-            assistant = assistant,
-            chatModel = chatModel,
-            mcpManager = vm.mcpManager,
-            onCompressContext = vm::handleCompressContext,
-            onUpdateAssistant = vm::updateAssistant,
-            onUpdateWorkspaceCwd = vm::updateWorkspaceCwd,
-            onUpdateSearchMode = { mode ->
-                vm.updateSearch(
-                    enableWebSearch = mode == SearchMode.LOCAL,
-                    builtInSearch = mode == SearchMode.BUILT_IN,
-                )
-            },
-            onUpdateSearchService = { index ->
-                vm.updateSettings { it.copy(searchServiceSelected = index) }
-            },
-            showCompressDialog = showCompressDialog,
-            onShowCompressDialogChange = { showCompressDialog = it },
-            onDismiss = { dismissAll() },
-            onTakePic = attachmentPickerActions.onTakePicture,
-            onPickImage = attachmentPickerActions.onPickImage,
-            onPickVideo = attachmentPickerActions.onPickVideo,
-            onPickAudio = attachmentPickerActions.onPickAudio,
-            onPickFile = attachmentPickerActions.onPickFile,
-            onSketch = attachmentPickerActions.onSketch,
-            onStartVoiceMode = if (
-                setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
-                voiceState.phase == VoicePhase.Off
-            ) {
-                {
-                    dismissAll()
-                    focusManager.clearFocus(force = true)
-                    keyboardController?.hide()
-                    onStartVoiceMode()
-                }
-            } else null,
-        )
-    }
 }
 
 @Composable
