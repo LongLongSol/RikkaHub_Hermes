@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -254,6 +255,96 @@ class HermesGateway internal constructor(
     }
 
     companion object {
+        /** A bare @ can discover legacy gateway hints before a draft has a session. */
+        suspend fun draftReferenceHints(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String?,
+        ): JsonObject {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                return socket.connect().rpc("complete.path", buildJsonObject {
+                    put("word", "@")
+                    profile?.let { put("profile", it) }
+                })
+            } finally {
+                socket.close()
+            }
+        }
+
+        /** Composer RPCs use their own authenticated wire without reattaching an active chat. */
+        fun openComposerRpc(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String?,
+            draftId: String,
+            storedSessionId: () -> String?,
+            onSessionCreated: (String) -> Unit,
+        ): Pair<Closeable, suspend (String, JsonObject) -> JsonObject> {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            val createMutex = Mutex()
+            val request: suspend (String, JsonObject) -> JsonObject = { method, fields ->
+                val wire = socket.connect()
+                suspend fun runtimeId(storedId: String): String {
+                    if (wire.sessionAuthority) return storedId
+                    return (wire.rpc("session.active_list", buildJsonObject {
+                        profile?.let { put("profile", it) }
+                    })["sessions"] as? JsonArray)
+                        ?.filterIsInstance<JsonObject>()
+                        ?.singleOrNull { it.string("session_key") == storedId }
+                        ?.string("id") ?: throw IOException("Hermes 会话尚未连接")
+                }
+                val storedId = storedSessionId()
+                val sessionId = when {
+                    storedId != null -> runtimeId(storedId)
+
+                    method == "command.dispatch" || (method == "complete.path" && wire.sessionAuthority) ->
+                        createMutex.withLock {
+                            val bound = storedSessionId()
+                            if (bound != null) {
+                                runtimeId(bound)
+                            } else {
+                                withContext(NonCancellable) {
+                                    val result = wire.rpc("session.create", buildJsonObject {
+                                        put("source", "gui")
+                                        put(
+                                            if (wire.sessionAuthority) "request_id" else "idempotency_key",
+                                            "rikka-composer-$draftId",
+                                        )
+                                        profile?.let { put("profile", it) }
+                                    })
+                                    val runtime = result.string("session_id")
+                                        ?: throw IOException("Hermes 响应缺少运行时会话 ID")
+                                    onSessionCreated(result.string("stored_session_id") ?: runtime)
+                                    runtime
+                                }
+                            }
+                        }
+
+                    else -> null
+                }
+                currentCoroutineContext().ensureActive()
+                wire.rpc(method, buildJsonObject {
+                    sessionId?.let { put("session_id", it) }
+                    profile?.let { put("profile", it) }
+                    fields.forEach { (key, value) -> put(key, value) }
+                })
+            }
+            return Closeable { socket.close() } to request
+        }
+
         private const val TAG = "HermesGateway"
         internal const val DEFAULT_TICKET_TIMEOUT_MS = 15_000L
         internal const val DEFAULT_CONNECT_TIMEOUT_MS = 30_000L
