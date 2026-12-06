@@ -1982,4 +1982,26 @@
   <string name="search_page_hermes_backfill_finished">Hermes index backfill finished for the selected scope</string>
   <string name="search_page_hermes_cached_only">Hermes search uses cached history. Some messages may be unindexed.</string>
   <string name="search_page_hermes_open_failed">Could not locate the cached message. Try again.</string>
+  <string name="setting_provider_page_model_selected_count">%1$d / %2$d models</string>
+  <string name="hermes_model_current_tag">Current</string>
+  <string name="hermes_model_deselect_all">Deselect all</string>
+  <string name="hermes_model_free_tag">Free</string>
+  <string name="hermes_model_go_provider_settings">Open provider settings</string>
+  <string name="hermes_model_load_failed">Failed to load Hermes models</string>
+  <string name="hermes_model_manage_in_provider">Manage available models in Hermes provider settings</string>
+  <string name="hermes_model_not_loaded">Not loaded</string>
+  <string name="hermes_model_picker_none_selected">No models are enabled in Hermes provider settings.</string>
+  <string name="hermes_model_picker_provider_unavailable">Hermes provider is not configured or enabled.</string>
+  <string name="hermes_model_retry">Retry</string>
+  <string name="hermes_model_select_all">Select all</string>
+  <string name="hermes_model_selected_count">Available in chat: %1$d / %2$d</string>
+  <string name="hermes_model_server_empty_hint">No models were returned by the Hermes server.</string>
+  <string name="hermes_model_switch_confirm_fallback">Confirm switching to this model?</string>
+  <string name="hermes_model_switch_confirm_title">Switch to %1$s?</string>
+  <string name="hermes_model_switch_deferred">Queued %1$s for the next turn.</string>
+  <string name="hermes_model_switch_failed">Failed to switch Hermes model</string>
+  <string name="hermes_reasoning_effort_none">Off</string>
+  <string name="hermes_reasoning_effort_title">Reasoning effort</string>
+  <string name="hermes_reasoning_switch_failed">Failed to update reasoning effort</string>
+  <string name="hermes_reasoning_unsupported">Not supported by current model</string>
 </resources>

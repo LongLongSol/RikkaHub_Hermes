@@ -54,6 +54,11 @@ data class Assistant(
     val allowConversationSystemPrompt: Boolean = false, // 允许对话单独重写 system prompt
     val hermesProviderId: Uuid? = null, // 绑定的 Hermes 提供商 ID（用于按 profile 同步助手与会话）
     val hermesProfileName: String? = null, // 绑定的 Hermes profile 名称（null 或 "default" 表示默认 profile）
+    val disabledChatModelIds: Set<Uuid> = emptySet(), // 服务商页取消勾选、不出现在聊天模型选择器里的模型 ID
+    val hermesEnabledModels: Set<String>? = null, // Hermes 服务商页勾选的聊天可用模型（"slug::modelId"）；null 表示尚未筛选
+    val hermesSelectedProvider: String? = null, // 最近选中的 Hermes 上游服务商 slug
+    val hermesSelectedModel: String? = null, // 最近选中的 Hermes 真实模型名
+    val hermesReasoningEffort: String? = null, // 最近选中的 Hermes 推理强度档位
 )
 
 @Serializable

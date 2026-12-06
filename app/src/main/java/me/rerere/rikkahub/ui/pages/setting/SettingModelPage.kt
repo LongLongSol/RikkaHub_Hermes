@@ -4,37 +4,62 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesModelOptionsResult
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.AiEditing
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.BubbleChat
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.ScanText
+import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.hermes.resolveHermesTarget
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.hermesModelKey
+import me.rerere.rikkahub.data.model.isHermesAssistant
+import me.rerere.rikkahub.data.model.providersForAssistant
 import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ModelListState
@@ -47,8 +72,11 @@ import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
 import me.rerere.rikkahub.ui.components.ui.switchItem
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
+import okhttp3.OkHttpClient
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 
 private enum class ModelSettingTab(
     override val icon: ImageVector,
@@ -124,30 +152,42 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 
 @Composable
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
+    val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
+    val isHermesAssistant = remember(settings, currentAssistant) { settings.isHermesAssistant(currentAssistant) }
+    if (isHermesAssistant) {
+        HermesModelSettingsPage(
+            settings = settings,
+            assistant = currentAssistant,
+            contentPadding = contentPadding,
+        )
+        return
+    }
+    val scopedProviders = remember(settings, currentAssistant) { settings.providersForAssistant(currentAssistant) }
+
     // CardGroup 里放不了弹窗，各项的选择状态先在这里建好，弹窗统一放在列表后面
     val chatModel = rememberModelListState(
         modelId = settings.chatModelId,
-        providers = settings.providers,
+        providers = scopedProviders,
         type = ModelType.CHAT,
     )
     val fastModel = rememberModelListState(
         modelId = settings.fastModelId,
-        providers = settings.providers,
+        providers = scopedProviders,
         type = ModelType.CHAT,
     )
     val memoryModel = rememberModelListState(
         modelId = settings.memoryModelId,
-        providers = settings.providers,
+        providers = scopedProviders,
         type = ModelType.CHAT,
     )
     val translateModel = rememberModelListState(
         modelId = settings.translateModeId,
-        providers = settings.providers,
+        providers = scopedProviders,
         type = ModelType.CHAT,
     )
     val ocrModel = rememberModelListState(
         modelId = settings.ocrModelId,
-        providers = settings.providers,
+        providers = scopedProviders,
         type = ModelType.CHAT,
     )
 
@@ -306,4 +346,220 @@ private fun CardGroupScope.modelItem(
         placeholder = stringResource(placeholder),
         onClear = onClear,
     )
+}
+
+private data class HermesModelOverviewState(
+    val loading: Boolean = false,
+    val options: HermesModelOptionsResult? = null,
+    val reasoningEffort: String? = null,
+    val error: String? = null,
+)
+
+@Composable
+private fun HermesModelSettingsPage(
+    settings: Settings,
+    assistant: Assistant,
+    contentPadding: PaddingValues,
+) {
+    val navController = LocalNavController.current
+    val context = LocalContext.current.applicationContext
+    val okHttpClient: OkHttpClient = koinInject()
+    val hermesTarget = remember(settings, assistant) { settings.resolveHermesTarget(assistant) }
+    var refreshCount by remember { mutableIntStateOf(0) }
+
+    val overview by produceState(
+        HermesModelOverviewState(loading = hermesTarget != null),
+        hermesTarget,
+        refreshCount,
+    ) {
+        val target = hermesTarget ?: run {
+            value = HermesModelOverviewState(loading = false)
+            return@produceState
+        }
+        value = value.copy(loading = true, error = null)
+        try {
+            val options = HermesGateway.fetchModelOptions(
+                context = context,
+                provider = target.provider,
+                client = okHttpClient,
+                profile = target.profileName,
+                explicitOnly = true,
+                includeUnconfigured = false,
+                refresh = refreshCount > 0,
+            )
+            val effort = try {
+                HermesGateway.fetchReasoningEffort(
+                    context = context,
+                    provider = target.provider,
+                    client = okHttpClient,
+                    profile = target.profileName,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            value = HermesModelOverviewState(
+                loading = false,
+                options = options,
+                reasoningEffort = effort,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            value = value.copy(
+                loading = false,
+                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+            )
+        }
+    }
+
+    val containerColor = MaterialTheme.colorScheme.primaryContainer
+    val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        if (hermesTarget == null) {
+            item {
+                CardGroup {
+                    item(
+                        headlineContent = { Text(stringResource(R.string.setting_provider_hermes)) },
+                        supportingContent = { Text(stringResource(R.string.hermes_model_picker_provider_unavailable)) },
+                        leadingContent = {
+                            CardGroupIcon(
+                                HugeIcons.ServerStack01,
+                                containerColor = containerColor,
+                                contentColor = contentColor,
+                            )
+                        },
+                        onClick = { navController.navigate(Screen.SettingProvider) },
+                    )
+                }
+            }
+            return@LazyColumn
+        }
+
+        if (overview.loading) {
+            item {
+                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+
+        overview.error?.let { errorMessage ->
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.hermes_model_load_failed),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = { refreshCount++ }) {
+                            Text(stringResource(R.string.hermes_model_retry))
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            val activeModel = overview.options?.model?.takeIf { it.isNotBlank() }
+                ?: assistant.hermesSelectedModel?.takeIf { it.isNotBlank() }
+            val activeProvider = overview.options?.provider?.takeIf { it.isNotBlank() }
+                ?: assistant.hermesSelectedProvider?.takeIf { it.isNotBlank() }
+            val currentModelLabel = when {
+                activeModel != null && activeProvider != null -> "$activeModel ($activeProvider)"
+                activeModel != null -> activeModel
+                else -> stringResource(R.string.hermes_model_not_loaded)
+            }
+            val totalCatalogModels = overview.options?.providers?.sumOf { row ->
+                row.models.count { it !in row.unavailableModels }
+            }
+            val enabledModels = assistant.hermesEnabledModels
+            val enabledModelsSummary = when {
+                totalCatalogModels == null -> stringResource(R.string.hermes_model_manage_in_provider)
+                enabledModels == null ->
+                    stringResource(R.string.hermes_model_selected_count, totalCatalogModels, totalCatalogModels)
+                else -> {
+                    val checkedCount = overview.options?.providers?.sumOf { row ->
+                        row.models.count { modelId ->
+                            modelId !in row.unavailableModels &&
+                                hermesModelKey(row.slug, modelId) in enabledModels
+                        }
+                    } ?: 0
+                    stringResource(R.string.hermes_model_selected_count, checkedCount, totalCatalogModels)
+                }
+            }
+            CardGroup {
+                item(
+                    headlineContent = { Text(stringResource(R.string.setting_model_page_chat_model)) },
+                    supportingContent = { Text(currentModelLabel) },
+                    leadingContent = {
+                        CardGroupIcon(
+                            HugeIcons.ServerStack01,
+                            containerColor = containerColor,
+                            contentColor = contentColor,
+                        )
+                    },
+                    trailingContent = {
+                        IconButton(
+                            onClick = { refreshCount++ },
+                            enabled = !overview.loading,
+                        ) {
+                            Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.hermes_model_retry))
+                        }
+                    },
+                )
+                item(
+                    headlineContent = { Text(stringResource(R.string.hermes_reasoning_effort_title)) },
+                    supportingContent = {
+                        Text(overview.reasoningEffort ?: assistant.hermesReasoningEffort ?: stringResource(R.string.hermes_model_not_loaded))
+                    },
+                    leadingContent = {
+                        CardGroupIcon(
+                            HugeIcons.Brain02,
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    },
+                )
+                item(
+                    onClick = {
+                        navController.navigate(Screen.SettingProviderDetail(hermesTarget.provider.id.toString()))
+                    },
+                    headlineContent = { Text(hermesTarget.provider.name) },
+                    supportingContent = { Text(enabledModelsSummary) },
+                    leadingContent = {
+                        CardGroupIcon(
+                            HugeIcons.BubbleChat,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    },
+                )
+            }
+        }
+    }
 }
