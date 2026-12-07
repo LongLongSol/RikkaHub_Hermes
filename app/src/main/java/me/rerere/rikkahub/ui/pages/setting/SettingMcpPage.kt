@@ -76,7 +76,9 @@ import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -153,68 +155,80 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
         val showOverlay = !hasSettledOnce && !hasSettledServer && isConnecting
         var manualRefreshing by remember { mutableStateOf(false) }
 
-        LoadingOverlayEffect(
-            source = "setting_mcp",
-            visible = showOverlay,
-            message = stringResource(R.string.loading_mcp_servers),
-        )
-
         val layoutDirection = LocalLayoutDirection.current
-        PullToRefreshBox(
-            isRefreshing = manualRefreshing && !showOverlay,
-            onRefresh = {
-                scope.launch {
-                    manualRefreshing = true
-                    try {
-                        mcpManager.syncAll()
-                    } finally {
-                        manualRefreshing = false
+        val listContentPadding = PaddingValues(
+            start = innerPadding.calculateStartPadding(layoutDirection) + 16.dp,
+            top = innerPadding.calculateTopPadding() + 16.dp,
+            end = innerPadding.calculateEndPadding(layoutDirection) + 16.dp,
+            bottom = innerPadding.calculateBottomPadding() + 16.dp,
+        )
+        RegionLoading(
+            visible = showOverlay,
+            region = LoadingCoordinator.REGION_SETTING_MCP,
+            source = "setting_mcp",
+            containerColor = CustomColors.topBarColors.containerColor,
+            skeleton = {
+                SkeletonListPlaceholder(
+                    items = 5,
+                    itemHeight = 72.dp,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = listContentPadding,
+                    verticalSpacing = 8.dp,
+                )
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            PullToRefreshBox(
+                isRefreshing = manualRefreshing && !showOverlay,
+                onRefresh = {
+                    scope.launch {
+                        manualRefreshing = true
+                        try {
+                            mcpManager.syncAll()
+                        } finally {
+                            manualRefreshing = false
+                        }
+                    }
+                },
+                state = state,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = listContentPadding,
+                ) {
+                    items(mcpConfigs, key = { it.id }) { mcpConfig ->
+                        McpServerItem(
+                            item = mcpConfig,
+                            onEdit = {
+                                navController.navigate(Screen.SettingMcpDetail(serverId = mcpConfig.id.toString()))
+                            },
+                            onDelete = {
+                                vm.updateSettings { latest ->
+                                    latest.copy(
+                                        mcpServers = latest.mcpServers.filter { it.id != mcpConfig.id }
+                                    )
+                                }
+                            },
+                            modifier = Modifier.animateItem()
+                        )
                     }
                 }
-            },
-            state = state,
-            modifier = Modifier.fillMaxSize()
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(
-                    start = innerPadding.calculateStartPadding(layoutDirection) + 16.dp,
-                    top = innerPadding.calculateTopPadding() + 16.dp,
-                    end = innerPadding.calculateEndPadding(layoutDirection) + 16.dp,
-                    bottom = innerPadding.calculateBottomPadding() + 16.dp,
-                )
-            ) {
-                items(mcpConfigs, key = { it.id }) { mcpConfig ->
-                    McpServerItem(
-                        item = mcpConfig,
-                        onEdit = {
-                            navController.navigate(Screen.SettingMcpDetail(serverId = mcpConfig.id.toString()))
-                        },
-                        onDelete = {
-                            vm.updateSettings { latest ->
-                                latest.copy(
-                                    mcpServers = latest.mcpServers.filter { it.id != mcpConfig.id }
-                                )
-                            }
-                        },
-                        modifier = Modifier.animateItem()
-                    )
-                }
-            }
 
-            if (mcpConfigs.isEmpty()) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(text = stringResource(R.string.setting_mcp_page_no_mcp_servers_found))
-                    Text(
-                        text = stringResource(R.string.setting_mcp_page_add_one_to_get_started),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
+                if (mcpConfigs.isEmpty()) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(text = stringResource(R.string.setting_mcp_page_no_mcp_servers_found))
+                        Text(
+                            text = stringResource(R.string.setting_mcp_page_add_one_to_get_started),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
         }

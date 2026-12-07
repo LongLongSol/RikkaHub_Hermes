@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -92,8 +93,10 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.RegionLoadingEffect
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
@@ -199,13 +202,14 @@ internal fun RightBrowserScreen(
     }
     val activeTab = state.activeTab
 
-    GlobalLoadingOverlay(priority = 1)
-    LoadingOverlayEffect(
+    RegionLoadingEffect(
+        region = LoadingCoordinator.REGION_RIGHT_BROWSER,
         source = "right_browser_side_question_create",
         visible = sideQuestionBusy,
         message = stringResource(R.string.loading_side_question),
     )
-    LoadingOverlayEffect(
+    RegionLoadingEffect(
+        region = LoadingCoordinator.REGION_RIGHT_BROWSER,
         source = "right_browser_side_question_delete",
         visible = state.deletingSideQuestionId != null,
         message = stringResource(R.string.loading_deleting),
@@ -316,7 +320,18 @@ internal fun RightBrowserScreen(
                 },
             )
 
-            Box(
+            RegionLoading(
+                visible = sideQuestionBusy || state.deletingSideQuestionId != null,
+                region = LoadingCoordinator.REGION_RIGHT_BROWSER,
+                containerColor = DrawerDefaults.modalContainerColor,
+                skeleton = {
+                    SkeletonListPlaceholder(
+                        items = 5,
+                        itemHeight = 68.dp,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    )
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),

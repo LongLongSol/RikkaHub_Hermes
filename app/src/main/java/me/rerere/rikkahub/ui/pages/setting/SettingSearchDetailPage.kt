@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -49,7 +50,9 @@ import me.rerere.bettertext.highlight.LocalCodeHighlighter
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.richtext.HighlightCodeVisualTransformation
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -241,12 +244,7 @@ private fun SearchTestSection(
     var testing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<Result<SearchResult>?>(null) }
     val scope = rememberCoroutineScope()
-
-    LoadingOverlayEffect(
-        source = "setting_search_detail",
-        visible = testing && result == null,
-        message = stringResource(R.string.loading_testing_search),
-    )
+    val showResultSkeleton = testing && result == null
 
     Card(
         colors = CardDefaults.cardColors(
@@ -301,51 +299,78 @@ private fun SearchTestSection(
                 }
             }
 
-            result?.let { res ->
-                res.onSuccess { searchResult ->
-                    searchResult.answer?.let { answer ->
-                        Text(
-                            text = answer,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary
+            if (showResultSkeleton || result != null) {
+                RegionLoading(
+                    visible = showResultSkeleton,
+                    region = LoadingCoordinator.REGION_SETTING_SEARCH_DETAIL,
+                    source = "setting_search_detail",
+                    containerColor = CustomColors.listItemColors.containerColor,
+                    skeleton = {
+                        SkeletonListPlaceholder(
+                            items = 3,
+                            itemHeight = 64.dp,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(0.dp),
+                            verticalSpacing = 8.dp,
+                            showLeading = false,
                         )
-                    }
-                    searchResult.items.forEachIndexed { index, item ->
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                            )
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (showResultSkeleton) Modifier.height(212.dp) else Modifier),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        result?.let { res ->
+                            res.onSuccess { searchResult ->
+                                searchResult.answer?.let { answer ->
+                                    Text(
+                                        text = answer,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                searchResult.items.forEachIndexed { index, item ->
+                                    Card(
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                        )
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "${index + 1}. ${item.title}",
+                                                style = MaterialTheme.typography.titleSmall
+                                            )
+                                            Text(
+                                                text = item.url,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = item.text.take(200),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            res.onFailure { error ->
                                 Text(
-                                    text = "${index + 1}. ${item.title}",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = item.url,
+                                    text = error.message ?: stringResource(R.string.search_detail_unknown_error),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = item.text.take(200),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
                     }
-                }
-                res.onFailure { error ->
-                    Text(
-                        text = error.message ?: stringResource(R.string.search_detail_unknown_error),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
                 }
             }
         }

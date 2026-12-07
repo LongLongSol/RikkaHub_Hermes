@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -23,16 +24,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.rerere.ui.toast.ToastType
 import kotlinx.coroutines.launch
-import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.nav.BackButton
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonDetailPlaceholder
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -81,12 +82,6 @@ fun WorkspaceFileEditorPage(
             loading = false
         }
     }
-
-    LoadingOverlayEffect(
-        source = "workspace_file_open",
-        visible = loading,
-        message = stringResource(R.string.loading_opening_file),
-    )
 
     Scaffold(
         topBar = {
@@ -137,45 +132,56 @@ fun WorkspaceFileEditorPage(
         },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        when {
-            loading -> Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            )
+        RegionLoading(
+            visible = loading,
+            region = LoadingCoordinator.REGION_WORKSPACE_EDITOR,
+            source = "workspace_file_open",
+            containerColor = CustomColors.topBarColors.containerColor,
+            skeleton = {
+                SkeletonDetailPlaceholder(
+                    paragraphs = 5,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                )
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            when {
+                loading -> Box(modifier = Modifier.fillMaxSize())
 
-            loadError != null -> Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(16.dp),
-            ) {
-                Text(
-                    text = loadError ?: "",
-                    color = MaterialTheme.colorScheme.error,
+                loadError != null -> Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                ) {
+                    Text(
+                        text = loadError ?: "",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                showPreview -> WorkspaceWebPreview(
+                    content = textState.text.toString(),
+                    isSvg = extension == "svg",
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                else -> TextField(
+                    state = textState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .imePadding(),
+                    readOnly = !editable,
+                    lineLimits = TextFieldLineLimits.MultiLine(),
+                    textStyle = LocalTextStyle.current.copy(
+                        fontFamily = JetbrainsMono,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                    ),
                 )
             }
-
-            showPreview -> WorkspaceWebPreview(
-                content = textState.text.toString(),
-                isSvg = extension == "svg",
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
-            )
-
-            else -> TextField(
-                state = textState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .imePadding(),
-                readOnly = !editable,
-                lineLimits = TextFieldLineLimits.MultiLine(),
-                textStyle = LocalTextStyle.current.copy(
-                    fontFamily = JetbrainsMono,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                ),
-            )
         }
     }
 }

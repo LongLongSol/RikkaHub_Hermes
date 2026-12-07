@@ -70,11 +70,12 @@ import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.CardGroupScope
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonCardGroupPlaceholder
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -455,21 +456,29 @@ private fun HermesModelSettingsPage(
         }
     }
 
-    GlobalLoadingOverlay(priority = 5)
-    LoadingOverlayEffect(
-        source = "setting_hermes_models",
-        visible = overview.loading && (overview.options == null || refreshCount > 0),
-        message = stringResource(R.string.loading_models),
-    )
-
+    val showOverviewSkeleton = overview.loading && (overview.options == null || refreshCount > 0)
     val containerColor = MaterialTheme.colorScheme.primaryContainer
     val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
 
-    LazyColumn(
+    RegionLoading(
+        visible = showOverviewSkeleton,
+        region = LoadingCoordinator.REGION_SETTING_MODEL,
+        source = "setting_hermes_models",
+        containerColor = CustomColors.topBarColors.containerColor,
+        skeleton = {
+            SkeletonCardGroupPlaceholder(
+                rows = 3,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = contentPadding,
+            )
+        },
         modifier = Modifier.fillMaxSize(),
-        contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = contentPadding,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
         if (hermesTarget == null) {
             item {
                 CardGroup {
@@ -602,6 +611,7 @@ private fun HermesModelSettingsPage(
                     },
                 )
             }
+        }
         }
     }
 }
