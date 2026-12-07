@@ -54,6 +54,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.io.Closeable
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -933,6 +934,9 @@ class HermesGateway internal constructor(
         private const val DEFAULT_INTERRUPT_TIMEOUT_MS = 8_000L
         private const val PROCESS_LIST_TIMEOUT_MS = 5_000L
         private const val PROCESS_KILL_TIMEOUT_MS = 30_000L
+        internal const val ATTACHMENT_UPLOAD_TIMEOUT_MS = 300_000L
+        internal const val ATTACHMENT_CONTROL_TIMEOUT_MS = 60_000L
+        internal const val ATTACHMENT_SUBMIT_ACK_TIMEOUT_MS = 120_000L
         private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
         const val DEFAULT_CLARIFY_TIMEOUT_MS = 3 * 60 * 1000L
         private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
@@ -2784,8 +2788,18 @@ class HermesGateway internal constructor(
         }
 
         suspend fun attachmentRpc(method: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject {
-            val response = withTimeoutOrNull(60_000L) { rpc(method, sessionParams(fields)) }
-                ?: throw IOException("Hermes 附件请求超时：$method")
+            val timeoutMs = when (method) {
+                "image.attach_bytes", "file.attach" -> ATTACHMENT_UPLOAD_TIMEOUT_MS
+                else -> ATTACHMENT_CONTROL_TIMEOUT_MS
+            }
+            val response = withTimeoutOrNull(timeoutMs) { rpc(method, sessionParams(fields)) }
+                ?: throw SocketTimeoutException(
+                    when (method) {
+                        "image.attach_bytes" -> "图片上传超时，可重试"
+                        "file.attach" -> "文件上传超时，可重试"
+                        else -> "Hermes 附件请求超时：$method"
+                    },
+                )
             val error = response["error"] as? JsonObject
             if (error != null) {
                 throw HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
@@ -3652,8 +3666,11 @@ class HermesGateway internal constructor(
                 if (connection !== current) throw IOException("上传期间 Hermes 连接已断开")
                 current.submit(prompt, images, ack)
             }
-            withTimeoutOrNull(60_000L) { ack.await() } ?: run {
-                val timeout = IOException("未收到发送确认，请重新打开会话查看")
+            withTimeoutOrNull(ATTACHMENT_SUBMIT_ACK_TIMEOUT_MS) { ack.await() } ?: run {
+                val hasImages = images.isNotEmpty() || queuedPaths.isNotEmpty()
+                val timeout = SocketTimeoutException(
+                    if (hasImages) "图片上传超时，未收到发送确认，可重试" else "附件上传超时，未收到发送确认，可重试",
+                )
                 failTurn(timeout)
                 throw timeout
             }

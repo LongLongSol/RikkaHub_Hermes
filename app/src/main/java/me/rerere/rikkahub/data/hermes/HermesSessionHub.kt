@@ -75,6 +75,7 @@ import okhttp3.OkHttpClient
 import org.koin.core.context.GlobalContext
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
@@ -89,6 +90,7 @@ private const val PROCESS_REFRESH_MIN_GAP_MS = 1_000L
 private const val PROJECT_PREFS_NAME = "hermes_project_prefs_v1"
 private const val KEY_TARGET_PROJECT_OVERRIDE = "target_project_override"
 private const val SEARCH_BACKFILL_PAGE_SIZE = 100
+private const val HERMES_ATTACHMENT_WRITE_TIMEOUT_MS = 300_000L
 
 data class HermesProjectSelection(
     val assistantId: Uuid?,
@@ -199,6 +201,18 @@ class HermesSessionHub(
     private val handles = ConcurrentHashMap<Uuid, LiveHandle>()
     private val searchDatabase by lazy { GlobalContext.get().get<AppDatabase>() }
     private val searchCache by lazy { HermesSearchCache(searchDatabase) }
+    // 仅针对 Hermes 会话/附件通道放宽写超时（支持 10-20MB Base64 帧），不改动全局 OkHttpClient 与普通文本请求超时。
+    private val hermesUploadAwareClient: OkHttpClient by lazy {
+        val writeTimeoutMs = if (okHttpClient.writeTimeoutMillis == 0) {
+            0L
+        } else {
+            maxOf(okHttpClient.writeTimeoutMillis.toLong(), HERMES_ATTACHMENT_WRITE_TIMEOUT_MS)
+        }
+        okHttpClient.newBuilder()
+            .writeTimeout(writeTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(0L, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     init {
         // 凭据更新（登录 / 登出）后自动清理旧连接池并触发同步。
@@ -299,7 +313,7 @@ class HermesSessionHub(
                 return existing.sessions
             }
             existing?.sessions?.let { old -> runCatching { old.close() } }
-            val created = HermesSessions(context, provider, okHttpClient)
+            val created = HermesSessions(context, provider, hermesUploadAwareClient)
             sessionsPool[provider.id] = SessionsPoolEntry(signature, created)
             return created
         }
@@ -828,6 +842,7 @@ class HermesSessionHub(
             gateway.ensureConnected()
             currentCoroutineContext().ensureActive()
             val chunks = if (attachmentParts.isNotEmpty()) {
+                val hasImage = attachmentParts.any { it is UIMessagePart.Image }
                 val attachments = attachmentParts.map { it.hermesAttachment() }
                 try {
                     gateway.submitAttachments(text, attachments) { ref, part ->
@@ -836,7 +851,10 @@ class HermesSessionHub(
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    throw IOException(e.hermesAttachmentMessage(), e)
+                    val mapped = IOException(e.hermesAttachmentMessage(hasImage = hasImage), e)
+                    gateway.failTurn(mapped)
+                    handle.recordError(mapped)
+                    throw mapped
                 }
             } else {
                 gateway.submit(text)

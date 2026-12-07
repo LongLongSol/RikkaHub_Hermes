@@ -42,6 +42,7 @@ import java.io.IOException
 import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -142,9 +143,14 @@ internal class HermesAttachmentSocket(
                 }
 
                 // Handshake done: clear read timeout for long-lived WebSocket reads (heartbeat detects
-                // dead links), while retaining baseClient's writeTimeout on okioSocket.sink.
+                // dead links), and ensure okioSocket.sink has enough write timeout for large 10-20 MiB
+                // base64 attachment frames without altering upgradeClient's configured timeouts.
                 okioSocket.source.timeout().clearTimeout()
                 okioSocket.source.timeout().clearDeadline()
+                val configuredWriteTimeoutMs = upgradeClient.writeTimeoutMillis.toLong()
+                if (configuredWriteTimeoutMs in 1L until DEFAULT_ATTACHMENT_WRITE_TIMEOUT_MS) {
+                    okioSocket.sink.timeout().timeout(DEFAULT_ATTACHMENT_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }
 
                 listener.onOpen(this@Socket, response)
 
@@ -340,9 +346,10 @@ internal class HermesAttachmentSocket(
     companion object {
         private const val WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val PING_TIMEOUT_REASON = "Ping timeout"
-        private const val CLOSE_TIMEOUT_MS = 1_000L
-        internal const val DEFAULT_PING_INTERVAL_MS = 20_000L
-        internal const val DEFAULT_PING_TIMEOUT_MS = 15_000L
+        private const val CLOSE_TIMEOUT_MS = 3_000L
+        internal const val DEFAULT_PING_INTERVAL_MS = 30_000L
+        internal const val DEFAULT_PING_TIMEOUT_MS = 180_000L
+        internal const val DEFAULT_ATTACHMENT_WRITE_TIMEOUT_MS = 180_000L
         internal const val MAX_FRAME_SIZE = 64L * 1024 * 1024
         private const val IO_BUFFER_SIZE = 64 * 1024
 

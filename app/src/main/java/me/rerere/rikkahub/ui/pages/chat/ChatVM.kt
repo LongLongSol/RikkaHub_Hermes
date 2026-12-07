@@ -593,7 +593,21 @@ class ChatVM(
 
     fun regenerateAtMessage(message: UIMessage) {
         analytics.logEvent("ai_regenerate_at_message", null)
+        hermesSessionHub.clearError(_conversationId)
+        errors.value
+            .filter { it.conversationId == _conversationId }
+            .forEach { chatService.dismissError(it.id) }
+        val inbox = messageQueue.value
+        if (inbox.paused && inbox.items.isEmpty()) {
+            chatService.resumeInbox(_conversationId)
+        }
         chatService.regenerateAtMessage(_conversationId, message.id)
+    }
+
+    /** 失败消息重试入口：复用既有重新生成链路，运行中忽略重复点击。 */
+    fun retryFailedMessage(message: UIMessage) {
+        if (conversationJob.value?.isActive == true) return
+        regenerateAtMessage(message)
     }
 
     fun handleToolApproval(

@@ -62,6 +62,7 @@ import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -213,8 +214,45 @@ fun ChatMessage(
             }
         }
 
+        val isFailedTurn = lastMessage && (
+            message.role == MessageRole.USER ||
+                (message.role == MessageRole.ASSISTANT && (message.finishedAt == null || message.parts.isEmptyUIMessage()))
+            )
+        var retrying by remember(message.id) { mutableStateOf(false) }
+        var sawLoadingDuringRetry by remember(message.id) { mutableStateOf(false) }
+        LaunchedEffect(retrying, loading, lastMessage) {
+            if (!retrying) {
+                sawLoadingDuringRetry = false
+                return@LaunchedEffect
+            }
+            if (!lastMessage) {
+                retrying = false
+                sawLoadingDuringRetry = false
+                return@LaunchedEffect
+            }
+            if (loading) {
+                sawLoadingDuringRetry = true
+            } else if (sawLoadingDuringRetry) {
+                retrying = false
+                sawLoadingDuringRetry = false
+            } else {
+                // 兜底：若触发重试后未进入加载态，避免按钮永久停留在进度态
+                delay(1_500L)
+                if (!loading) {
+                    retrying = false
+                }
+            }
+        }
+        val retryInProgress = retrying || (isFailedTurn && loading)
+        val triggerRetry: () -> Unit = {
+            if (!retryInProgress) {
+                retrying = true
+                onRegenerate()
+            }
+        }
+
         val showActions = if (lastMessage) {
-            !loading
+            !loading || retrying
         } else {
             message.parts.isEmptyUIMessage().not()
         }
@@ -235,18 +273,23 @@ fun ChatMessage(
                         message = message,
                         onSelectAndCopy = { showSelectCopySheet = true },
                         onShare = onShare,
+                        showRetry = isFailedTurn,
+                        retrying = retryInProgress,
+                        onRetry = triggerRetry,
                     )
                 } else {
                     ChatMessageActionButtons(
                         message = message,
-                        onRegenerate = onRegenerate,
+                        onRegenerate = triggerRetry,
                         node = node,
                         onUpdate = onUpdate,
                         onOpenActionSheet = {
                             showActionsSheet = true
                         },
                         onTranslate = onTranslate,
-                        onClearTranslation = onClearTranslation
+                        onClearTranslation = onClearTranslation,
+                        isFailedTurn = isFailedTurn,
+                        retrying = retryInProgress,
                     )
                 }
             }
