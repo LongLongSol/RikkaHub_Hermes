@@ -41,7 +41,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
@@ -77,7 +76,6 @@ internal fun ColumnScope.ConversationList(
     LazyColumn(
         state = listState,
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         header()
         if (pinned.isNotEmpty()) {
@@ -92,12 +90,8 @@ internal fun ColumnScope.ConversationList(
             if (onNewChat == null) {
                 DrawerCategoryTitle(R.string.chat_page_drawer_all_chats)
             } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    DrawerCategoryTitle(
-                        label = R.string.chat_page_drawer_all_chats,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = onNewChat) {
+                DrawerCategoryTitle(R.string.chat_page_drawer_all_chats) {
+                    IconButton(onClick = onNewChat, modifier = Modifier.size(32.dp)) {
                         Icon(HugeIcons.MessageAdd01, stringResource(R.string.chat_page_drawer_new_chat))
                     }
                 }
@@ -122,15 +116,27 @@ internal fun ColumnScope.ConversationList(
 @Composable
 internal fun DrawerCategoryTitle(
     @StringRes label: Int,
-    modifier: Modifier = Modifier,
-    startPadding: Dp = 12.dp,
+    action: (@Composable () -> Unit)? = null,
 ) {
-    Text(
-        text = stringResource(label),
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.padding(start = startPadding),
-    )
+    Box(Modifier.fillMaxWidth()) {
+        Text(
+            text = stringResource(label),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(
+                start = 12.dp,
+                top = 12.dp,
+                end = if (action != null) 32.dp else 0.dp,
+                bottom = 4.dp,
+            ),
+        )
+        if (action != null) {
+            // Let the title set the item height whether or not there is an action.
+            Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
+                action()
+            }
+        }
+    }
 }
 
 @Composable

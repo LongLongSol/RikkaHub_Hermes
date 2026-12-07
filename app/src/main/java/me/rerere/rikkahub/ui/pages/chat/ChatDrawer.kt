@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,7 +73,6 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -555,25 +555,11 @@ fun ChatDrawerContent(
         }
     }
 
-    // 只有极矮的容器（横屏手机、手表）才让顶部跟随列表滚动；分屏/折叠小窗保持固定
-    val windowHeight = LocalWindowInfo.current.containerDpSize.height
-    val scrollableHeader = windowHeight < 480.dp
-
-    // 抽屉顶部：更新/备份提醒、用户信息、常用入口和文件夹栏
-    val drawerHeader: @Composable () -> Unit = {
+    val drawerBody: @Composable () -> Unit = {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxSize().padding(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (updateChecksEnabled && !BuildConfig.IS_PLAY_STORE) {
-                UpdateCard(vm)
-            }
-
-            BackupReminderCard(
-                settings = settings,
-                onClick = { navController.navigate(Screen.Backup) },
-            )
-
             // 用户头像和昵称自定义区域
             Row(
                 modifier = Modifier
@@ -650,115 +636,6 @@ fun ChatDrawerContent(
                 )
             }
 
-            DrawerActions(navController = navController)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (useHermesProjects) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        DrawerCategoryTitle(
-                            label = R.string.chat_page_hermes_projects_title,
-                            modifier = Modifier.weight(1f),
-                            startPadding = 8.dp,
-                        )
-                        if (pendingProjectChange is HermesProjectChange.Create) {
-                            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            }
-                        } else {
-                            IconButton(
-                                onClick = { openCreateHermesProjectDialog() },
-                                enabled = pendingProjectChange == null,
-                                modifier = Modifier.size(34.dp),
-                            ) {
-                                Icon(HugeIcons.Add01, stringResource(R.string.chat_page_hermes_projects_create))
-                            }
-                        }
-                    }
-                } else {
-                    ProjectSwitcher(
-                        folders = folders,
-                        selectedFolderId = selectedFolderId,
-                        onSelect = { folderId ->
-                            drawerVm.selectFolder(folderId)
-                            scope.launch { conversationListState.scrollToItem(0) }
-                        },
-                        onCreateFolder = { showCreateFolderDialog = true },
-                        onNewChat = { navigateToChatPage(navController) },
-                        onRename = { folderToRename = it },
-                        onDelete = { folderToDelete = it },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-            }
-
-        }
-    }
-
-    val drawerBody: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier.padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (!scrollableHeader) {
-                drawerHeader()
-            }
-
-            if (isHermesAssistant && (hermesSyncing || hermesSyncError != null)) {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (hermesSyncError != null) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (hermesSyncing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                            )
-                        }
-                        Text(
-                            text = hermesSyncError ?: "正在同步 Hermes 会话…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (hermesSyncError != null) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            },
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (hermesSyncError != null && !hermesSyncing) {
-                            TextButton(onClick = { drawerVm.refreshHermes(includeProfiles = true) }) {
-                                Text("重试")
-                            }
-                        }
-                    }
-                }
-            }
-
             val isConversationsLoading = conversations.loadState.refresh is LoadState.Loading ||
                 (isHermesAssistant && (hermesSyncing || (useHermesProjects && hermesProjectsState.loading)))
             val emptyContent: (@Composable () -> Unit)? = when {
@@ -802,8 +679,83 @@ fun ChatDrawerContent(
                 emptyContent = emptyContent,
                 modifier = Modifier.fillMaxWidth().weight(1f),
                 header = {
-                    if (scrollableHeader) item(key = "header") { drawerHeader() }
+                    item(key = "drawer_actions") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (updateChecksEnabled && !BuildConfig.IS_PLAY_STORE) {
+                                UpdateCard(vm)
+                            }
+                            BackupReminderCard(
+                                settings = settings,
+                                onClick = { navController.navigate(Screen.Backup) },
+                            )
+                            DrawerActions(navController = navController)
+                        }
+                    }
+                    if (isHermesAssistant && (hermesSyncing || hermesSyncError != null)) {
+                        item(key = "hermes_sync") {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = if (hermesSyncError != null) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (hermesSyncing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                    }
+                                    Text(
+                                        text = hermesSyncError ?: "正在同步 Hermes 会话…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hermesSyncError != null) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (hermesSyncError != null && !hermesSyncing) {
+                                        TextButton(onClick = { drawerVm.refreshHermes(includeProfiles = true) }) {
+                                            Text("重试")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (useHermesProjects) {
+                        item(key = "projects_header") {
+                            DrawerCategoryTitle(R.string.chat_page_hermes_projects_title) {
+                                if (pendingProjectChange is HermesProjectChange.Create) {
+                                    Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    }
+                                } else {
+                                    IconButton(
+                                        onClick = { openCreateHermesProjectDialog() },
+                                        enabled = pendingProjectChange == null,
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(HugeIcons.Add01, stringResource(R.string.chat_page_hermes_projects_create))
+                                    }
+                                }
+                            }
+                        }
                         hermesProjectItems(
                             state = hermesProjectsState,
                             sessions = projectSessions,
@@ -820,10 +772,26 @@ fun ChatDrawerContent(
                             onRefresh = { drawerVm.refreshHermesProjects() },
                             sessionRow = remoteRow,
                         )
+                    } else {
+                        item(key = "project_switcher") {
+                            ProjectSwitcher(
+                                folders = folders,
+                                selectedFolderId = selectedFolderId,
+                                onSelect = { folderId ->
+                                    drawerVm.selectFolder(folderId)
+                                    scope.launch { conversationListState.scrollToItem(0) }
+                                },
+                                onCreateFolder = { showCreateFolderDialog = true },
+                                onNewChat = { navigateToChatPage(navController) },
+                                onRename = { folderToRename = it },
+                                onDelete = { folderToDelete = it },
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            )
+                        }
                     }
                 },
-                footer = if (isHermesAssistant) {
-                    {
+                footer = {
+                    if (isHermesAssistant) {
                         item(key = "archived_sessions_toggle") {
                             LaunchedEffect(
                                 archivedExpanded,
@@ -949,7 +917,14 @@ fun ChatDrawerContent(
                             }
                         }
                     }
-                } else null,
+                    if (memoryDreaming) {
+                        item(key = "memory_dreaming") {
+                            MemoryDreamingEntry(
+                                onClick = { navController.navigate(Screen.AssistantMemory(settings.assistantId.toString())) },
+                            )
+                        }
+                    }
+                },
             ) { conversation, modifier ->
                 val remoteSession = remotePins[conversation.id]?.first
                 if (remoteSession != null) {
@@ -1036,12 +1011,6 @@ fun ChatDrawerContent(
                         moveLabel = if (canMoveToProject) R.string.chat_page_hermes_project_move else R.string.chat_page_move_to_folder,
                     )
                 }
-            }
-
-            if (memoryDreaming) {
-                MemoryDreamingEntry(
-                    onClick = { navController.navigate(Screen.AssistantMemory(settings.assistantId.toString())) },
-                )
             }
 
             Row(
@@ -1732,6 +1701,8 @@ private fun LazyListScope.hermesProjectItems(
                 pendingChange = pendingChange,
                 expanded = expanded,
                 onOpenProject = { onExpand(project.id, !expanded) },
+                onCreateChat = { onCreateChat(project) },
+                creatingProjectId = creatingProjectId,
                 onProjectDialog = onProjectDialog,
                 onProjectChange = onProjectChange,
                 onManageFolders = { onManageFolders(project) },
@@ -1742,7 +1713,7 @@ private fun LazyListScope.hermesProjectItems(
             val loaded = sessions[project.id]
             val rows = (loaded?.sessions ?: project.previewSessions).filterNot { it.id in archivedIds }
             items(rows, key = { "project:${project.id}:chat:${it.id}" }) { session ->
-                sessionRow(session, Modifier.padding(start = 16.dp).animateItem())
+                sessionRow(session, Modifier.animateItem())
             }
             if (loaded?.errorMessage != null) {
                 item(key = "project:${project.id}:retry") {
@@ -1756,21 +1727,6 @@ private fun LazyListScope.hermesProjectItems(
                         modifier = Modifier.padding(start = 28.dp).size(16.dp),
                         strokeWidth = 2.dp,
                     )
-                }
-            }
-            item(key = "project:${project.id}:new") {
-                TextButton(
-                    onClick = { onCreateChat(project) },
-                    enabled = creatingProjectId == null && pendingChange == null,
-                    modifier = Modifier.padding(start = 16.dp),
-                ) {
-                    if (creatingProjectId == project.id) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(HugeIcons.Add01, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    Text(stringResource(R.string.chat_page_drawer_new_chat))
                 }
             }
         }
@@ -1793,6 +1749,8 @@ private fun LazyListScope.hermesProjectItems(
                             pendingChange = pendingChange,
                             expanded = false,
                             onOpenProject = null,
+                            onCreateChat = null,
+                            creatingProjectId = creatingProjectId,
                             onProjectDialog = onProjectDialog,
                             onProjectChange = onProjectChange,
                             onManageFolders = null,
@@ -1827,6 +1785,8 @@ private fun HermesProjectHeader(
     pendingChange: HermesProjectChange?,
     expanded: Boolean,
     onOpenProject: (() -> Unit)?,
+    onCreateChat: (() -> Unit)?,
+    creatingProjectId: String?,
     onProjectDialog: (HermesProjectDialog) -> Unit,
     onProjectChange: (HermesProjectChange) -> Unit,
     onManageFolders: (() -> Unit)?,
@@ -1835,6 +1795,8 @@ private fun HermesProjectHeader(
     var menuOpen by remember { mutableStateOf(false) }
     val busy = pendingChange?.projectId == project.id
     val canManage = !project.isAuto && pendingChange == null
+    val canOpenMenu = canManage || (onCreateChat != null && pendingChange == null)
+    val projectColor = MaterialTheme.colorScheme.primary
 
     fun showDialog(action: HermesProjectAction) {
         menuOpen = false
@@ -1851,12 +1813,14 @@ private fun HermesProjectHeader(
                 modifier = Modifier
                     .weight(1f)
                     .combinedClickable(
-                        enabled = !busy && (onOpenProject != null || canManage),
+                        interactionSource = null,
+                        indication = ripple(color = projectColor),
+                        enabled = !busy && (onOpenProject != null || canOpenMenu),
                         onClickLabel = if (onOpenProject != null) stringResource(
                             if (expanded) R.string.chat_page_drawer_collapse_project else R.string.chat_page_drawer_expand_project,
                         ) else null,
                         onClick = { if (onOpenProject != null) onOpenProject() else menuOpen = true },
-                        onLongClick = if (canManage) {
+                        onLongClick = if (canOpenMenu) {
                             {
                                 focusManager.clearFocus(force = true)
                                 menuOpen = true
@@ -1871,7 +1835,7 @@ private fun HermesProjectHeader(
                     text = project.name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    color = projectColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1885,9 +1849,9 @@ private fun HermesProjectHeader(
                     focusManager.clearFocus(force = true)
                     menuOpen = true
                 },
-                enabled = canManage,
+                enabled = canOpenMenu,
             ) {
-                if (busy) {
+                if (busy || creatingProjectId == project.id) {
                     CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
                 } else {
                     Icon(
@@ -1898,16 +1862,31 @@ private fun HermesProjectHeader(
                 }
             }
         }
-        DropdownMenu(expanded = menuOpen && canManage, onDismissRequest = { menuOpen = false }) {
+        DropdownMenu(expanded = menuOpen && canOpenMenu, onDismissRequest = { menuOpen = false }) {
             if (project.archived) {
                 HermesProjectMenuItem(R.string.chat_page_hermes_project_restore, HugeIcons.Refresh01) {
                     menuOpen = false
                     onProjectChange(HermesProjectChange.Archive(project.id, restore = true))
                 }
             } else {
-                HermesProjectMenuItem(HermesProjectAction.Rename.label, HugeIcons.PencilEdit01) {
-                    showDialog(HermesProjectAction.Rename)
+                if (canManage) {
+                    HermesProjectMenuItem(HermesProjectAction.Rename.label, HugeIcons.PencilEdit01) {
+                        showDialog(HermesProjectAction.Rename)
+                    }
                 }
+                if (onCreateChat != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_page_drawer_new_chat)) },
+                        leadingIcon = { Icon(HugeIcons.MessageAdd01, contentDescription = null) },
+                        enabled = creatingProjectId == null,
+                        onClick = {
+                            menuOpen = false
+                            onCreateChat()
+                        },
+                    )
+                }
+            }
+            if (!project.archived && canManage) {
                 HermesProjectMenuItem(HermesProjectAction.Description.label, HugeIcons.PencilEdit01) {
                     showDialog(HermesProjectAction.Description)
                 }
@@ -1930,8 +1909,10 @@ private fun HermesProjectHeader(
                     showDialog(HermesProjectAction.Archive)
                 }
             }
-            HermesProjectMenuItem(HermesProjectAction.Delete.label, HugeIcons.Delete01) {
-                showDialog(HermesProjectAction.Delete)
+            if (canManage) {
+                HermesProjectMenuItem(HermesProjectAction.Delete.label, HugeIcons.Delete01) {
+                    showDialog(HermesProjectAction.Delete)
+                }
             }
         }
     }
