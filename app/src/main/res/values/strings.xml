@@ -2039,4 +2039,9 @@
   <string name="subagent_panel_stop_action">Stop process</string>
   <string name="subagent_panel_stop_confirm_prompt">Confirm stopping this process?</string>
   <string name="subagent_panel_stop_confirm_action">Confirm stop</string>
+  <string name="right_browser_open_panel">Open right panel</string>
+  <string name="right_browser_close_panel">Close right panel</string>
+  <string name="right_browser_enter_fullscreen">Enter full screen</string>
+  <string name="right_browser_exit_fullscreen">Exit full screen</string>
+  <string name="right_browser_resize_panel">Resize right panel</string>
 </resources>
