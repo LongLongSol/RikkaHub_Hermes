@@ -1249,7 +1249,7 @@ private fun TopBar(
         providers = chatProviders,
         type = ModelType.CHAT,
     )
-    var showHermesModelSheet by remember { mutableStateOf(false) }
+    var showPicker by remember(conversation.id, hermesTarget != null) { mutableStateOf(false) }
 
     LaunchedEffect(hermesTarget?.provider?.id, hermesTarget?.profileKey) {
         val target = hermesTarget ?: return@LaunchedEffect
@@ -1288,11 +1288,7 @@ private fun TopBar(
                 onClick = {
                     focusManager.clearFocus(force = true)
                     keyboardController?.hide()
-                    if (hermesTarget != null) {
-                        showHermesModelSheet = true
-                    } else {
-                        modelListState.open()
-                    }
+                    showPicker = true
                 },
                 modifier = Modifier.heightIn(min = 48.dp),
                 shape = MaterialTheme.shapes.medium,
@@ -1338,21 +1334,27 @@ private fun TopBar(
             }
         },
     )
-    ChatModelTwoTierSheet(
-        state = modelListState,
-        reasoningLevel = assistant.reasoningLevel,
-        onUpdateReasoningLevel = onUpdateReasoningLevel,
-        onSelect = onUpdateChatModel,
-    )
     if (hermesTarget != null) {
         HermesModelPickerSheet(
-            visible = showHermesModelSheet,
+            visible = showPicker,
             hermesTarget = hermesTarget,
             assistant = assistant,
             conversationId = conversation.id,
+            title = hermesSessionMetrics?.model?.takeIf { it.isNotBlank() }
+                ?: hermesTarget.model.displayName.takeIf { it.isNotBlank() },
             liveModel = hermesSessionMetrics?.model,
             liveProvider = hermesSessionMetrics?.provider,
-            onDismiss = { showHermesModelSheet = false },
+            onDismiss = { showPicker = false },
+        )
+    } else {
+        ChatModelTwoTierSheet(
+            visible = showPicker,
+            state = modelListState,
+            title = chatModel?.displayName?.takeIf { it.isNotBlank() },
+            reasoningLevel = assistant.reasoningLevel,
+            onDismiss = { showPicker = false },
+            onUpdateReasoningLevel = onUpdateReasoningLevel,
+            onSelect = onUpdateChatModel,
         )
     }
 }

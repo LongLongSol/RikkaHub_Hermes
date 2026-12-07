@@ -1,10 +1,12 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -49,7 +52,6 @@ import me.rerere.ui.icons.ReasoningMedium
 import kotlin.math.roundToInt
 
 private val levels = ReasoningLevel.entries
-private val levelCount = levels.size
 private val levelShapes = levels.map { it.shape() }
 
 @Composable
@@ -90,26 +92,67 @@ fun ReasoningButton(
     }
 }
 
+/**
+ * Shows the reasoning slider in a modal bottom sheet.
+ *
+ * @param reasoningLevel The selected reasoning level.
+ * @param onDismissRequest Called when the sheet is dismissed.
+ * @param title Optional model name or other title. Null uses the localized reasoning title.
+ * @param onHeroClick Optional action for the light bulb. Null leaves it non-interactive.
+ * @param panelSlot Optional content directly below the drag handle and above the title.
+ *                  Use bottom-aligned vertical expansion for animated panels.
+ * @param onUpdateReasoningLevel Called when the user finishes choosing a level.
+ */
 @Composable
 fun ReasoningPicker(
     reasoningLevel: ReasoningLevel,
     onDismissRequest: () -> Unit = {},
+    title: String? = null,
+    onHeroClick: (() -> Unit)? = null,
+    panelSlot: (@Composable () -> Unit)? = null,
     onUpdateReasoningLevel: (ReasoningLevel) -> Unit,
+) = ReasoningPicker(
+    reasoningLevels = levels,
+    reasoningLevel = reasoningLevel,
+    levelLabel = { it.reasoningPickerLabel() },
+    heroLevel = { it },
+    sliderEnabled = true,
+    onDismissRequest = onDismissRequest,
+    title = title,
+    onHeroClick = onHeroClick,
+    panelSlot = panelSlot,
+    onUpdateReasoningLevel = onUpdateReasoningLevel,
+)
+
+@Composable
+internal fun <T> ReasoningPicker(
+    reasoningLevels: List<T>,
+    reasoningLevel: T,
+    levelLabel: @Composable (T) -> String,
+    heroLevel: (T) -> ReasoningLevel,
+    sliderEnabled: Boolean,
+    onDismissRequest: () -> Unit,
+    title: String?,
+    onHeroClick: (() -> Unit)?,
+    panelSlot: (@Composable () -> Unit)?,
+    onUpdateReasoningLevel: (T) -> Unit,
 ) {
-    val currentIndex = levels.indexOf(reasoningLevel).coerceAtLeast(0)
-    val sliderState = remember {
+    val lastIndex = reasoningLevels.lastIndex
+    val currentIndex = reasoningLevels.indexOf(reasoningLevel).coerceAtLeast(0)
+    val sliderState = remember(reasoningLevels) {
         SliderState(
             value = currentIndex.toFloat(),
-            trackRange = 0f..(levelCount - 1).toFloat(),
-            steps = levelCount - 2,
+            trackRange = 0f..lastIndex.toFloat(),
+            steps = lastIndex - 1,
         )
     }
     val interactionSource = remember { MutableInteractionSource() }
     val hapticFeedback = LocalHapticFeedback.current
     // 拖动过程中就跟随滑块预览，松手后才真正提交
-    val previewLevel = levels[sliderState.value.roundToInt().coerceIn(0, levelCount - 1)]
+    val previewIndex = sliderState.value.roundToInt().coerceIn(0, lastIndex)
+    val previewLevel = heroLevel(reasoningLevels[previewIndex])
 
-    LaunchedEffect(currentIndex) {
+    LaunchedEffect(sliderState, currentIndex, sliderEnabled) {
         sliderState.value = currentIndex.toFloat()
     }
 
@@ -128,13 +171,18 @@ fun ReasoningPicker(
                 .fillMaxWidth()
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (panelSlot != null) {
+                // Reserve space for the header and slider before sizing the scrollable panel.
+                Box(modifier = Modifier.weight(1f, fill = false)) {
+                    panelSlot()
+                }
+            }
             PickerValueHeader(
-                title = stringResource(R.string.reasoning_picker_title),
-                value = previewLevel,
+                title = title ?: stringResource(R.string.reasoning_picker_title),
+                value = previewIndex,
                 hint = stringResource(R.string.reasoning_picker_hint),
-                label = { it.label() },
+                label = { levelLabel(reasoningLevels[it]) },
             ) {
                 // 等级越高形状越「激烈」
                 PickerHero(
@@ -151,16 +199,27 @@ fun ReasoningPicker(
                         previewLevel >= ReasoningLevel.HIGH -> MaterialTheme.colorScheme.onPrimary
                         else -> MaterialTheme.colorScheme.onPrimaryContainer
                     },
+                    modifier = if (onHeroClick != null) {
+                        Modifier.clickable(
+                            onClickLabel = stringResource(R.string.model_list_select_model),
+                            role = Role.Button,
+                            onClick = onHeroClick,
+                        )
+                    } else {
+                        Modifier
+                    },
                 )
             }
 
+            Spacer(Modifier.height(16.dp))
             Slider(
                 state = sliderState,
+                enabled = sliderEnabled,
                 onValueChange = { sliderState.value = it },
                 onValueChangeFinished = {
-                    val snappedIndex = sliderState.value.roundToInt().coerceIn(0, levelCount - 1)
+                    val snappedIndex = sliderState.value.roundToInt().coerceIn(0, lastIndex)
                     sliderState.value = snappedIndex.toFloat()
-                    onUpdateReasoningLevel(levels[snappedIndex])
+                    onUpdateReasoningLevel(reasoningLevels[snappedIndex])
                 },
                 modifier = Modifier.fillMaxWidth(),
                 interactionSource = interactionSource,
@@ -204,7 +263,7 @@ private fun ReasoningLevel.shape(): RoundedPolygon = when (this) {
 }
 
 @Composable
-private fun ReasoningLevel.label(): String = when (this) {
+internal fun ReasoningLevel.reasoningPickerLabel(): String = when (this) {
     ReasoningLevel.OFF -> stringResource(R.string.reasoning_off)
     ReasoningLevel.AUTO -> stringResource(R.string.reasoning_auto)
     ReasoningLevel.LOW -> stringResource(R.string.reasoning_light)
