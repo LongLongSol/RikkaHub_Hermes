@@ -83,6 +83,8 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         plain(THEME_ID, Settings::themeId) { copy(themeId = it) },
         json(CUSTOM_THEMES, Settings::customThemes) { copy(customThemes = it) },
         json(DISPLAY_SETTING, Settings::displaySetting) { copy(displaySetting = it) },
+        plain(ENABLE_LEFT_DRAWER_SWIPE, Settings::enableLeftDrawerSwipe) { copy(enableLeftDrawerSwipe = it) },
+        plain(ENABLE_RIGHT_BROWSER_SWIPE, Settings::enableRightBrowserSwipe) { copy(enableRightBrowserSwipe = it) },
         json(NETWORK_SETTING, Settings::networkSetting) { copy(networkSetting = it) },
         plain(DEVELOPER_MODE, Settings::developerMode) { copy(developerMode = it) },
 

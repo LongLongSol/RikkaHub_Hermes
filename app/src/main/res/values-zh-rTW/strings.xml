@@ -1977,4 +1977,7 @@
   <string name="image_preview_draw">繪圖</string>
   <string name="image_preview_annotation_text">註記內容</string>
   <string name="image_preview_save_failed">無法儲存圖片附件</string>
+  <string name="setting_display_page_panel_gestures">側邊面板手勢</string>
+  <string name="setting_display_page_left_drawer_swipe">滑動開啟左側抽屜</string>
+  <string name="setting_display_page_right_browser_swipe">滑動開啟右側面板</string>
 </resources>

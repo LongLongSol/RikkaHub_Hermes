@@ -77,6 +77,8 @@ class SettingsFieldsTest {
         assertEquals(null, settings.memoryModelId)
         assertEquals(null, settings.hermesBotChatSessions)
         assertEquals(true, settings.dynamicColor)
+        assertEquals(true, settings.enableLeftDrawerSwipe)
+        assertEquals(false, settings.enableRightBrowserSwipe)
         assertEquals(8080, settings.webServerPort)
     }
 
@@ -167,6 +169,8 @@ private val SAMPLE = Settings(
         autoPreviewHtmlSvg = true,
         enableCompactPreviewBorder = false,
     ),
+    enableLeftDrawerSwipe = false,
+    enableRightBrowserSwipe = true,
     networkSetting = NetworkSetting(userAgent = "agent"),
     favoriteModels = listOf(id(30)),
     chatModelId = id(1),
@@ -227,6 +231,8 @@ private val STORED_KEYS = setOf(
     "theme_id",
     "custom_themes",
     "display_setting",
+    "enable_left_drawer_swipe",
+    "enable_right_browser_swipe",
     "network_setting",
     "developer_mode",
     "favorite_models",

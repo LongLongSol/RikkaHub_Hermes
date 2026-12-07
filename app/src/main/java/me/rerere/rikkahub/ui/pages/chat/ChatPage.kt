@@ -23,7 +23,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -33,6 +32,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -41,11 +41,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
@@ -83,7 +85,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -175,6 +179,7 @@ import okhttp3.OkHttpClient
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
+import kotlin.math.abs
 import kotlin.uuid.Uuid
 
 private const val SideQuestionTabLimitMessage = "最多同时打开 ${MaxSideQuestionTabs} 个侧问标签，请先关闭一个"
@@ -359,7 +364,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         else -> {
             ModalNavigationDrawer(
                 drawerState = drawerState,
-                gesturesEnabled = rightBrowserPresentation == RightBrowserPresentation.CLOSED,
+                // An open drawer still uses Material's drag and scrim to dismiss.
+                gesturesEnabled = (setting.enableLeftDrawerSwipe || drawerState.isOpen) &&
+                    rightBrowserPresentation == RightBrowserPresentation.CLOSED,
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
@@ -458,8 +465,38 @@ private val RightBrowserDefaultWidth = 300.dp
 private val RightBrowserMinWidth = 260.dp
 private val RightBrowserDividerWidth = 8.dp
 private val RightBrowserSwipeEdgeWidth = 32.dp
+private val RightBrowserBackExclusionHeight = 160.dp
 private const val RightBrowserMaxWidthFraction = 0.6f
 private const val RightBrowserSlideMillis = 250
+
+private fun Modifier.openRightBrowserOnEdgeSwipe(
+    systemGestureInset: Int,
+    onOpen: () -> Unit,
+): Modifier = pointerInput(systemGestureInset) {
+    val edgeWidth = systemGestureInset + RightBrowserSwipeEdgeWidth.toPx()
+    val touchSlop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (down.position.x < size.width - edgeWidth) return@awaitEachGesture
+
+        // Claim inward edge swipes before chat content can start its own drag.
+        while (true) {
+            val change = awaitPointerEvent(PointerEventPass.Initial).changes.singleOrNull()
+                ?: return@awaitEachGesture
+            if (change.id != down.id || !change.pressed || change.isConsumed) return@awaitEachGesture
+
+            val delta = change.position - down.position
+            val horizontal = abs(delta.x)
+            val vertical = abs(delta.y)
+            if (maxOf(horizontal, vertical) < touchSlop) continue
+            if (-delta.x > vertical) {
+                change.consume()
+                onOpen()
+            }
+            return@awaitEachGesture
+        }
+    }
+}
 
 @Composable
 private fun ChatPageContent(
@@ -614,45 +651,47 @@ private fun ChatPageContent(
     }
 
     val rightBrowserTransition = updateTransition(rightBrowserPresentation, label = "RightBrowser")
+    val swipeModifier = when {
+        setting.enableRightBrowserSwipe && !rightBrowserOpen &&
+            drawerState.isClosed && drawerState.targetValue == DrawerValue.Closed -> {
+            val density = LocalDensity.current
+            val systemGestureInset = WindowInsets.systemGestures.getRight(density, layoutDirection)
+            val exclusionHeight = with(density) { RightBrowserBackExclusionHeight.toPx() }
+            // Android limits edge exclusions. Keep Back available above and below the middle strip.
+            val exclusion = if (systemGestureInset > 0) {
+                Modifier.systemGestureExclusion { coordinates ->
+                    val width = coordinates.size.width.toFloat()
+                    val height = coordinates.size.height.toFloat()
+                    val top = ((height - exclusionHeight) / 2).coerceAtLeast(0f)
+                    Rect((width - systemGestureInset).coerceAtLeast(0f), top, width, height - top)
+                }
+            } else {
+                Modifier
+            }
+            exclusion.openRightBrowserOnEdgeSwipe(systemGestureInset) {
+                changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+            }
+        }
+
+        !bigScreen && rightBrowserInPanel -> Modifier.previewSwipeGesture(
+            progress = previewProgress,
+            scope = scope,
+            layoutDirection = layoutDirection,
+            canEnterPreview = { false },
+            isPreviewMode = { currentPreviewMode },
+            onPreviewModeChange = { if (!it) changeRightBrowserPresentation(RightBrowserPresentation.CLOSED) },
+        )
+
+        else -> Modifier
+    }
     Surface(
         color = MaterialTheme.colorScheme.background,
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize().then(swipeModifier),
     ) {
-        val swipeModifier = when {
-            bigScreen && !rightBrowserOpen -> Modifier.pointerInput(Unit) {
-                val edgeWidth = RightBrowserSwipeEdgeWidth.toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    if (down.position.x < size.width - edgeWidth) return@awaitEachGesture
-
-                    awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
-                        if (over < 0f) change.consume()
-                    } ?: return@awaitEachGesture
-
-                    changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
-                }
-            }
-
-            !bigScreen && !rightBrowserFullscreen -> Modifier.previewSwipeGesture(
-                progress = previewProgress,
-                scope = scope,
-                layoutDirection = layoutDirection,
-                canEnterPreview = { true },
-                isPreviewMode = { currentPreviewMode },
-                onPreviewModeChange = {
-                    changeRightBrowserPresentation(
-                        if (it) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
-                    )
-                },
-            )
-
-            else -> Modifier
-        }
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .clipToBounds()
-                .then(swipeModifier),
+                .clipToBounds(),
         ) {
             val splitWidth = (maxWidth - RightBrowserDividerWidth).coerceAtLeast(0.dp)
             val maxPanelWidth = splitWidth * RightBrowserMaxWidthFraction
