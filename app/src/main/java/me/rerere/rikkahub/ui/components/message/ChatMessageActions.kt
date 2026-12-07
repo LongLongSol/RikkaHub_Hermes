@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -34,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.delay
@@ -77,6 +80,8 @@ fun ColumnScope.ChatMessageActionButtons(
     onOpenActionSheet: () -> Unit,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
+    isFailedTurn: Boolean = false,
+    retrying: Boolean = false,
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
@@ -101,11 +106,11 @@ fun ColumnScope.ChatMessageActionButtons(
             onClick = { context.copyMessageToClipboard(message) },
         )
 
-        ChatMessageActionButton(
-            icon = HugeIcons.Refresh03,
-            contentDescription = stringResource(R.string.regenerate),
+        ChatMessageRetryActionButton(
+            retrying = retrying,
+            contentDescription = stringResource(if (isFailedTurn) R.string.chat_message_retry else R.string.regenerate),
             onClick = {
-                if (message.role == MessageRole.USER) {
+                if (message.role == MessageRole.USER && !isFailedTurn) {
                     showRegenerateConfirm = true
                 } else {
                     onRegenerate()
@@ -217,41 +222,57 @@ fun ColumnScope.ChatMessageActionButtons(
     )
 }
 
-/** Hermes 服务器会话消息的轻量操作行：只做本地复制/选段/分享/朗读，不改服务端历史。 */
+/** Hermes 服务器会话消息的轻量操作行：正常态做本地复制/选段/分享/朗读；失败态将选择复制替换为重试按钮。 */
 @Composable
 fun ColumnScope.HermesTranscriptActionButtons(
     message: UIMessage,
     onSelectAndCopy: () -> Unit,
     onShare: () -> Unit,
+    showRetry: Boolean = false,
+    retrying: Boolean = false,
+    onRetry: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
     val hasText = remember(message.parts) { message.toText().isNotBlank() }
-    if (!hasText) return
+    val retryAction = onRetry?.takeIf { showRetry }
+    if (!hasText && retryAction == null) return
 
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        ChatMessageActionButton(
-            icon = HugeIcons.Copy01,
-            contentDescription = stringResource(R.string.copy),
-            onClick = {
-                context.copyMessageToClipboard(message)
-                Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
-            },
-        )
-        ChatMessageActionButton(
-            icon = HugeIcons.TextSelection,
-            contentDescription = stringResource(R.string.select_and_copy),
-            onClick = onSelectAndCopy,
-        )
-        ChatMessageActionButton(
-            icon = HugeIcons.Share04,
-            contentDescription = stringResource(R.string.share),
-            onClick = onShare,
-        )
-        if (message.role == MessageRole.ASSISTANT) {
+        if (hasText) {
+            ChatMessageActionButton(
+                icon = HugeIcons.Copy01,
+                contentDescription = stringResource(R.string.copy),
+                onClick = {
+                    context.copyMessageToClipboard(message)
+                    Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
+                },
+            )
+        }
+        if (retryAction != null) {
+            ChatMessageRetryActionButton(
+                retrying = retrying,
+                contentDescription = stringResource(R.string.chat_message_retry),
+                onClick = retryAction,
+            )
+        } else if (hasText) {
+            ChatMessageActionButton(
+                icon = HugeIcons.TextSelection,
+                contentDescription = stringResource(R.string.select_and_copy),
+                onClick = onSelectAndCopy,
+            )
+        }
+        if (hasText) {
+            ChatMessageActionButton(
+                icon = HugeIcons.Share04,
+                contentDescription = stringResource(R.string.share),
+                onClick = onShare,
+            )
+        }
+        if (hasText && message.role == MessageRole.ASSISTANT) {
             val tts = LocalTTSState.current
             val isSpeaking by tts.isSpeaking.collectAsState()
             val isAvailable by tts.isAvailable.collectAsState()
@@ -302,6 +323,43 @@ fun ColumnScope.HermesTranscriptActionButtons(
 }
 
 private val ActionIconSize = 18.dp
+
+// 失败/重发操作按钮：重试中切为进度圈并禁用点击，避免连点
+@Composable
+private fun ChatMessageRetryActionButton(
+    retrying: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val retryingLabel = stringResource(R.string.chat_message_retrying)
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+        IconButton(
+            onClick = onClick,
+            shapes = IconButtonDefaults.shapes(),
+            modifier = modifier.size(IconButtonDefaults.extraSmallContainerSize()),
+            enabled = !retrying,
+            colors = IconButtonDefaults.iconButtonColors(
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+        ) {
+            if (retrying) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .size(ActionIconSize)
+                        .semantics { this.contentDescription = retryingLabel },
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = HugeIcons.Refresh03,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(ActionIconSize),
+                )
+            }
+        }
+    }
+}
 
 // 消息下方的小号图标按钮，按下时圆形收成方角
 @Composable
