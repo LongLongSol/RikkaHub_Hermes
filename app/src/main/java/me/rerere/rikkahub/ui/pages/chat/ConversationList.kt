@@ -23,6 +23,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Text
@@ -62,9 +63,11 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.theme.extendColors
 
-private val ConversationMenuSize = 28.dp
-private val ConversationRowVerticalPadding = 4.dp
-private val ConversationRowHeight = ConversationMenuSize + ConversationRowVerticalPadding * 2
+internal val DrawerTrailingButtonSize = ChatTopBarButtonSize
+internal val DrawerTrailingIconSize = ChatTopBarIconSize
+internal val DrawerTrailingEndPadding = 8.dp
+internal val DrawerContainerOuterPadding = 4.dp
+internal val DrawerContainerInnerPadding = DrawerTrailingEndPadding - DrawerContainerOuterPadding
 
 @Composable
 internal fun ColumnScope.ConversationList(
@@ -99,8 +102,15 @@ internal fun ColumnScope.ConversationList(
                 DrawerCategoryTitle(R.string.chat_page_drawer_all_chats)
             } else {
                 DrawerCategoryTitle(R.string.chat_page_drawer_all_chats) {
-                    IconButton(onClick = onNewChat, modifier = Modifier.size(32.dp)) {
-                        Icon(HugeIcons.MessageAdd01, stringResource(R.string.chat_page_drawer_new_chat))
+                    IconButton(
+                        onClick = onNewChat,
+                        modifier = Modifier.size(DrawerTrailingButtonSize),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.MessageAdd01,
+                            contentDescription = stringResource(R.string.chat_page_drawer_new_chat),
+                            modifier = Modifier.size(DrawerTrailingIconSize),
+                        )
                     }
                 }
             }
@@ -126,20 +136,20 @@ internal fun DrawerCategoryTitle(
     @StringRes label: Int,
     action: (@Composable () -> Unit)? = null,
 ) {
-    Box(Modifier.fillMaxWidth().heightIn(min = ConversationRowHeight)) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (action != null) DrawerTrailingButtonSize else 32.dp)
+            .padding(start = 16.dp, end = DrawerTrailingEndPadding),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             text = stringResource(label),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 12.dp, end = if (action != null) 32.dp else 0.dp, bottom = 4.dp),
+            modifier = Modifier.weight(1f),
         )
-        if (action != null) {
-            Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
-                action()
-            }
-        }
+        action?.invoke()
     }
 }
 
@@ -149,6 +159,7 @@ internal fun ConversationItem(
     selected: Boolean,
     loading: Boolean,
     modifier: Modifier = Modifier,
+    inContainer: Boolean = false,
     unread: Boolean = false,
     archived: Boolean = false,
     onDelete: (Conversation) -> Unit = {},
@@ -179,6 +190,7 @@ internal fun ConversationItem(
     val unreadLabel = stringResource(R.string.chat_page_drawer_unread)
     Box(
         modifier = modifier
+            .then(if (inContainer) Modifier else Modifier.padding(horizontal = DrawerContainerOuterPadding))
             .clip(RoundedCornerShape(50f))
             .combinedClickable(
                 interactionSource = interactionSource,
@@ -191,12 +203,10 @@ internal fun ConversationItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = ConversationRowHeight)
+                .heightIn(min = DrawerTrailingButtonSize)
                 .padding(
                     start = 12.dp,
-                    end = 4.dp,
-                    top = ConversationRowVerticalPadding,
-                    bottom = ConversationRowVerticalPadding,
+                    end = if (inContainer) 0.dp else DrawerContainerInnerPadding,
                 ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -244,13 +254,15 @@ internal fun ConversationItem(
             Box {
                 IconButton(
                     onClick = openMenu,
-                    modifier = Modifier.size(ConversationMenuSize),
+                    modifier = Modifier.size(DrawerTrailingButtonSize),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
                 ) {
                     Icon(
                         imageVector = HugeIcons.MoreVertical,
                         contentDescription = stringResource(R.string.chat_page_drawer_conversation_menu),
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(DrawerTrailingIconSize),
                     )
                 }
                 DropdownMenu(
