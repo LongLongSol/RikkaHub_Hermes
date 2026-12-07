@@ -531,6 +531,17 @@ fun ChatDrawerContent(
                             ),
                     )
                 }
+                ChatSearchInlineTrigger(
+                    state = inlineSearchState,
+                    drawerWidth = drawerWidth,
+                    permanent = permanent,
+                    drawerLeftPx = drawerLeftPx,
+                    onExpand = drawerVm::expandInlineSearch,
+                    onCollapse = drawerVm::collapseInlineSearch,
+                    onQueryChange = drawerVm::onInlineSearchQueryChange,
+                    onSelectResult = { openInlineSearchResult(it) },
+                    onSearchImmediate = drawerVm::searchInlineImmediately,
+                )
             }
 
             DrawerActions(navController = navController)
@@ -582,18 +593,6 @@ fun ChatDrawerContent(
                     )
                 }
 
-                ChatSearchInlineTrigger(
-                    state = inlineSearchState,
-                    drawerWidth = drawerWidth,
-                    permanent = permanent,
-                    drawerLeftPx = drawerLeftPx,
-                    onExpand = drawerVm::expandInlineSearch,
-                    onCollapse = drawerVm::collapseInlineSearch,
-                    onQueryChange = drawerVm::onInlineSearchQueryChange,
-                    onSelectResult = { openInlineSearchResult(it) },
-                    onSearchImmediate = drawerVm::searchInlineImmediately,
-                    modifier = Modifier.padding(end = 4.dp),
-                )
             }
 
         }
