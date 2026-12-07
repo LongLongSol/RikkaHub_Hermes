@@ -185,7 +185,6 @@ fun ChatDrawerContent(
     val pinnedIds by drawerVm.hermesPinnedIds.collectAsStateWithLifecycle()
     val hermesPins by drawerVm.hermesPinnedSessions.collectAsStateWithLifecycle()
     val nativePins by drawerVm.nativePinnedConversations.collectAsStateWithLifecycle()
-    val openedHermesProject by drawerVm.openedHermesProject.collectAsStateWithLifecycle()
     val inlineSearchState by drawerVm.inlineSearchState.collectAsStateWithLifecycle()
     var drawerLeftPx by remember { mutableIntStateOf(0) }
     DisposableEffect(Unit) {

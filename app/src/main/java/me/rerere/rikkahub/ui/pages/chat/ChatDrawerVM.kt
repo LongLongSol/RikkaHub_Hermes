@@ -1634,14 +1634,6 @@ class ChatDrawerVM(
         }
     }
 
-    private fun Conversation.sortDate(sortOrder: ConversationSortOrder): LocalDate {
-        val instant = when (sortOrder) {
-            ConversationSortOrder.UPDATE_TIME -> updateAt
-            ConversationSortOrder.CREATE_TIME -> createAt
-        }
-        return instant.atZone(ZoneId.systemDefault()).toLocalDate()
-    }
-
 }
 
 // The SDK's public list and create helpers are for the ordinary session directory.
