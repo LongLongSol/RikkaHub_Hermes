@@ -7,10 +7,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
 
@@ -22,18 +19,18 @@ fun ImeLazyListAutoScroller(
 ) {
     val ime = WindowInsets.ime
     val localDensity = LocalDensity.current
-    var imeHeigh by remember { mutableIntStateOf(0) }
     val currentCanScroll by rememberUpdatedState(canScroll)
-    LaunchedEffect(Unit) {
+    LaunchedEffect(lazyListState, ime, localDensity) {
+        var lastImeHeight = 0
         snapshotFlow {
             ime.getBottom(localDensity)
         }.collect { keyboardHeight ->
             if (keyboardHeight > 0) {
-                val delta = keyboardHeight - imeHeigh
-                if (currentCanScroll(delta)) {
+                val delta = keyboardHeight - lastImeHeight
+                if (delta != 0 && currentCanScroll(delta)) {
                     lazyListState.scrollBy(delta.toFloat())
                 }
-                imeHeigh = keyboardHeight
+                lastImeHeight = keyboardHeight
             }
         }
     }
