@@ -218,6 +218,8 @@ private val SAMPLE = Settings(
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
     hermesBotChatSessions = mapOf("00000000-0000-0000-0000-000000000031|default" to "local-bot-1"),
+    hermesFavoriteModels = mapOf("00000000-0000-0000-0000-000000000031|default" to listOf("alibaba-cn/deepseek-v4.1-flash-1017")),
+    hermesFavoriteModelsDirty = setOf("00000000-0000-0000-0000-000000000031|default"),
 )
 
 private val STORED_KEYS = setOf(
