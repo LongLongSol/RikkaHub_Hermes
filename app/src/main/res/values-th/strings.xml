@@ -249,7 +249,6 @@
   <string name="chat_page_menu_ai_translator">ตัวแปลด้วย AI</string>
   <string name="chat_page_menu_image_generation">การสร้างรูปภาพ</string>
   <string name="chat_page_message_count">%d ข้อความ</string>
-  <string name="chat_page_move_to_assistant">ย้ายไปยังผู้ช่วย</string>
   <string name="chat_message_tool_call_result">ผลลัพธ์การเรียก</string>
   <string name="chat_message_tool_call_title">การเรียกเครื่องมือ</string>
   <string name="chat_message_tool_clipboard_read">อ่านคลิปบอร์ด</string>
@@ -280,8 +279,6 @@
   <string name="chat_page_save">บันทึก</string>
   <string name="chat_page_scroll_to_bottom">เลื่อนไปด้านล่าง</string>
   <string name="chat_page_search_chats">ค้นหาแชท</string>
-  <string name="chat_page_today">วันนี้</string>
-  <string name="chat_page_yesterday">เมื่อวาน</string>
   <string name="chat_page_conversation_system_prompt_save">บันทึก</string>
   <string name="chat_page_delete">ลบ</string>
   <string name="chat_page_dismiss_error">ปิดข้อผิดพลาด</string>

@@ -283,7 +283,6 @@
   <string name="chat_page_menu_ai_translator">AI Translator</string>
   <string name="chat_page_menu_image_generation">Image Generation</string>
   <string name="chat_page_message_count">%d messages</string>
-  <string name="chat_page_move_to_assistant">Move to Assistant</string>
   <string name="chat_page_new_chat">New Chat</string>
   <string name="chat_page_new_message">New message</string>
   <string name="chat_page_nickname_placeholder">Please enter nickname</string>
@@ -292,8 +291,6 @@
   <string name="chat_page_save">Save</string>
   <string name="chat_page_scroll_to_bottom">Scroll to bottom</string>
   <string name="chat_page_search_chats">Search Chats</string>
-  <string name="chat_page_today">Today</string>
-  <string name="chat_page_yesterday">Yesterday</string>
   <string name="citations_count">%1$d Citations</string>
   <string name="code_block_collapse">Collapse</string>
   <string name="code_block_copy">Copy Code</string>
@@ -2110,4 +2107,19 @@
   <string name="chat_page_hermes_project_operation_failed">Could not complete the project operation. Try again.</string>
   <string name="chat_page_hermes_project_failure_detail">Could not complete the project operation. %1$s</string>
   <string name="chat_page_hermes_project_operation_unsupported">This Hermes gateway version does not support this project operation.</string>
+  <string name="chat_page_drawer_pinned">Pinned</string>
+  <string name="chat_page_drawer_all_chats">All Conversations</string>
+  <string name="chat_page_drawer_new_chat">New Conversation</string>
+  <string name="chat_page_drawer_expand_project">Expand project</string>
+  <string name="chat_page_drawer_collapse_project">Collapse project</string>
+  <string name="chat_page_drawer_project_menu">Project options</string>
+  <string name="chat_page_hermes_project_sessions_retry">Loading failed. Tap to retry</string>
+  <string name="chat_page_hermes_project_chat_create_failed">Could not create a conversation in this project.</string>
+  <string name="chat_page_hermes_project_move">Move to Project</string>
+  <string name="chat_page_hermes_project_move_busy">Conversation is busy. Try again later.</string>
+  <string name="chat_page_hermes_project_move_invalid_directory">The destination folder is unavailable.</string>
+  <string name="chat_page_hermes_project_move_failed">Could not move the conversation.</string>
+  <string name="chat_page_hermes_project_no_move_targets">No projects available.</string>
+  <string name="chat_page_drawer_pin_chat">Pin</string>
+  <string name="chat_page_drawer_unpin_chat">Unpin</string>
 </resources>

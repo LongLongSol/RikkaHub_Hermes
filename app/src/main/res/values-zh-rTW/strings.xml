@@ -276,7 +276,6 @@
   <string name="chat_page_menu_ai_translator">AI 翻譯</string>
   <string name="chat_page_menu_image_generation">圖像生成</string>
   <string name="chat_page_message_count">%d 則訊息</string>
-  <string name="chat_page_move_to_assistant">移至助理</string>
   <string name="chat_page_new_chat">新聊天</string>
   <string name="chat_page_new_message">新訊息</string>
   <string name="chat_page_nickname_placeholder">請輸入暱稱</string>
@@ -285,8 +284,6 @@
   <string name="chat_page_save">保存</string>
   <string name="chat_page_scroll_to_bottom">滾動到底部</string>
   <string name="chat_page_search_chats">搜尋聊天</string>
-  <string name="chat_page_today">今天</string>
-  <string name="chat_page_yesterday">昨天</string>
   <string name="citations_count">%1$d 條引用</string>
   <string name="code_block_collapse">摺疊</string>
   <string name="code_block_copy">複製代碼</string>
