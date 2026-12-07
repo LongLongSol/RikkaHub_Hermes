@@ -1,6 +1,12 @@
 package me.rerere.ai.provider.providers.hermes
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
+import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -47,17 +53,102 @@ import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.calculateImageTargetSize
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+
+class HermesAttachmentQueueException(cause: Throwable? = null) : IOException(
+    "图片队列状态未确认，已尝试清理仍失败，请重试或开启新会话",
+    cause,
+)
+
+private const val MAX_UPLOAD_IMAGE_EDGE = 1600
+private const val MAX_UPLOAD_IMAGE_BYTES = 2 * 1024 * 1024
+
+private fun JsonObject.imageQueueCount(): Long? = (get("count") as? JsonPrimitive)?.longOrNull
+
+private fun HermesAttachment.compressImageForUpload(): ByteArray? {
+    val url = (part as? UIMessagePart.Image)?.url ?: return null
+    if (!url.startsWith("file:")) return null
+    return try {
+        File(URI(url)).compressHermesUploadImage()
+    } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
+}
+
+private fun File.compressHermesUploadImage(): ByteArray? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(absolutePath, bounds)
+    val width = bounds.outWidth
+    val height = bounds.outHeight
+    if (width <= 0 || height <= 0) return null
+    val longestEdge = maxOf(width, height)
+    if (longestEdge <= MAX_UPLOAD_IMAGE_EDGE && length() <= MAX_UPLOAD_IMAGE_BYTES) return null
+
+    val target = calculateImageTargetSize(
+        width, height, MAX_UPLOAD_IMAGE_EDGE, MAX_UPLOAD_IMAGE_EDGE.toLong() * MAX_UPLOAD_IMAGE_EDGE,
+    )
+    val options = BitmapFactory.Options().apply {
+        inSampleSize = 1
+        while (longestEdge / (inSampleSize * 2) >= MAX_UPLOAD_IMAGE_EDGE) inSampleSize *= 2
+    }
+    val bitmap = BitmapFactory.decodeFile(absolutePath, options) ?: return null
+    try {
+        val matrix = Matrix().apply {
+            setScale(target.width.toFloat() / bitmap.width, target.height.toFloat() / bitmap.height)
+            val orientation = runCatching {
+                ExifInterface(absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            when (orientation) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    postRotate(90f)
+                    postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_90 -> postRotate(90f)
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    postRotate(270f)
+                    postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_ROTATE_270 -> postRotate(270f)
+                else -> Unit
+            }
+        }
+        val upload = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        try {
+            val bytes = ByteArrayOutputStream()
+            for (quality in 85 downTo 55 step 10) {
+                bytes.reset()
+                if (!upload.compress(Bitmap.CompressFormat.JPEG, quality, bytes)) return null
+                if (bytes.size() <= MAX_UPLOAD_IMAGE_BYTES || quality == 55) return bytes.toByteArray()
+            }
+        } finally {
+            if (upload !== bitmap) upload.recycle()
+        }
+    } finally {
+        bitmap.recycle()
+    }
+    return null
+}
 
 sealed interface HermesAnswerResult {
     data object Confirmed : HermesAnswerResult
@@ -937,6 +1028,9 @@ class HermesGateway internal constructor(
         internal const val ATTACHMENT_UPLOAD_TIMEOUT_MS = 300_000L
         internal const val ATTACHMENT_CONTROL_TIMEOUT_MS = 60_000L
         internal const val ATTACHMENT_SUBMIT_ACK_TIMEOUT_MS = 120_000L
+        private const val ATTACHMENT_QUEUE_PROBE_TIMEOUT_MS = 3_000L
+        private const val ATTACHMENT_QUEUE_RETRY_WINDOW_MS = 30_000L
+        private const val MAX_ATTACHMENT_QUEUE_ATTEMPTS = 2
         private const val DEFAULT_ANSWER_ACK_TIMEOUT_MS = 10_000L
         const val DEFAULT_CLARIFY_TIMEOUT_MS = 3 * 60 * 1000L
         private const val DEFAULT_RETRY_BASE_DELAY_MS = 1_000L
@@ -999,7 +1093,12 @@ class HermesGateway internal constructor(
     private val base = baseUrl.trimEnd('/')
     private val connectionKey = connectionKeyOverride ?: HermesProvider.sessionKey(base, token)
     private val connectionMutex = Mutex()
+    private val submissionMutex = Mutex()
     private val stateLock = Any()
+    private var attachmentQueueStorage: SharedPreferences? = null
+    private val attachmentQueues = mutableMapOf<String, Set<String>?>()
+    private val attachmentQueueAttempts = mutableMapOf<String, Pair<Long, Int>>()
+    private val unsupportedAttachmentQueueMethods = mutableSetOf<String>()
     private val watcherExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         logWarn("Uncaught watcher error for $conversationId: ${throwable.message}")
     }
@@ -2790,6 +2889,7 @@ class HermesGateway internal constructor(
         suspend fun attachmentRpc(method: String, fields: JsonObjectBuilder.() -> Unit = {}): JsonObject {
             val timeoutMs = when (method) {
                 "image.attach_bytes", "file.attach" -> ATTACHMENT_UPLOAD_TIMEOUT_MS
+                "image.list", "image.queue" -> ATTACHMENT_QUEUE_PROBE_TIMEOUT_MS
                 else -> ATTACHMENT_CONTROL_TIMEOUT_MS
             }
             val response = withTimeoutOrNull(timeoutMs) { rpc(method, sessionParams(fields)) }
@@ -2856,20 +2956,90 @@ class HermesGateway internal constructor(
 
         val explicitAttachments get() = sessionAuthority
 
-        fun checkAttachmentQueue() {
-            if (!sessionAuthority && sessionId?.let(isAttachmentQueueUncertain) == true) {
-                throw IOException("此会话有未确认撤回的图片，请在原客户端检查待发送附件，或开启新会话。")
+        fun attachmentQueueRuntime(): String? = sessionId.takeUnless { sessionAuthority }
+
+        /** Returns the runtime whose queue still needs to be checked by the next upload. */
+        suspend fun checkAttachmentQueue(hasImage: Boolean): String? {
+            val runtime = attachmentQueueRuntime() ?: return null
+            val knownPaths = uncertainAttachmentPaths(runtime) ?: return null
+            val now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+            val (started, attempts) = attachmentQueueAttempts[runtime]
+                ?.takeIf { now - it.first < ATTACHMENT_QUEUE_RETRY_WINDOW_MS } ?: (now to 0)
+            if (attempts >= MAX_ATTACHMENT_QUEUE_ATTEMPTS) throw HermesAttachmentQueueException()
+            attachmentQueueAttempts[runtime] = started to (attempts + 1)
+
+            val listedPaths = listAttachmentQueue()
+            val paths = listedPaths ?: knownPaths
+            var remaining: Long? = null
+            if (paths.isNotEmpty()) {
+                val failedPaths = mutableSetOf<String>()
+                for (path in paths) {
+                    val result = runCatching { detachImage(path) }
+                    val error = result.exceptionOrNull()
+                    if (error != null) {
+                        if (error is CancellationException) throw error
+                        failedPaths.add(path)
+                        continue
+                    }
+                    remaining = result.getOrThrow().imageQueueCount()
+                }
+                if (failedPaths.isNotEmpty() && remaining != 0L) {
+                    markAttachmentQueueUncertain(runtime, failedPaths)
+                    throw HermesAttachmentQueueException()
+                }
             }
+            if (remaining == 0L || (remaining == null && listedPaths != null)) {
+                clearAttachmentQueueUncertain(runtime)
+                return null
+            }
+            if (paths.isNotEmpty()) markAttachmentQueueUncertain(runtime, emptySet())
+            if (hasImage) return runtime
+
+            // Legacy text-only submits can consume staged images and have no upload count to check.
+            val count = remaining ?: runCatching { detachImage("rikka-queue-check-${UUID.randomUUID()}") }
+                .getOrElse {
+                    if (it is CancellationException) throw it
+                    throw HermesAttachmentQueueException(it)
+                }.imageQueueCount()
+            if (count != 0L) throw HermesAttachmentQueueException()
+            clearAttachmentQueueUncertain(runtime)
+            return null
         }
 
-        fun markAttachmentQueueUncertain() {
-            sessionId?.let(this@HermesGateway.markAttachmentQueueUncertain)
+        suspend fun detachImage(path: String): JsonObject = attachmentRpc("image.detach") { put("path", path) }
+
+        private suspend fun listAttachmentQueue(): Set<String>? {
+            for (method in listOf("image.list", "image.queue")) {
+                if (method in unsupportedAttachmentQueueMethods) continue
+                val result = runCatching { attachmentRpc(method) }.getOrElse {
+                    if (it is CancellationException) throw it
+                    if (it is HermesRpcException && it.code == -32601L) unsupportedAttachmentQueueMethods.add(method)
+                    null
+                }
+                val entries = (result?.get("images") ?: result?.get("paths") ?: result?.get("queue")
+                    ?: result?.get("attachments")) as? JsonArray ?: continue
+                val paths = entries.mapNotNull { entry ->
+                    when (entry) {
+                        is JsonObject -> entry.string("path")
+                        is JsonPrimitive -> entry.takeIf { it.isString }?.contentOrNull
+                        else -> null
+                    }?.takeIf(String::isNotBlank)
+                }
+                val count = result?.imageQueueCount()
+                if (paths.size == entries.size && (count == null || count == paths.size.toLong())) {
+                    return paths.toSet()
+                }
+            }
+            return null
+        }
+
+        fun checkCanSubmit() {
+            if (sessionId == null) throw IOException("会话尚未连接")
+            check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
         }
 
         fun submit(text: String, images: List<JsonObject> = emptyList(), ack: CompletableDeferred<Unit>? = null): Flow<StreamChunk> {
-            if (sessionId == null) throw IOException("会话尚未连接")
-            checkAttachmentQueue()
-            check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
+            checkCanSubmit()
             clearExpiredCardsForConversation()
             justFinishedTurn = false
             lastTurnEnded = false
@@ -3593,9 +3763,64 @@ class HermesGateway internal constructor(
             string("user_summary")?.isNotBlank() == true
     }
 
-    fun submit(text: String): Flow<StreamChunk> = synchronized(stateLock) {
-        val current = connection ?: throw IOException("网关未连接")
-        current.submit(text)
+    /** Wire queue recovery to the same preferences used by the session directory. */
+    fun persistAttachmentQueueRecovery(context: Context) {
+        attachmentQueueStorage = HermesProvider.preferences(context)
+    }
+
+    private fun attachmentQueueKeys(runtime: String): List<String> {
+        val prefix = "$connectionKey:server:" + (profile?.takeIf(String::isNotBlank)?.let { "$it:" } ?: "")
+        return listOfNotNull("local:$conversationId", currentStoredSessionId)
+            .distinct()
+            .map { "$prefix$it:uncertain:$runtime" }
+    }
+
+    private fun uncertainAttachmentPaths(runtime: String): Set<String>? {
+        val storage = attachmentQueueStorage
+        if (storage == null) {
+            if (runtime in attachmentQueues) return attachmentQueues[runtime]
+            return emptySet<String>().takeIf { isAttachmentQueueUncertain(runtime) }
+        }
+        val keys = attachmentQueueKeys(runtime).filter { storage.getBoolean(it, false) }
+        if (keys.isEmpty()) return null
+        return keys.flatMap { storage.getStringSet("$it:paths", null).orEmpty() }.toSet()
+    }
+
+    private fun markAttachmentQueueUncertain(runtime: String, paths: Set<String>) {
+        val storage = attachmentQueueStorage
+        if (storage == null) {
+            attachmentQueues[runtime] = paths
+            markAttachmentQueueUncertain(runtime)
+            return
+        }
+        val keys = attachmentQueueKeys(runtime)
+        val edit = storage.edit()
+        for (key in keys.dropLast(1)) edit.remove(key).remove("$key:paths")
+        val key = keys.last()
+        edit.putBoolean(key, true).putStringSet("$key:paths", paths).commit()
+    }
+
+    private fun clearAttachmentQueueUncertain(runtime: String) {
+        val storage = attachmentQueueStorage
+        if (storage == null) {
+            attachmentQueues[runtime] = null
+        } else {
+            val edit = storage.edit()
+            for (key in attachmentQueueKeys(runtime)) edit.remove(key).remove("$key:paths")
+            edit.commit()
+        }
+        attachmentQueueAttempts.remove(runtime)
+    }
+
+    suspend fun submit(text: String): Flow<StreamChunk> = submissionMutex.withLock {
+        val current = synchronized(stateLock) {
+            (connection ?: throw IOException("网关未连接")).also { it.checkCanSubmit() }
+        }
+        withContext(Dispatchers.IO) { current.checkAttachmentQueue(hasImage = false) }
+        synchronized(stateLock) {
+            if (connection !== current) throw IOException("发送期间 Hermes 连接已断开")
+            current.submit(text)
+        }
     }
 
     suspend fun submitAttachments(
@@ -3603,20 +3828,31 @@ class HermesGateway internal constructor(
         attachments: List<HermesAttachment>,
         remembered: (String, UIMessagePart) -> Unit,
     ): Flow<StreamChunk> = withContext(Dispatchers.IO) {
+        submissionMutex.withLock { submitAttachmentsLocked(text, attachments, remembered) }
+    }
+
+    private suspend fun submitAttachmentsLocked(
+        text: String,
+        attachments: List<HermesAttachment>,
+        remembered: (String, UIMessagePart) -> Unit,
+    ): Flow<StreamChunk> {
         if (attachments.count(HermesAttachment::isImage) > 10) {
             throw IOException("Hermes 每条消息最多支持 10 张图片。")
         }
         val current = connectIfNeeded() ?: throw IOException("网关未连接")
-        current.checkAttachmentQueue()
+        synchronized(stateLock) { current.checkCanSubmit() }
         val explicit = current.explicitAttachments
+        val queueRuntime = current.attachmentQueueRuntime()
         val images = mutableListOf<JsonObject>()
         val queuedPaths = mutableListOf<String>()
         val refs = mutableListOf<String>()
         val localParts = mutableMapOf<String, UIMessagePart>()
         var imageRequestPending = false
+        var unexpectedQueueCount = false
         val ack = CompletableDeferred<Unit>()
-        try {
+        return try {
             if (!explicit) current.attachmentRpc("session.activate") { put("omit_messages", true) }
+            val verifyQueueRuntime = current.checkAttachmentQueue(attachments.any(HermesAttachment::isImage))
             for (attachment in attachments.filterNot { it.isImage }) {
                 val dataUrl = "data:${attachment.mime};base64,${attachment.readBase64()}"
                 val result = current.attachmentRpc("file.attach") {
@@ -3629,11 +3865,14 @@ class HermesGateway internal constructor(
                 localParts[ref.removePrefix("@file:").referenceValue()] = attachment.part
             }
             for (attachment in attachments.filter { it.isImage }) {
-                val data = attachment.readBase64()
+                val compressed = attachment.compressImageForUpload()
+                val filename = if (compressed != null) "${attachment.name.substringBeforeLast('.')}.jpg" else attachment.name
+                val data = compressed?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: attachment.readBase64()
+                currentCoroutineContext().ensureActive()
                 imageRequestPending = !explicit
                 val result = try {
                     current.attachmentRpc("image.attach_bytes") {
-                        put("filename", attachment.name)
+                        put("filename", filename)
                         put("content_base64", data)
                     }
                 } catch (e: HermesRpcException) {
@@ -3651,10 +3890,10 @@ class HermesGateway internal constructor(
                     })
                 } else {
                     queuedPaths.add(path)
-                    val count = (result["count"] as? JsonPrimitive)?.longOrNull
-                    if (count != null && count != queuedPaths.size.toLong()) {
-                        current.markAttachmentQueueUncertain()
-                        throw IOException("Hermes 会话已有待发送图片，请先在原客户端处理")
+                    val count = result.imageQueueCount()
+                    if ((count != null || verifyQueueRuntime != null) && count != queuedPaths.size.toLong()) {
+                        unexpectedQueueCount = true
+                        throw HermesAttachmentQueueException()
                     }
                 }
                 localParts[path] = attachment.part
@@ -3674,18 +3913,20 @@ class HermesGateway internal constructor(
                 failTurn(timeout)
                 throw timeout
             }
+            verifyQueueRuntime?.let(::clearAttachmentQueueUncertain)
             localParts.forEach(remembered)
             chunks
         } catch (e: Exception) {
-            val rollbackFailed = withContext(NonCancellable) {
-                queuedPaths.asReversed().map { path ->
-                    runCatching { current.attachmentRpc("image.detach") { put("path", path) } }.isFailure
-                }.any { it }
+            val failedPaths = withContext(NonCancellable) {
+                queuedPaths.asReversed().filter { path ->
+                    runCatching { current.detachImage(path) }.isFailure
+                }.toSet()
             }
-            if (imageRequestPending || rollbackFailed) {
-                current.markAttachmentQueueUncertain()
-                if (e is CancellationException) throw e
-                throw IOException("图片撤回状态未确认，请在原客户端检查待发送附件", e)
+            if (queueRuntime != null && (imageRequestPending || unexpectedQueueCount || failedPaths.isNotEmpty())) {
+                markAttachmentQueueUncertain(queueRuntime, failedPaths)
+                if (e !is CancellationException && e !is SocketTimeoutException && e !is HermesAttachmentQueueException) {
+                    throw HermesAttachmentQueueException(e)
+                }
             }
             throw e
         }
