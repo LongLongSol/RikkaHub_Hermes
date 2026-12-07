@@ -43,6 +43,7 @@ import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAttachmentQueueException
 import me.rerere.ai.provider.providers.hermes.HermesAuthException
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
@@ -841,23 +842,21 @@ class HermesSessionHub(
         handle.turnMutex.withLock {
             gateway.ensureConnected()
             currentCoroutineContext().ensureActive()
-            val chunks = if (attachmentParts.isNotEmpty()) {
-                val hasImage = attachmentParts.any { it is UIMessagePart.Image }
-                val attachments = attachmentParts.map { it.hermesAttachment() }
-                try {
-                    gateway.submitAttachments(text, attachments) { ref, part ->
+            val chunks = try {
+                if (attachmentParts.isEmpty()) {
+                    gateway.submit(text)
+                } else {
+                    gateway.submitAttachments(text, attachmentParts.map { it.hermesAttachment() }) { ref, part ->
                         val sid = gateway.currentStoredSessionId ?: "local:$conversationId"
                         sessions.rememberAttachment(sid, ref, part, profile = target.profileName)
                     }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    val mapped = IOException(e.hermesAttachmentMessage(hasImage = hasImage), e)
-                    gateway.failTurn(mapped)
-                    handle.recordError(mapped)
-                    throw mapped
                 }
-            } else {
-                gateway.submit(text)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (attachmentParts.isEmpty() && e !is HermesAttachmentQueueException) throw e
+                val hasImage = e is HermesAttachmentQueueException || attachmentParts.any { it is UIMessagePart.Image }
+                // ChatService reports turn failures. The Hermes banner is also observed by ChatPage.
+                throw IOException(e.hermesAttachmentMessage(hasImage = hasImage), e)
             }
             try {
                 coroutineScope {
@@ -1513,6 +1512,7 @@ class HermesSessionHub(
             target: HermesTarget,
             serverSessionId: String?,
         ) {
+            gw.persistAttachmentQueueRecovery(context)
             gateway = gw
             activeGatewayKey = key
             gatewayForwardJobs = listOf(

@@ -14,6 +14,7 @@ import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.providers.hermes.HermesAttachment
+import me.rerere.ai.provider.providers.hermes.HermesAttachmentQueueException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.files.FileUtils
@@ -306,6 +307,7 @@ private fun InputStream.readAttachmentInto(output: ByteArrayOutputStream, label:
 }
 
 fun Exception.hermesAttachmentMessage(hasImage: Boolean = true): String {
+    if (this is HermesAttachmentQueueException) return message.orEmpty()
     val rpcCode = (this as? HermesRpcException)?.code
     if (rpcCode != null) {
         return when (rpcCode) {
