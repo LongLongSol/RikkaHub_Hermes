@@ -63,6 +63,7 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -790,25 +791,141 @@ class HermesSessionHub(
     /**
      * 删除远端 Hermes 会话：
      * - 未绑定远端会话 ID（本地尚未发送过）直接返回；
+     * - 若本进程内存在活跃运行时句柄，先经共享通道关闭服务端运行时再删；
+     * - 遇到 4023（活跃会话拒绝删除）时自动 `session.close` + 有界等待 + 重试一次；
      * - 服务端已不存在（4007 / not found）按幂等成功处理；
-     * - 服务端返回活跃占用（4023）或其他错误时向上抛出，绝不假删除。
+     * - 其他错误（含重试后仍 4023）保留人话错误向上抛出，绝不假删除。
      */
     suspend fun deleteRemote(conversationId: Uuid, target: HermesTarget) {
-        handles.remove(conversationId)?.dispose()
-        val binding = registry.getByConversationId(conversationId) ?: return
+        val binding = registry.getByConversationId(conversationId)
+        if (binding == null) {
+            handles.remove(conversationId)?.dispose()
+            return
+        }
+        val settings = settingsStore.awaitLoaded()
+        val effectiveTarget = resolveTargetForBinding(settings, binding, fallback = target) ?: target
+        deleteRemoteByServerId(
+            conversationId = conversationId,
+            serverSessionId = binding.serverSessionId,
+            target = effectiveTarget,
+        )
+    }
+
+    /**
+     * 删除侧问的远端 Hermes 会话，并与普通对话删除共用同一套关闭运行时 + 4023 重试逻辑。
+     *
+     * 前置强校验仅保留「侧问索引里该条目仍存在」；`binding` 缺失或 `providerId`/`profileKey`
+     * 不一致不再阻断删除：
+     * - `binding` 存在且 `serverSessionId` 与索引不一致：先校验不指向父对话且不与其他侧问冲突，
+     *   再以 `binding.serverSessionId` 为准并顺手修正 `SideQuestionIndex`；
+     * - `binding` 不存在：直接使用索引里的 `serverSessionId`（侧问定义即为服务端分支会话 ID）。
+     */
+    suspend fun deleteSideQuestionRemote(
+        entry: HermesSideQuestion,
+        fallbackTarget: HermesTarget? = null,
+    ) {
+        val indexed = sideQuestions.byConversationId(entry.conversationId)
+        check(indexed != null) { "侧问列表中已不存在该条目" }
+        val conversationId = Uuid.parse(indexed.conversationId)
+        val settings = settingsStore.awaitLoaded()
+        val binding = registry.getByConversationId(conversationId)
+
+        val effectiveServerSessionId = when {
+            binding == null || binding.serverSessionId.isBlank() -> indexed.serverSessionId
+            binding.serverSessionId == indexed.serverSessionId -> binding.serverSessionId
+            else -> {
+                val parentId = runCatching { Uuid.parse(indexed.parentConversationId) }.getOrNull()
+                val parentServerId = parentId?.let { pid ->
+                    handles[pid]?.currentServerSessionId() ?: registry.getByConversationId(pid)?.serverSessionId
+                }
+                val conflict = sideQuestions.byServerId(binding.serverSessionId)
+                check(
+                    binding.conversationId == indexed.conversationId &&
+                        binding.conversationId != indexed.parentConversationId &&
+                        (parentServerId == null || binding.serverSessionId != parentServerId) &&
+                        (conflict == null || conflict.conversationId == indexed.conversationId),
+                ) { "侧问会话映射冲突，已中止删除以防误删其他会话" }
+                val rebound = sideQuestions.rebindServerSessionId(indexed.conversationId, binding.serverSessionId)
+                check(rebound != null) { "侧问会话映射冲突，已中止删除以防误删其他会话" }
+                rebound.serverSessionId
+            }
+        }
+        check(effectiveServerSessionId.isNotBlank()) { "侧问缺少服务端会话 ID" }
+
+        val conversationTarget = conversationRepo.getConversationById(conversationId)
+            ?.let { settings.resolveHermesTarget(it) }
+        val parentTarget = runCatching { Uuid.parse(indexed.parentConversationId) }
+            .getOrNull()
+            ?.let { conversationRepo.getConversationById(it) }
+            ?.let { settings.resolveHermesTarget(it) }
+        val resolvedFallback = conversationTarget ?: fallbackTarget ?: parentTarget
+        val target = if (binding != null) {
+            resolveTargetForBinding(settings, binding, fallback = resolvedFallback)
+        } else {
+            resolvedFallback
+        }
+        check(target != null) { "未找到可用的 Hermes 连接配置" }
+
+        deleteRemoteByServerId(
+            conversationId = conversationId,
+            serverSessionId = effectiveServerSessionId,
+            target = target,
+        )
+    }
+
+    private fun resolveTargetForBinding(
+        settings: Settings,
+        binding: HermesSessionBinding,
+        fallback: HermesTarget?,
+    ): HermesTarget? {
+        val provider = settings.providers
+            .filterIsInstance<ProviderSetting.Hermes>()
+            .firstOrNull { it.id.toString() == binding.providerId && it.enabled && hasCredentials(it) }
+        val model = provider?.models?.firstOrNull()
+        if (provider != null && model != null) {
+            return HermesTarget(
+                provider = provider,
+                model = model,
+                profileName = normalizeHermesProfileParam(binding.profileKey),
+            )
+        }
+        return fallback
+    }
+
+    private suspend fun deleteRemoteByServerId(
+        conversationId: Uuid,
+        serverSessionId: String,
+        target: HermesTarget,
+    ) {
+        val localHandle = handles.remove(conversationId)
         val sessions = sessionsFor(target.provider)
+        val localRuntimeId = try {
+            if (localHandle != null) {
+                sessions.attachedRuntimeId(serverSessionId)
+            } else {
+                null
+            }
+        } finally {
+            localHandle?.dispose()
+        }
         try {
-            sessions.delete(binding.serverSessionId, profile = target.profileName)
+            sessions.delete(
+                id = serverSessionId,
+                profile = target.profileName,
+                closeRuntimeFirst = localHandle != null,
+                knownRuntimeId = localRuntimeId,
+            )
         } catch (e: HermesRpcException) {
             val msg = e.message?.lowercase().orEmpty()
-            val notFound = e.code == 4007L || e.code == 404L || "not found" in msg || "不存在" in msg
+            val notFound = e.code == 4007L || e.code == 404L || e.reason == "not_found" ||
+                "not found" in msg || "找不到" in msg || "不存在" in msg
             if (!notFound) throw e
+            sessions.clearLocalSessionMetadata(serverSessionId, target.profileName)
         }
         registry.removeByConversationId(conversationId)
-        // 删掉的如果本身是侧问，索引里那条也跟着失效：不清掉的话右屏会留一条点不开的条目。
-        sideQuestions.byConversationId(conversationId.toString())?.let {
-            sideQuestions.remove(it.serverSessionId)
-        }
+        // 显式从侧问索引移除，不再依赖后续刷新兜底。
+        sideQuestions.remove(serverSessionId)
+        sideQuestions.removeByConversationId(conversationId.toString())
     }
 
     /**

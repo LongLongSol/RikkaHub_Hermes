@@ -85,7 +85,7 @@ import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.SideQuestionIndex
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
@@ -176,7 +176,7 @@ internal fun RightBrowserScreen(
     val appScope = koinInject<AppScope>()
     val chatService = koinInject<ChatService>()
     val settingsStore = koinInject<SettingsStore>()
-    val sessionRegistry = koinInject<HermesSessionRegistry>()
+    val hermesSessionHub = koinInject<HermesSessionHub>()
     val sideQuestionIndex = koinInject<SideQuestionIndex>()
     val toaster = LocalToaster.current
     val recentDiffs = remember(conversation.messageNodes) {
@@ -204,17 +204,19 @@ internal fun RightBrowserScreen(
 
         appScope.launch {
             val failureMessage = "删除侧问 ${entry.label} 失败"
+            var deletedRemote = false
             try {
+                // 仅保留必要校验：侧问索引中该条目必须仍存在；binding 缺失或字段不一致交由 hub 尽力校验与修正。
+                check(sideQuestionIndex.byConversationId(entry.conversationId) != null) { "侧问列表中已不存在该条目" }
                 val id = Uuid.parse(entry.conversationId)
                 val settings = settingsStore.awaitLoaded()
-                val target = chatService.getConversation(id)?.let { settings.resolveHermesTarget(it) }
-                val binding = sessionRegistry.getByConversationId(id)
-                // ChatService can delete local metadata alone when the Hermes target or binding is missing.
-                check(
-                    sideQuestionIndex.byConversationId(entry.conversationId)?.serverSessionId == entry.serverSessionId &&
-                        target != null && binding != null && binding.serverSessionId == entry.serverSessionId &&
-                        binding.providerId == target.provider.id.toString() && binding.profileKey == target.profileKey,
-                ) { "找不到匹配的 Hermes 会话" }
+                val fallbackTarget = chatService.getConversation(id)?.let { settings.resolveHermesTarget(it) }
+                    ?: settings.resolveHermesTarget(conversation)
+                chatService.stopGeneration(id)
+                hermesSessionHub.deleteSideQuestionRemote(entry, fallbackTarget = fallbackTarget)
+                deletedRemote = true
+                // 显式移除侧问索引条目，不依赖后续同步刷新。
+                sideQuestionIndex.removeByConversationId(entry.conversationId)
                 val deleted = chatService.deleteConversation(id)
                 if (!deleted || sideQuestionIndex.byConversationId(entry.conversationId) != null) {
                     toaster.show(failureMessage, type = ToastType.Error)
@@ -228,7 +230,7 @@ internal fun RightBrowserScreen(
             } finally {
                 onStateChange { latest ->
                     val updated = latest.copy(deletingSideQuestionId = null)
-                    if (sideQuestionIndex.byConversationId(entry.conversationId) == null) {
+                    if (deletedRemote || sideQuestionIndex.byConversationId(entry.conversationId) == null) {
                         updated.closeSideQuestionTab(entry.conversationId)
                     } else {
                         updated
