@@ -423,9 +423,18 @@ class HermesGatewayTest {
             val chunks = withTimeout(2_000L) { collectedDeferred.await() }
             val text = chunks.filterIsInstance<StreamChunk.TextDelta>().joinToString("") { it.text }
             assertEquals("Resumed output", text)
-            val approvalEnd = chunks.filterIsInstance<StreamChunk.ServerToolEnd>().single()
-            assertEquals(ServerToolStatus.COMPLETED, approvalEnd.status)
-            assertEquals("已允许", approvalEnd.metadata?.string("summary"))
+            val endsById = chunks.filterIsInstance<StreamChunk.ServerToolEnd>().groupBy { it.id }
+            assertEquals(1, endsById.size)
+            val (toolCallId, approvalEnds) = endsById.entries.single()
+            assertTrue("Expected prm_cold toolCallId, got $toolCallId", "prm_cold" in toolCallId)
+            assertTrue(
+                "Must not emit ServerToolEnd(FAILED) for confirmed approval: $approvalEnds",
+                approvalEnds.none { it.status == ServerToolStatus.FAILED },
+            )
+            assertEquals(1, approvalEnds.size)
+            assertEquals(ServerToolStatus.COMPLETED, approvalEnds.single().status)
+            assertEquals("已提交：允许", approvalEnds.single().metadata?.string("summary"))
+            assertNull(HermesGateway.pending.value.values.firstOrNull { it.conversationId == conversationId })
 
             watcher.cancelAndJoin()
             collector.cancelAndJoin()
@@ -435,7 +444,7 @@ class HermesGatewayTest {
     }
 
     @Test
-    fun `P1-6 unconfirmed answer timeout does not emit FAILED before server confirmation`() = runBlocking {
+    fun `P1-6 unconfirmed answer timeout settles timeline without keeping the card`() = runBlocking {
         val harness = FakeHermesServer()
         val conversationId = UUID.randomUUID().toString()
         val gateway = harness.newGateway(
@@ -473,37 +482,36 @@ class HermesGatewayTest {
                 HermesGateway.pending.value.values.single { it.conversationId == conversationId }
             }
 
-            // Server never responds to the first attempt -> local ack timeout expires.
+            // Server never responds to the attempt -> local ack timeout expires.
             val firstResult = ask.answer(buildJsonObject { put("choice", "once") })
             assertTrue("Expected Unconfirmed on timeout, got $firstResult", firstResult is HermesAnswerResult.Unconfirmed)
             ws.awaitClientMethod("approval.respond")
-            delay(50L)
 
-            // Crucially: NO ServerToolEnd(FAILED) was emitted, and approval card remains available to retry!
-            assertTrue(
-                "Must not emit ServerToolEnd(FAILED) before server confirmation: $collected",
-                collected.filterIsInstance<StreamChunk.ServerToolEnd>().isEmpty(),
-            )
-            assertNotNull(
-                "Pending request must stay available for retry",
+            // Under optimistic submission, tapping immediately removes the card and ack timeout does not keep/restore it.
+            assertNull(
+                "Approval card must not remain in pending after ack timeout",
                 HermesGateway.pending.value.values.firstOrNull { it.conversationId == conversationId },
             )
-
-            // Retry succeeds -> transitions cleanly to COMPLETED.
-            val retryDeferred = async(Dispatchers.Default) {
-                ask.answer(buildJsonObject { put("choice", "once") })
+            // Timeline settles on ack timeout itself (before turn.end): initial submission + unconfirmed update on the same id.
+            withTimeout(2_000L) {
+                while (collected.filterIsInstance<StreamChunk.ServerToolEnd>().size < 2) delay(10)
             }
-            val retryReq = ws.awaitClientMethod("approval.respond")
-            ws.replyResult(retryReq.id, buildJsonObject { put("status", "resolved") })
-            assertEquals(HermesAnswerResult.Confirmed, withTimeout(2_000L) { retryDeferred.await() })
 
             ws.emitEvent("turn.end", "rt-1", buildJsonObject {})
             withTimeout(2_000L) { collectJob.join() }
 
-            val toolEnds = collected.filterIsInstance<StreamChunk.ServerToolEnd>()
-            assertEquals(1, toolEnds.size)
-            assertEquals(ServerToolStatus.COMPLETED, toolEnds.single().status)
-            assertEquals("已允许", toolEnds.single().metadata?.string("summary"))
+            val endsById = collected.filterIsInstance<StreamChunk.ServerToolEnd>().groupBy { it.id }
+            assertEquals(1, endsById.size)
+            val (toolCallId, toolEnds) = endsById.entries.single()
+            assertTrue("Expected prm_timeout toolCallId, got $toolCallId", "prm_timeout" in toolCallId)
+            assertEquals(2, toolEnds.size)
+            assertTrue(
+                "Must not emit ServerToolEnd(FAILED) on ack timeout: $toolEnds",
+                toolEnds.none { it.status == ServerToolStatus.FAILED },
+            )
+            assertTrue(toolEnds.all { it.status == ServerToolStatus.COMPLETED })
+            assertEquals("已提交：允许", toolEnds.first().metadata?.string("summary"))
+            assertEquals("已提交：允许（未收到服务端确认）", toolEnds.last().metadata?.string("summary"))
         } finally {
             gateway.close()
         }
@@ -581,12 +589,27 @@ class HermesGatewayTest {
 
             ws.emitEvent("turn.end", "rt-1", buildJsonObject {})
             val chunks = withTimeout(2_000L) { chunksDeferred.await() }
-            val ends = chunks.filterIsInstance<StreamChunk.ServerToolEnd>()
-            assertEquals(3, ends.size)
-            for (end in ends) {
-                assertEquals(ServerToolStatus.COMPLETED, end.status)
-                assertEquals("已在其他客户端处理", end.metadata?.string("summary"))
+            val endsById = chunks.filterIsInstance<StreamChunk.ServerToolEnd>().groupBy { it.id }
+            assertEquals(3, endsById.size)
+            assertTrue(
+                "Must not emit ServerToolEnd(FAILED) in multi-client race: $endsById",
+                endsById.values.flatten().none { it.status == ServerToolStatus.FAILED },
+            )
+
+            // Cases 1 & 2: local tap submitted optimistically before server reported handled elsewhere.
+            for (promptId in listOf("prm_race_1", "prm_race_2")) {
+                val group = endsById.entries.single { promptId in it.key }.value
+                assertEquals("Expected optimistic submit + settled end for $promptId: $group", 2, group.size)
+                assertTrue(group.all { it.status == ServerToolStatus.COMPLETED })
+                assertEquals("已提交：允许", group.first().metadata?.string("summary"))
+                assertEquals("已在其他客户端处理", group.last().metadata?.string("summary"))
             }
+
+            // Case 3: server settled before local tap, so answer() returned HandledElsewhere immediately without submitting.
+            val race3Group = endsById.entries.single { "prm_race_3" in it.key }.value
+            assertEquals("Expected only settled end for prm_race_3: $race3Group", 1, race3Group.size)
+            assertEquals(ServerToolStatus.COMPLETED, race3Group.single().status)
+            assertEquals("已在其他客户端处理", race3Group.single().metadata?.string("summary"))
         } finally {
             gateway.close()
         }
