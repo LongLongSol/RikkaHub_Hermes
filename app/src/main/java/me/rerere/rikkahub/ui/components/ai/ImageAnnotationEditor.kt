@@ -1,33 +1,28 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import android.net.Uri
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -43,7 +38,6 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.BubbleChat
-import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
@@ -56,11 +50,12 @@ import java.io.IOException
 
 private data class AnnotationEdit(
     val page: Int,
-    val index: Int?,
-    val x: Float,
-    val y: Float,
+    val index: Int,
+    val position: Offset,
     val text: String = "",
 )
+
+private data class AnnotationDrag(val page: Int, val index: Int, val position: Offset)
 
 @Composable
 internal fun ImageAnnotationEditor(
@@ -70,22 +65,19 @@ internal fun ImageAnnotationEditor(
     canDraw: Boolean,
     onDismiss: () -> Unit,
 ) {
-    val images = remember {
-        mutableStateListOf<UIMessagePart.Image>().apply {
-            addAll(state.messageContent.filterIsInstance<UIMessagePart.Image>())
-        }
-    }
+    val images = remember { state.messageContent.filterIsInstance<UIMessagePart.Image>() }
     if (images.isEmpty()) return
     val initialPage = remember { images.indexOfFirst { it === start }.coerceAtLeast(0) }
     val annotations = remember { mutableStateMapOf<Int, List<ImageAnnotation>>() }
     val drawings = remember { mutableStateMapOf<Int, Uri>() }
     var annotating by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AnnotationEdit?>(null) }
+    var dragging by remember { mutableStateOf<AnnotationDrag?>(null) }
+    var dismissAfterDrawing by remember { mutableStateOf(false) }
     var drawingOn by remember { mutableStateOf<Int?>(null) }
     var preparingDrawing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
-    val saved = stringResource(R.string.image_preview_saved)
     val saveFailed = stringResource(R.string.image_preview_save_failed)
 
     DisposableEffect(filesManager) {
@@ -94,61 +86,144 @@ internal fun ImageAnnotationEditor(
 
     fun notes(page: Int) = annotations[page] ?: images[page].imageAnnotations()
 
-    fun save(page: Int) {
-        val part = images[page]
-        val parts = state.messageContent
-        val index = parts.indexOfFirst { it === part }
-        if (index < 0) {
-            toaster.show(saveFailed, type = ToastType.Error)
+    fun positionOf(edit: AnnotationEdit): Offset =
+        dragging?.takeIf { it.page == edit.page && it.index == edit.index }?.position ?: edit.position
+
+    fun saveAndDismiss() {
+        editing = null
+        if (preparingDrawing) {
+            dismissAfterDrawing = true
             return
         }
-        val drawing = drawings.remove(page)
-        val updated = part.copy(url = drawing?.toString() ?: part.url).withImageAnnotations(notes(page))
-        state.messageContent = parts.toMutableList().apply { this[index] = updated }
-        images[page] = updated
-        annotations.remove(page)
-        if (
-            drawing != null && state.shouldDeleteFileOnRemove(part) &&
-            state.messageContent.none { it is UIMessagePart.Image && it.url == part.url }
-        ) {
-            filesManager.deleteChatFiles(listOf(part.url.toUri()))
+
+        val changedPages = annotations.keys + drawings.keys
+        if (changedPages.isNotEmpty()) {
+            val parts = state.messageContent
+            val updatedParts = parts.toMutableList()
+            val replacedImages = mutableListOf<UIMessagePart.Image>()
+            var missingImage = false
+            for (page in changedPages) {
+                val part = images[page]
+                val index = parts.indexOfFirst { it === part }
+                if (index < 0) {
+                    missingImage = true
+                    continue
+                }
+                val drawing = drawings.remove(page)
+                updatedParts[index] = part.copy(url = drawing?.toString() ?: part.url)
+                    .withImageAnnotations(notes(page))
+                if (drawing != null) replacedImages.add(part)
+            }
+            state.messageContent = updatedParts
+            val remainingImageUrls = updatedParts.filterIsInstance<UIMessagePart.Image>().map { it.url }.toSet()
+            val obsoleteDrawings = replacedImages
+                .filter { it.url !in remainingImageUrls && state.shouldDeleteFileOnRemove(it) }
+                .map { it.url.toUri() }
+                .distinct()
+            if (obsoleteDrawings.isNotEmpty()) filesManager.deleteChatFiles(obsoleteDrawings)
+            if (missingImage) toaster.show(saveFailed, type = ToastType.Error)
         }
-        toaster.show(saved, type = ToastType.Success)
+        onDismiss()
     }
 
+    LaunchedEffect(preparingDrawing, dismissAfterDrawing) {
+        if (!preparingDrawing && dismissAfterDrawing) saveAndDismiss()
+    }
+
+    val activeEdit = editing
     ImagePreviewDialog(
         images = images.mapIndexed { page, part -> drawings[page]?.toString() ?: part.url },
         initialPage = initialPage,
-        onDismissRequest = onDismiss,
+        showCloseButton = true,
+        pageChangesEnabled = activeEdit == null,
+        onCanvasTap = if (activeEdit == null) null else ({
+            if (editing === activeEdit) editing = null
+        }),
+        onDismissRequest = ::saveAndDismiss,
         toolbar = if (!canDraw) null else { page ->
-            ImageAnnotationAction(HugeIcons.FloppyDisk, R.string.chat_page_save, enabled = !preparingDrawing) {
-                save(page)
-            }
             ImageAnnotationAction(
                 HugeIcons.BubbleChat,
                 R.string.image_preview_annotate,
                 enabled = !preparingDrawing,
                 selected = annotating,
             ) {
+                editing = null
                 annotating = !annotating
             }
             ImageAnnotationAction(HugeIcons.PaintBoard, R.string.image_preview_draw, enabled = !preparingDrawing) {
+                editing = null
                 drawingOn = page
             }
         },
-        imageOverlay = { page, imageSize ->
-            val notes = notes(page)
+        imageOverlay = { page, imageSize, currentPage ->
+            val pageNotes = notes(page)
+            val edit = activeEdit?.takeIf { it.page == page }
+            val draft = edit?.takeIf { it.index == pageNotes.size }
+            val pins = if (draft == null) pageNotes else pageNotes + ImageAnnotation(
+                x = draft.position.x,
+                y = draft.position.y,
+                text = "",
+            )
+            val drag = dragging?.takeIf { it.page == page }
+            val editable = currentPage && canDraw && !preparingDrawing
             ImageAnnotationOverlay(
                 imageSize = imageSize,
-                annotations = notes,
-                onPlace = if (canDraw && annotating && !preparingDrawing) { x, y ->
-                    editing = AnnotationEdit(page, null, x, y)
+                annotations = pins,
+                draggedIndex = drag?.index,
+                draggedPosition = drag?.position,
+                onPlace = if (editable && annotating && activeEdit == null) { position ->
+                    editing = AnnotationEdit(page, pageNotes.size, position)
                 } else null,
-                onOpen = if (canDraw && !preparingDrawing) { index ->
-                    val note = notes[index]
-                    editing = AnnotationEdit(page, index, note.x, note.y, note.text)
+                onOpen = if (editable) { index ->
+                    if (index != edit?.index) {
+                        val note = pageNotes[index]
+                        editing = AnnotationEdit(page, index, Offset(note.x, note.y), note.text)
+                    }
                 } else null,
+                onDrag = { index, position -> dragging = AnnotationDrag(page, index, position) },
+                onDragEnd = { index, position ->
+                    if (dragging?.let { it.page == page && it.index == index } == true) dragging = null
+                    if (position != null) {
+                        val latestNotes = notes(page)
+                        if (index < latestNotes.size) {
+                            annotations[page] = latestNotes.toMutableList().apply {
+                                this[index] = this[index].copy(x = position.x, y = position.y)
+                            }
+                        }
+                        val currentEdit = editing
+                        if (currentEdit?.page == page && currentEdit.index == index) {
+                            editing = currentEdit.copy(position = position)
+                        }
+                    }
+                },
             )
+        },
+        viewportOverlay = { page, zoom ->
+            val edit = activeEdit?.takeIf { it.page == page }
+            if (edit != null && zoom != null) {
+                key(edit.page, edit.index) {
+                    ImageAnnotationInput(
+                        position = positionOf(edit),
+                        zoom = zoom,
+                        initialText = edit.text,
+                        onConfirm = { text ->
+                            val position = positionOf(edit)
+                            val note = ImageAnnotation(position.x, position.y, text)
+                            annotations[page] = notes(page).toMutableList().apply {
+                                if (edit.index == size) add(note) else this[edit.index] = note
+                            }
+                            editing = null
+                        },
+                        onDelete = {
+                            val notes = notes(page)
+                            if (edit.index < notes.size) {
+                                annotations[page] = notes.toMutableList().apply { removeAt(edit.index) }
+                            }
+                            editing = null
+                        },
+                    )
+                }
+            }
         },
     )
 
@@ -179,26 +254,6 @@ internal fun ImageAnnotationEditor(
                         preparingDrawing = false
                     }
                 }
-            },
-        )
-    }
-
-    editing?.let { edit ->
-        ImageAnnotationInput(
-            edit = edit,
-            onDismiss = { editing = null },
-            onConfirm = { text ->
-                annotations[edit.page] = notes(edit.page).toMutableList().apply {
-                    val note = ImageAnnotation(edit.x, edit.y, text)
-                    if (edit.index == null) add(note) else this[edit.index] = note
-                }
-                editing = null
-            },
-            onDelete = {
-                edit.index?.let { index ->
-                    annotations[edit.page] = notes(edit.page).toMutableList().apply { removeAt(index) }
-                }
-                editing = null
             },
         )
     }
@@ -235,64 +290,4 @@ private fun RowScope.ImageAnnotationAction(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-private fun ImageAnnotationInput(
-    edit: AnnotationEdit,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-    onDelete: () -> Unit,
-) {
-    var text by remember(edit) {
-        mutableStateOf(TextFieldValue(edit.text, TextRange(edit.text.length)))
-    }
-    fun submit() {
-        val trimmed = text.text.trim()
-        if (trimmed.isNotEmpty()) onConfirm(trimmed)
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.image_preview_annotate)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .enterToSendKeyHandler(
-                            onSend = ::submit,
-                            onNewLine = {
-                                val start = text.selection.min.coerceIn(0, text.text.length)
-                                val end = text.selection.max.coerceIn(start, text.text.length)
-                                text = text.copy(
-                                    text = text.text.replaceRange(start, end, "\n"),
-                                    selection = TextRange(start + 1),
-                                    composition = null,
-                                )
-                            },
-                        ),
-                    label = { Text(stringResource(R.string.image_preview_annotation_text)) },
-                    minLines = 2,
-                    maxLines = 5,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { submit() }),
-                )
-                if (edit.index != null) {
-                    TextButton(onClick = onDelete) {
-                        Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = ::submit, enabled = text.text.isNotBlank()) {
-                Text(stringResource(R.string.confirm))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        },
-    )
 }
