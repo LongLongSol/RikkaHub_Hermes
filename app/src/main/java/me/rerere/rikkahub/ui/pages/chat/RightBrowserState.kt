@@ -4,6 +4,12 @@ import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 
 internal const val MaxSideQuestionTabs = 8
 
+internal enum class RightBrowserPresentation {
+    CLOSED,
+    PANEL,
+    FULLSCREEN,
+}
+
 internal enum class RightBrowserDestination(
     val title: String,
     val subtitle: String,

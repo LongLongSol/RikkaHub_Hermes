@@ -5,27 +5,42 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerState
@@ -60,20 +75,28 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -94,7 +117,6 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
-import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.R
@@ -204,6 +226,13 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val isBigScreen =
         windowAdaptiveInfo.width > windowAdaptiveInfo.height && windowAdaptiveInfo.width >= 1100.dp
 
+    var rightBrowserPresentation by rememberSaveable {
+        mutableStateOf(
+            if (sideQuestionRoute == null) RightBrowserPresentation.CLOSED else RightBrowserPresentation.PANEL,
+        )
+    }
+    var rightBrowserWidthFraction by rememberSaveable { mutableStateOf<Float?>(null) }
+
     // 进入大屏（永久抽屉）模式时重置抽屉状态为关闭，
     // 避免从横屏旋转回竖屏后，模态抽屉残留为打开状态且无法关闭（#1304）
     LaunchedEffect(isBigScreen) {
@@ -268,6 +297,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = true,
+                    rightBrowserPresentation = rightBrowserPresentation,
+                    onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                    rightBrowserWidthFraction = rightBrowserWidthFraction,
+                    onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
                     errors = errors,
                     sideQuestionRoute = sideQuestionRoute,
                     onDismissError = { vm.dismissError(it) },
@@ -279,6 +312,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         else -> {
             ModalNavigationDrawer(
                 drawerState = drawerState,
+                gesturesEnabled = rightBrowserPresentation == RightBrowserPresentation.CLOSED,
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
@@ -303,6 +337,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     assistant = assistant,
                     currentChatModel = currentChatModel,
                     bigScreen = false,
+                    rightBrowserPresentation = rightBrowserPresentation,
+                    onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                    rightBrowserWidthFraction = rightBrowserWidthFraction,
+                    onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
                     errors = errors,
                     sideQuestionRoute = sideQuestionRoute,
                     onDismissError = { vm.dismissError(it) },
@@ -316,6 +354,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     }
 }
 
+private val RightBrowserDefaultWidth = 300.dp
+private val RightBrowserMinWidth = 260.dp
+private val RightBrowserDividerWidth = 8.dp
+private const val RightBrowserMaxWidthFraction = 0.6f
+private const val RightBrowserSlideMillis = 250
+
 @Composable
 private fun ChatPageContent(
     onStartVoiceMode: () -> Unit,
@@ -324,6 +368,10 @@ private fun ChatPageContent(
     processingStatus: String? = null,
     setting: Settings,
     bigScreen: Boolean,
+    rightBrowserPresentation: RightBrowserPresentation,
+    onRightBrowserPresentationChange: (RightBrowserPresentation) -> Unit,
+    rightBrowserWidthFraction: Float?,
+    onRightBrowserWidthFractionChange: ((Float?) -> Float) -> Unit,
     conversation: Conversation,
     drawerState: DrawerState,
     navController: Navigator,
@@ -386,7 +434,11 @@ private fun ChatPageContent(
     }
     val allowAudioVideoAttachments = currentProvider is ProviderSetting.Google
 
-    var previewMode by rememberSaveable { mutableStateOf(sideQuestionRoute != null) }
+    val rightBrowserOpen = rightBrowserPresentation != RightBrowserPresentation.CLOSED
+    val rightBrowserFullscreen = rightBrowserPresentation == RightBrowserPresentation.FULLSCREEN
+    val rightBrowserInPanel = rightBrowserPresentation == RightBrowserPresentation.PANEL
+    fun closeRightBrowser() = onRightBrowserPresentationChange(RightBrowserPresentation.CLOSED)
+
     val rightBrowserState = vm.rightBrowserState
     fun openSideQuestion(entry: HermesSideQuestion, newlyCreated: Boolean = false) {
         val next = vm.rightBrowserState.openSideQuestion(entry)
@@ -407,17 +459,15 @@ private fun ChatPageContent(
         openSideQuestion(entry, newlyCreated = true)
         vm.consumeOpenedSideQuestion()
     }
-    val previewProgress = rememberPreviewSwipeProgress(previewMode)
-    val currentPreviewMode by rememberUpdatedState(previewMode)
+    val previewProgress = rememberPreviewSwipeProgress(rightBrowserInPanel)
+    val currentPreviewMode by rememberUpdatedState(rightBrowserInPanel)
+    val changeRightBrowserPresentation by rememberUpdatedState(onRightBrowserPresentationChange)
     val layoutDirection = LocalLayoutDirection.current
-    val layoutDirectionSign = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f
-    val showRightScreen by remember { derivedStateOf { previewProgress.value > 0f } }
-    val showCenterScreen by remember { derivedStateOf { previewProgress.value < 1f } }
     val focusManager = LocalFocusManager.current
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     var attachmentDrawerOpen by remember(conversation.id) { mutableStateOf(false) }
-    LaunchedEffect(previewMode) {
-        if (previewMode) {
+    LaunchedEffect(rightBrowserOpen) {
+        if (rightBrowserOpen) {
             attachmentDrawerOpen = false
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
@@ -456,39 +506,59 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
-    BackHandler(previewMode) {
-        val result = vm.rightBrowserState.navigateBack()
-        vm.updateRightBrowserState { result.state }
-        if (result.shouldExitRightScreen) {
-            previewMode = false
-        }
+    BackHandler(rightBrowserOpen) {
+        onRightBrowserPresentationChange(
+            if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
+        )
     }
 
+    val rightBrowserTransition = updateTransition(rightBrowserPresentation, label = "RightBrowser")
     Surface(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
-        Box(
+        val swipeModifier = if (!bigScreen && !rightBrowserFullscreen) {
+            Modifier.previewSwipeGesture(
+                progress = previewProgress,
+                scope = scope,
+                layoutDirection = layoutDirection,
+                canEnterPreview = { true },
+                isPreviewMode = { currentPreviewMode },
+                onPreviewModeChange = {
+                    changeRightBrowserPresentation(
+                        if (it) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
+                    )
+                },
+            )
+        } else {
+            Modifier
+        }
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .previewSwipeGesture(
-                    progress = previewProgress,
-                    scope = scope,
-                    layoutDirection = layoutDirection,
-                    canEnterPreview = { true },
-                    isPreviewMode = { currentPreviewMode },
-                    onPreviewModeChange = { previewMode = it },
-                ),
+                .then(swipeModifier),
         ) {
+            val splitWidth = (maxWidth - RightBrowserDividerWidth).coerceAtLeast(0.dp)
+            val maxPanelWidth = splitWidth * RightBrowserMaxWidthFraction
+            val minPanelWidth = RightBrowserMinWidth.coerceAtMost(maxPanelWidth)
+            fun splitPanelWidth(fraction: Float?) =
+                (fraction?.let { splitWidth * it } ?: RightBrowserDefaultWidth)
+                    .coerceIn(minPanelWidth, maxPanelWidth)
+
+            val panelWidth = if (bigScreen) {
+                splitPanelWidth(rightBrowserWidthFraction)
+            } else {
+                RightBrowserDefaultWidth.coerceAtMost(maxWidth)
+            }
+            val showSplit = bigScreen && rightBrowserInPanel && splitWidth > 0.dp
+            val centerRightInset = if (showSplit) panelWidth + RightBrowserDividerWidth else 0.dp
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        val p = previewProgress.value
-                        translationX = -p * size.width * layoutDirectionSign
-                        alpha = if (showCenterScreen) 1f - p * 0.4f else 0f
-                    },
+                    .absolutePadding(right = centerRightInset)
+                    .clipToBounds()
+                    .then(if (rightBrowserOpen) Modifier.clearAndSetSemantics {} else Modifier),
             ) {
                 AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
                 Scaffold(
@@ -507,11 +577,19 @@ private fun ChatPageContent(
                         showCapsuleBackground = listScrolledUnderTopBar,
                         onShowOverview = {
                             selectionState.selecting = false
-                            previewMode = true
+                            onRightBrowserPresentationChange(RightBrowserPresentation.PANEL)
+                        },
+                        onToggleRightBrowser = {
+                            if (rightBrowserOpen) {
+                                closeRightBrowser()
+                            } else {
+                                selectionState.selecting = false
+                                onRightBrowserPresentationChange(RightBrowserPresentation.PANEL)
+                            }
                         },
                         onExport = {
                             // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                            previewMode = false
+                            closeRightBrowser()
                             selectionState.start(conversation.messageNodes.map { it.id })
                         },
                         onDelete = {
@@ -589,7 +667,7 @@ private fun ChatPageContent(
                     hermesViewModel = vm,
                     attachmentDrawerOpen = attachmentDrawerOpen,
                     onAttachmentDrawerOpenChange = { attachmentDrawerOpen = it },
-                    allowKeyboardRestore = !previewMode,
+                    allowKeyboardRestore = !rightBrowserOpen,
                     attachmentDrawer = { dismiss ->
                         ChatFilesDrawer(
                             inputState = inputState,
@@ -798,46 +876,126 @@ private fun ChatPageContent(
         }
             }
 
-            if (showRightScreen) {
+            AnimatedVisibility(
+                visible = rightBrowserInPanel,
+                modifier = Modifier.matchParentSize().absolutePadding(right = centerRightInset),
+                enter = if (bigScreen) EnterTransition.None else fadeIn(tween(RightBrowserSlideMillis)),
+                exit = if (bigScreen) ExitTransition.None else fadeOut(tween(RightBrowserSlideMillis)),
+                label = "RightBrowserDismissArea",
+            ) {
+                val closeLabel = stringResource(R.string.right_browser_close_panel)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            val p = previewProgress.value
-                            translationX = (1f - p) * size.width * layoutDirectionSign
-                            alpha = 0.4f + p * 0.6f
-                        },
-                ) {
-                    RightBrowserScreen(
-                        conversation = conversation,
-                        isHermes = isHermes,
-                        isSideQuestion = isSideQuestion,
-                        sideQuestions = hermesSideQuestions,
-                        sideQuestionBusy = vm.sideQuestionBusy,
-                        sideQuestionError = vm.sideQuestionError,
-                        onCreateSideQuestion = {
-                            if (vm.rightBrowserState.canOpenSideQuestionTab) {
-                                vm.createHermesSideQuestion()
-                            } else {
-                                toaster.show(SideQuestionTabLimitMessage, type = ToastType.Warning)
+                        .background(
+                            if (bigScreen) Color.Transparent else MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f),
+                        )
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            role = Role.Button,
+                            onClickLabel = closeLabel,
+                            onClick = ::closeRightBrowser,
+                        )
+                        .semantics { contentDescription = closeLabel },
+                )
+            }
+
+            if (showSplit) {
+                val density = LocalDensity.current
+                val resizeLabel = stringResource(R.string.right_browser_resize_panel)
+                val fractionRange = (minPanelWidth / splitWidth)..RightBrowserMaxWidthFraction
+                Box(
+                    modifier = Modifier
+                        .align(AbsoluteAlignment.CenterRight)
+                        .absolutePadding(right = panelWidth)
+                        .fillMaxHeight()
+                        .width(RightBrowserDividerWidth)
+                        .draggable(
+                            orientation = Orientation.Horizontal,
+                            state = rememberDraggableState { delta ->
+                                onRightBrowserWidthFractionChange { fraction ->
+                                    val width = splitPanelWidth(fraction)
+                                    (width - with(density) { delta.toDp() })
+                                        .coerceIn(minPanelWidth, maxPanelWidth) / splitWidth
+                                }
+                            },
+                        )
+                        .semantics {
+                            contentDescription = resizeLabel
+                            progressBarRangeInfo = ProgressBarRangeInfo(panelWidth / splitWidth, fractionRange)
+                            setProgress { fraction ->
+                                onRightBrowserWidthFractionChange { fraction.coerceIn(fractionRange) }
+                                true
                             }
                         },
-                        onPromoteSideQuestion = vm::promoteHermesSideQuestion,
-                        onOpenSideQuestion = { openSideQuestion(it) },
-                        onRenameSideQuestion = vm::renameHermesSideQuestion,
-                        onDismissSideQuestionError = vm::dismissSideQuestionError,
-                        state = rightBrowserState,
-                        sideQuestionContent = { tabId, entry ->
-                            RightBrowserSideQuestion(
-                                entry = entry,
-                                tabScope = vm.sideQuestionTabScope(tabId),
-                                route = sideQuestionRoute?.takeIf { vm.routedSideQuestionTabId == tabId },
-                            )
-                        },
-                        onStateChange = vm::updateRightBrowserState,
-                        onExitRightScreen = { previewMode = false },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(1.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(width = 4.dp, height = 32.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.outline),
                     )
                 }
+            }
+
+            rightBrowserTransition.AnimatedVisibility(
+                visible = { it != RightBrowserPresentation.CLOSED },
+                modifier = Modifier.align(AbsoluteAlignment.CenterRight),
+                enter = if (bigScreen) EnterTransition.None else slideInHorizontally(
+                    animationSpec = tween(RightBrowserSlideMillis),
+                    initialOffsetX = { it },
+                ),
+                exit = if (bigScreen) ExitTransition.None else slideOutHorizontally(
+                    animationSpec = tween(RightBrowserSlideMillis),
+                    targetOffsetX = { it },
+                ),
+            ) {
+                val fullWidth = rightBrowserFullscreen ||
+                    (!rightBrowserOpen && rightBrowserTransition.currentState == RightBrowserPresentation.FULLSCREEN)
+                RightBrowserScreen(
+                    conversation = conversation,
+                    isHermes = isHermes,
+                    isSideQuestion = isSideQuestion,
+                    sideQuestions = hermesSideQuestions,
+                    sideQuestionBusy = vm.sideQuestionBusy,
+                    sideQuestionError = vm.sideQuestionError,
+                    onCreateSideQuestion = {
+                        if (vm.rightBrowserState.canOpenSideQuestionTab) {
+                            vm.createHermesSideQuestion()
+                        } else {
+                            toaster.show(SideQuestionTabLimitMessage, type = ToastType.Warning)
+                        }
+                    },
+                    onPromoteSideQuestion = vm::promoteHermesSideQuestion,
+                    onOpenSideQuestion = { openSideQuestion(it) },
+                    onRenameSideQuestion = vm::renameHermesSideQuestion,
+                    onDismissSideQuestionError = vm::dismissSideQuestionError,
+                    state = rightBrowserState,
+                    sideQuestionContent = { tabId, entry ->
+                        RightBrowserSideQuestion(
+                            entry = entry,
+                            tabScope = vm.sideQuestionTabScope(tabId),
+                            route = sideQuestionRoute?.takeIf { vm.routedSideQuestionTabId == tabId },
+                        )
+                    },
+                    onStateChange = vm::updateRightBrowserState,
+                    fullscreen = rightBrowserFullscreen,
+                    onToggleFullscreen = {
+                        onRightBrowserPresentationChange(
+                            if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.FULLSCREEN,
+                        )
+                    },
+                    onExitRightScreen = ::closeRightBrowser,
+                    modifier = Modifier.width(if (fullWidth) maxWidth else panelWidth),
+                )
             }
         }
 
@@ -931,6 +1089,7 @@ private fun TopBar(
     hazeState: HazeState,
     showCapsuleBackground: Boolean,
     onShowOverview: () -> Unit,
+    onToggleRightBrowser: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
     onUpdateTitle: (String) -> Unit,
@@ -1047,6 +1206,7 @@ private fun TopBar(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
                     onEditTitle = { titleState.open(conversation.title) },
                     onShowOverview = onShowOverview,
+                    onToggleRightBrowser = onToggleRightBrowser,
                     onExport = onExport,
                     onDelete = onDelete,
                 )
@@ -1109,6 +1269,7 @@ private fun ChatPageMenu(
     enabled: Boolean,
     onEditTitle: () -> Unit,
     onShowOverview: () -> Unit,
+    onToggleRightBrowser: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1142,8 +1303,19 @@ private fun ChatPageMenu(
     }
 
     Box {
-        IconButton(onClick = { expanded = true }) {
-            Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options))
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .combinedClickable(
+                    role = Role.Button,
+                    onClick = onToggleRightBrowser,
+                    onLongClickLabel = stringResource(R.string.more_options),
+                    onLongClick = { expanded = true },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(RightBrowserPanelIcon, stringResource(R.string.right_browser_open_panel))
         }
         DropdownMenuPopup(
             expanded = expanded,

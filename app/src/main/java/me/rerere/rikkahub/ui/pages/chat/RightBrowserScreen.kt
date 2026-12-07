@@ -51,8 +51,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -68,11 +73,11 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileEdit
+import me.rerere.hugeicons.stroke.Fullscreen
 import me.rerere.hugeicons.stroke.GridView
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Search01
@@ -92,6 +97,60 @@ import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
+internal val RightBrowserPanelIcon = ImageVector.Builder(
+    name = "RightBrowserPanel",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).path(fill = SolidColor(Color.Black), pathFillType = PathFillType.EvenOdd) {
+    moveTo(5f, 3f)
+    horizontalLineTo(19f)
+    curveTo(20.66f, 3f, 22f, 4.34f, 22f, 6f)
+    verticalLineTo(18f)
+    curveTo(22f, 19.66f, 20.66f, 21f, 19f, 21f)
+    horizontalLineTo(5f)
+    curveTo(3.34f, 21f, 2f, 19.66f, 2f, 18f)
+    verticalLineTo(6f)
+    curveTo(2f, 4.34f, 3.34f, 3f, 5f, 3f)
+    close()
+
+    moveTo(5f, 5f)
+    horizontalLineTo(11f)
+    verticalLineTo(19f)
+    horizontalLineTo(5f)
+    curveTo(4.45f, 19f, 4f, 18.55f, 4f, 18f)
+    verticalLineTo(6f)
+    curveTo(4f, 5.45f, 4.45f, 5f, 5f, 5f)
+    close()
+}.build()
+
+private val RightBrowserExitFullscreenIcon = ImageVector.Builder(
+    name = "RightBrowserExitFullscreen",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).path(
+    stroke = SolidColor(Color.Black),
+    strokeLineWidth = 1.8f,
+    strokeLineCap = StrokeCap.Round,
+    strokeLineJoin = StrokeJoin.Round,
+) {
+    moveTo(4f, 9f)
+    horizontalLineTo(9f)
+    verticalLineTo(4f)
+    moveTo(15f, 4f)
+    verticalLineTo(9f)
+    horizontalLineTo(20f)
+    moveTo(20f, 15f)
+    horizontalLineTo(15f)
+    verticalLineTo(20f)
+    moveTo(9f, 20f)
+    verticalLineTo(15f)
+    horizontalLineTo(4f)
+}.build()
+
 @Composable
 internal fun RightBrowserScreen(
     conversation: Conversation,
@@ -108,6 +167,8 @@ internal fun RightBrowserScreen(
     state: RightBrowserState,
     sideQuestionContent: @Composable (tabId: String, entry: HermesSideQuestion) -> Unit,
     onStateChange: ((RightBrowserState) -> RightBrowserState) -> Unit,
+    fullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
     onExitRightScreen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -192,20 +253,9 @@ internal fun RightBrowserScreen(
                 onSelectTab = { tabId -> onStateChange { it.selectTab(tabId) } },
                 onCloseTab = { tabId -> onStateChange { it.closeTab(tabId) } },
                 onNewTab = { onStateChange { it.openNewTab() } },
-                onNavigateBack = {
-                    onStateChange {
-                        val result = it.navigateBack()
-                        if (result.shouldExitRightScreen) onExitRightScreen()
-                        result.state
-                    }
-                },
-                onCloseAction = {
-                    onStateChange {
-                        val result = it.closeActiveOrExit()
-                        if (result.shouldExitRightScreen) onExitRightScreen()
-                        result.state
-                    }
-                },
+                fullscreen = fullscreen,
+                onToggleFullscreen = onToggleFullscreen,
+                onClosePanel = onExitRightScreen,
             )
 
             val addAction: RightBrowserAddAction? = when (activeTab.destination) {
@@ -337,8 +387,9 @@ private fun RightBrowserTabBar(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onNewTab: () -> Unit,
-    onNavigateBack: () -> Unit,
-    onCloseAction: () -> Unit,
+    fullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onClosePanel: () -> Unit,
 ) {
     var tabMenuExpanded by remember { mutableStateOf(false) }
 
@@ -369,23 +420,10 @@ private fun RightBrowserTabBar(
             }
         }
 
-        // 三个紧凑动作图标：返回 / 下拉切换标签 / 关闭
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            IconButton(
-                onClick = onNavigateBack,
-                modifier = Modifier.size(34.dp),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.ArrowLeft01,
-                    contentDescription = "返回",
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
             Box {
                 Surface(
                     onClick = { tabMenuExpanded = true },
@@ -486,13 +524,24 @@ private fun RightBrowserTabBar(
             }
 
             IconButton(
-                onClick = onCloseAction,
-                modifier = Modifier.size(34.dp),
+                onClick = onToggleFullscreen,
+            ) {
+                Icon(
+                    imageVector = if (fullscreen) RightBrowserExitFullscreenIcon else HugeIcons.Fullscreen,
+                    contentDescription = stringResource(
+                        if (fullscreen) R.string.right_browser_exit_fullscreen else R.string.right_browser_enter_fullscreen,
+                    ),
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            IconButton(
+                onClick = onClosePanel,
             ) {
                 Icon(
                     imageVector = HugeIcons.Cancel01,
-                    contentDescription = "关闭当前标签",
-                    modifier = Modifier.size(18.dp),
+                    contentDescription = stringResource(R.string.right_browser_close_panel),
+                    modifier = Modifier.size(20.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -831,33 +880,21 @@ private fun RightBrowserStartPage(
                 )
             }
         } else {
-            // 两列卡片网格：浏览器 / 变更 / 文件交付 / 侧问
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                entries.chunked(2).forEach { rowEntries ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        rowEntries.forEach { destination ->
-                            RightBrowserGridCard(
-                                destination = destination,
-                                badgeCount = when (destination) {
-                                    RightBrowserDestination.CHANGES -> changesCount
-                                    RightBrowserDestination.FILES -> deliverablesCount
-                                    RightBrowserDestination.BTW -> btwCount
-                                    else -> 0
-                                },
-                                onClick = { onOpenDestination(destination) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        if (rowEntries.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
+                entries.forEach { destination ->
+                    RightBrowserStartCard(
+                        destination = destination,
+                        badgeCount = when (destination) {
+                            RightBrowserDestination.CHANGES -> changesCount
+                            RightBrowserDestination.FILES -> deliverablesCount
+                            RightBrowserDestination.BTW -> btwCount
+                            else -> 0
+                        },
+                        onClick = { onOpenDestination(destination) },
+                    )
                 }
             }
         }
@@ -867,60 +904,43 @@ private fun RightBrowserStartPage(
 }
 
 @Composable
-private fun RightBrowserGridCard(
+private fun RightBrowserStartCard(
     destination: RightBrowserDestination,
     badgeCount: Int,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     Surface(
         onClick = onClick,
-        modifier = modifier.height(118.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(68.dp),
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(36.dp),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = destination.icon(),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-
-                if (badgeCount > 0) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ) {
-                        Text(
-                            text = badgeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = destination.icon(),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = destination.displayTitle(),
                     style = MaterialTheme.typography.titleMedium,
@@ -945,6 +965,20 @@ private fun RightBrowserGridCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            if (badgeCount > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Text(
+                        text = badgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
             }
         }
     }
