@@ -419,8 +419,8 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
-        color = Color(0xFF202124),
-        contentColor = Color(0xFFE8EAED),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         shadowElevation = 4.dp,
     ) {
         LazyColumn(
@@ -436,7 +436,7 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
                             text = header,
                             modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 2.dp),
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFBDC1C6),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -444,8 +444,12 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
                     val selected = index == palette.selectedIndex
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = if (selected) Color(0xFF3C4043) else Color.Transparent,
-                        contentColor = Color(0xFFE8EAED),
+                        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                        contentColor = if (selected) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
                     ) {
                         Row(
                             modifier = Modifier
@@ -473,7 +477,11 @@ internal fun HermesComposerPaletteRows(palette: HermesComposerPalette) {
                                     text = row.detail,
                                     modifier = Modifier.weight(0.65f, fill = false),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color(0xFFBDC1C6),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

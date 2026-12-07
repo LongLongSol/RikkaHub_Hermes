@@ -88,6 +88,7 @@ import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.BackgroundShellTask
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.writeClipboardText
 import me.rerere.ui.components.DotLoading
 import java.util.Locale
@@ -673,11 +674,18 @@ private fun StatusBackgroundTasksPanelContent(
     }
 }
 
+// 品牌识别色（不随主题色板改变，便于区分不同子代理）；浅色主题深底白字，深色主题提亮底色配深字保证对比度
 private val SUBAGENT_BADGE_AGY_BG = Color(0xFF2563EB)
 private val SUBAGENT_BADGE_CODEX_BG = Color(0xFF059669)
 private val SUBAGENT_BADGE_CLAUDE_BG = Color(0xFFC2410C)
 private val SUBAGENT_BADGE_HERMES_BG = Color(0xFFDC2626)
 private val SUBAGENT_BADGE_UNKNOWN_BG = Color(0xFF6B7280)
+private val SUBAGENT_BADGE_AGY_DARK_BG = Color(0xFF60A5FA)
+private val SUBAGENT_BADGE_CODEX_DARK_BG = Color(0xFF34D399)
+private val SUBAGENT_BADGE_CLAUDE_DARK_BG = Color(0xFFFB923C)
+private val SUBAGENT_BADGE_HERMES_DARK_BG = Color(0xFFF87171)
+private val SUBAGENT_BADGE_UNKNOWN_DARK_BG = Color(0xFF9CA3AF)
+private val SUBAGENT_BADGE_DARK_CONTENT = Color(0xFF111827)
 private val SUBAGENT_ROW_HEIGHT = 42.dp
 private val SUBAGENT_ROW_CORNER_RADIUS = 12.dp
 private val SUBAGENT_BADGE_CORNER_RADIUS = 4.dp
@@ -746,7 +754,9 @@ private val EXTERNAL_VALUE_TAKING_FLAGS = setOf(
 internal data class SubagentBadgeSpec(
     val label: String,
     val background: Color,
+    val darkBackground: Color = background,
     val contentColor: Color = Color.White,
+    val darkContentColor: Color = SUBAGENT_BADGE_DARK_CONTENT,
 )
 
 internal data class ParsedExternalAgentCommand(
@@ -759,6 +769,7 @@ internal data class ParsedExternalAgentCommand(
 private val HERMES_SUBAGENT_BADGE = SubagentBadgeSpec(
     label = "hermes",
     background = SUBAGENT_BADGE_HERMES_BG,
+    darkBackground = SUBAGENT_BADGE_HERMES_DARK_BG,
 )
 
 @Composable
@@ -1041,6 +1052,9 @@ private fun SubagentExpandableStrip(
     onToggleExpand: () -> Unit,
     expandedContent: @Composable () -> Unit,
 ) {
+    val darkMode = LocalDarkMode.current
+    val badgeBackground = if (darkMode) badge.darkBackground else badge.background
+    val badgeContentColor = if (darkMode) badge.darkContentColor else badge.contentColor
     val shape = RoundedCornerShape(SUBAGENT_ROW_CORNER_RADIUS)
     Surface(
         shape = shape,
@@ -1062,8 +1076,8 @@ private fun SubagentExpandableStrip(
             ) {
                 Surface(
                     shape = RoundedCornerShape(SUBAGENT_BADGE_CORNER_RADIUS),
-                    color = badge.background,
-                    contentColor = badge.contentColor,
+                    color = badgeBackground,
+                    contentColor = badgeContentColor,
                     modifier = Modifier.width(SUBAGENT_BADGE_WIDTH),
                 ) {
                     Text(
@@ -1436,18 +1450,36 @@ private fun parseConfigOverride(entry: String): Pair<String?, String?> {
 
 private fun resolveExternalAgentBadge(executableToken: String?): SubagentBadgeSpec {
     val rawName = shellCommandBasename(executableToken)
-        ?: return SubagentBadgeSpec(label = "?", background = SUBAGENT_BADGE_UNKNOWN_BG)
+        ?: return SubagentBadgeSpec(
+            label = "?",
+            background = SUBAGENT_BADGE_UNKNOWN_BG,
+            darkBackground = SUBAGENT_BADGE_UNKNOWN_DARK_BG,
+        )
     return when (rawName.lowercase(Locale.ROOT)) {
         "agy", "agyt", "antigravity", "gemini" -> SubagentBadgeSpec(
             label = "agy",
             background = SUBAGENT_BADGE_AGY_BG,
+            darkBackground = SUBAGENT_BADGE_AGY_DARK_BG,
         )
-        "codex" -> SubagentBadgeSpec(label = "codex", background = SUBAGENT_BADGE_CODEX_BG)
-        "claude" -> SubagentBadgeSpec(label = "claude", background = SUBAGENT_BADGE_CLAUDE_BG)
-        "hermes", "hermes-agent" -> SubagentBadgeSpec(label = "hermes", background = SUBAGENT_BADGE_HERMES_BG)
+        "codex" -> SubagentBadgeSpec(
+            label = "codex",
+            background = SUBAGENT_BADGE_CODEX_BG,
+            darkBackground = SUBAGENT_BADGE_CODEX_DARK_BG,
+        )
+        "claude" -> SubagentBadgeSpec(
+            label = "claude",
+            background = SUBAGENT_BADGE_CLAUDE_BG,
+            darkBackground = SUBAGENT_BADGE_CLAUDE_DARK_BG,
+        )
+        "hermes", "hermes-agent" -> SubagentBadgeSpec(
+            label = "hermes",
+            background = SUBAGENT_BADGE_HERMES_BG,
+            darkBackground = SUBAGENT_BADGE_HERMES_DARK_BG,
+        )
         else -> SubagentBadgeSpec(
             label = truncateSingleLine(rawName, SUBAGENT_UNKNOWN_BADGE_MAX_CHARS),
             background = SUBAGENT_BADGE_UNKNOWN_BG,
+            darkBackground = SUBAGENT_BADGE_UNKNOWN_DARK_BG,
         )
     }
 }
