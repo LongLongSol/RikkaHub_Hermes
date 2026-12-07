@@ -47,7 +47,6 @@ import androidx.compose.material3.FloatingToolbarDefaults.floatingToolbarVertica
 import androidx.compose.material3.HorizontalFloatingToolbar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -117,6 +116,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.account.preserveCredential
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.hermes.hermesProfileKey
 import me.rerere.rikkahub.data.hermes.normalizeHermesProfileParam
 import me.rerere.rikkahub.data.model.hermesEnabledModelsForProvider
 import me.rerere.rikkahub.data.model.hermesModelKey
@@ -124,6 +124,7 @@ import me.rerere.rikkahub.data.model.withHermesEnabledModels
 import me.rerere.rikkahub.data.model.withNonHermesModelChatEnabled
 import me.rerere.rikkahub.data.model.withNonHermesModelsChatEnabled
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
+import me.rerere.rikkahub.ui.components.ai.HermesModelFavoritesStore
 import me.rerere.rikkahub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
@@ -135,8 +136,10 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.ConnectedMultiChoiceButtons
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
 import me.rerere.rikkahub.ui.components.ui.ShareSheet
@@ -517,15 +520,33 @@ private fun HermesProviderModelPage(
     var refreshCount by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
 
-    val catalogKey = remember(provider.id, provider.baseUrl, provider.apiKey, profile) {
-        "${provider.id}|${provider.baseUrl}|${provider.apiKey}|$profile"
+    val profileKey = remember(profile) { hermesProfileKey(profile) }
+    val optionsCacheKey = remember(provider.id, provider.baseUrl, provider.apiKey, profileKey) {
+        "${provider.id}|${provider.baseUrl.trimEnd('/')}|${provider.apiKey.hashCode()}|$profileKey"
+    }
+    val initialCached = remember(optionsCacheKey) {
+        HermesModelFavoritesStore.lookupCachedOptions(optionsCacheKey)
     }
     val catalog by produceState(
-        HermesCatalogState(loading = true),
-        catalogKey,
+        HermesCatalogState(
+            loading = initialCached == null,
+            result = initialCached?.value,
+        ),
+        optionsCacheKey,
         refreshCount,
     ) {
-        value = value.copy(loading = true, error = null)
+        val forceRefresh = refreshCount > 0
+        val cached = HermesModelFavoritesStore.lookupCachedOptions(optionsCacheKey)
+        if (!forceRefresh && cached?.fresh == true) {
+            value = HermesCatalogState(loading = false, result = cached.value, error = null)
+            return@produceState
+        }
+        val hasUsableCache = cached != null || value.result != null
+        value = value.copy(
+            loading = !hasUsableCache || forceRefresh,
+            result = cached?.value ?: value.result,
+            error = null,
+        )
         try {
             val loaded = HermesGateway.fetchModelOptions(
                 context = context,
@@ -534,18 +555,29 @@ private fun HermesProviderModelPage(
                 profile = profile,
                 explicitOnly = true,
                 includeUnconfigured = false,
-                refresh = refreshCount > 0,
+                refresh = forceRefresh,
             )
+            HermesModelFavoritesStore.putCachedOptions(optionsCacheKey, loaded)
             value = HermesCatalogState(loading = false, result = loaded, error = null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             value = value.copy(
                 loading = false,
-                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+                error = if (value.result == null) {
+                    e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                } else {
+                    null
+                },
             )
         }
     }
+
+    LoadingOverlayEffect(
+        source = "setting_provider_hermes_models",
+        visible = catalog.loading && (catalog.result == null || refreshCount > 0),
+        message = stringResource(R.string.loading_models),
+    )
 
     val enabledModels = remember(settings, provider.id) {
         settings.hermesEnabledModelsForProvider(provider.id)
@@ -629,14 +661,6 @@ private fun HermesProviderModelPage(
             ) {
                 Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.hermes_model_retry))
             }
-        }
-
-        if (catalog.loading) {
-            LinearWavyProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-            )
         }
 
         catalog.error?.let { errorMessage ->
@@ -1362,6 +1386,12 @@ private fun ModelPicker(
             onDismissRequest = { showModal = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
         ) {
+            GlobalLoadingOverlay(priority = 10)
+            LoadingOverlayEffect(
+                source = "setting_provider_remote_models",
+                visible = remoteModels.loading,
+                message = stringResource(R.string.loading_models),
+            )
             var filterText by remember { mutableStateOf("") }
             val filteredModels = remoteModels.models.filterByKeywords(filterText)
             Column(
@@ -1413,14 +1443,6 @@ private fun ModelPicker(
                             ) else stringResource(R.string.setting_provider_page_deselect_models)
                         )
                     }
-                }
-
-                if (remoteModels.loading) {
-                    LinearWavyProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                    )
                 }
 
                 remoteModels.error?.let { error ->

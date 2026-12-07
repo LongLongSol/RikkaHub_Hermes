@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +53,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -65,6 +65,7 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
@@ -75,6 +76,7 @@ import me.rerere.rikkahub.data.model.withConversation
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.utils.plus
@@ -82,7 +84,6 @@ import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
 private const val HermesOlderHeaderKey = "HermesOlderHistoryHeader"
-private const val HermesInitialLoadingKey = "HermesInitialLoading"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
@@ -324,6 +325,17 @@ private fun ChatListNormal(
         hadOlderHeaderBeforePrepend = showOlderHistoryHeader
     }
 
+    LoadingOverlayEffect(
+        source = "hermes_history_older",
+        visible = isHermes && hermesHistoryState.isLoadingOlder,
+        message = stringResource(R.string.loading_older_messages),
+    )
+    LoadingOverlayEffect(
+        source = "hermes_history_initial",
+        visible = isHermes && hermesHistoryState.initialLoading && conversation.messageNodes.isEmpty(),
+        message = stringResource(R.string.loading_recent_messages),
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize(),
@@ -417,23 +429,16 @@ private fun ChatListNormal(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (hermesHistoryState.isLoadingOlder) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                )
-                                Text("正在加载更早消息…", style = MaterialTheme.typography.labelMedium)
-                            } else {
-                                Text("加载更早消息", style = MaterialTheme.typography.labelMedium)
-                            }
+                            Text(
+                                text = if (hermesHistoryState.isLoadingOlder) {
+                                    stringResource(R.string.loading_older_messages)
+                                } else {
+                                    "加载更早消息"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                            )
                         }
                     }
-                }
-            }
-
-            if (isHermes && hermesHistoryState.initialLoading && conversation.messageNodes.isEmpty()) {
-                item(key = HermesInitialLoadingKey) {
-                    ChatLoadingIndicator(processingStatus = "正在加载最近消息…")
                 }
             }
 

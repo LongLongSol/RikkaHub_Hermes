@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +17,6 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
@@ -52,6 +50,8 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.ui.components.ToggleSurface
@@ -119,6 +119,12 @@ fun McpPickerButton(
             onDismissRequest = { showMcpPicker = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
         ) {
+            GlobalLoadingOverlay(priority = 10)
+            LoadingOverlayEffect(
+                source = "mcp_picker_sheet",
+                visible = loading,
+                message = stringResource(id = R.string.mcp_picker_syncing),
+            )
             Column(
                 modifier = Modifier.Companion
                     .fillMaxWidth()
@@ -133,19 +139,6 @@ fun McpPickerButton(
                         fontWeight = FontWeight.Bold
                     )
                 )
-                AnimatedVisibility(loading) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    ) {
-                        LinearWavyProgressIndicator()
-                        Text(
-                            text = stringResource(id = R.string.mcp_picker_syncing),
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                    }
-                }
                 McpPicker(
                     assistant = assistant,
                     servers = servers,
@@ -212,6 +205,13 @@ internal fun McpPickerPage(
     val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
     val loading = status.values.any { it == McpStatus.Connecting }
 
+    GlobalLoadingOverlay(priority = 10)
+    LoadingOverlayEffect(
+        source = "mcp_picker_page",
+        visible = loading,
+        message = stringResource(id = R.string.mcp_picker_syncing),
+    )
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -226,22 +226,6 @@ internal fun McpPickerPage(
                 }
             },
         )
-        AnimatedVisibility(
-            visible = loading,
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.padding(bottom = 16.dp)
-            ) {
-                LinearWavyProgressIndicator()
-                Text(
-                    text = stringResource(id = R.string.mcp_picker_syncing),
-                    style = MaterialTheme.typography.bodyLarge
-                )
-            }
-        }
         McpPicker(
             assistant = assistant,
             servers = servers,

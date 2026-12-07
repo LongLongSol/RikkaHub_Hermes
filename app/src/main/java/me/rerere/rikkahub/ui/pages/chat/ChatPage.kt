@@ -186,6 +186,7 @@ import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
@@ -384,6 +385,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
             )
         }
     }
+
+    GlobalLoadingOverlay(priority = 0)
 
     when {
         isBigScreen -> {

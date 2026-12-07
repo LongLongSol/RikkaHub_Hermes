@@ -14,12 +14,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +51,8 @@ import me.rerere.rikkahub.data.hermes.HermesCronJob
 import me.rerere.rikkahub.data.hermes.HermesCronJobs
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.cardGroupItemShape
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -146,82 +146,78 @@ private fun CronJobList(repository: HermesCronJobs) {
 
     LaunchedEffect(repository) { loadJobs() }
 
+    LoadingOverlayEffect(
+        source = "hermes_cron",
+        visible = loading || mutating,
+        message = stringResource(
+            if (mutating) R.string.loading_processing else R.string.hermes_cron_page_loading,
+        ),
+    )
+
     val loadedJobs = jobs
     val canMutate = loadedJobs != null && !loading && !mutating && loadError == null
     Scaffold(topBar = { CronTopAppBar() }) { innerPadding ->
-        if (loadedJobs == null && loading) {
-            Column(
-                modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                CircularProgressIndicator()
-                Text(stringResource(R.string.hermes_cron_page_loading))
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(innerPadding),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                if (loadedJobs != null) {
-                    item {
-                        Column(
-                            modifier = Modifier.padding(bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (loadedJobs != null) {
+                item {
+                    Column(
+                        modifier = Modifier.padding(bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                mutationError = null
+                                creating = true
+                            },
+                            enabled = canMutate,
                         ) {
-                            FilledTonalButton(
-                                onClick = {
-                                    mutationError = null
-                                    creating = true
-                                },
-                                enabled = canMutate,
-                            ) {
-                                Text(stringResource(R.string.hermes_cron_page_create))
-                            }
-                            if (loading || mutating) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(stringResource(R.string.hermes_cron_page_create))
                         }
                     }
                 }
-                loadError?.let { failure ->
-                    item {
-                        Column(Modifier.padding(vertical = 8.dp)) {
-                            CronError(stringResource(R.string.hermes_cron_page_load_failed), failure)
-                            TextButton(onClick = {
-                                if (!loading && !mutating) {
-                                    loading = true
-                                    scope.launch { loadJobs() }
-                                }
-                            }) {
-                                Text(stringResource(R.string.hermes_cron_page_retry))
+            }
+            loadError?.let { failure ->
+                item {
+                    Column(Modifier.padding(vertical = 8.dp)) {
+                        CronError(stringResource(R.string.hermes_cron_page_load_failed), failure)
+                        TextButton(onClick = {
+                            if (!loading && !mutating) {
+                                loading = true
+                                scope.launch { loadJobs() }
                             }
+                        }) {
+                            Text(stringResource(R.string.hermes_cron_page_retry))
                         }
                     }
                 }
-                if (!creating) {
-                    mutationError?.let { failure ->
-                        item { CronError(stringResource(R.string.hermes_cron_page_action_failed), failure) }
-                    }
+            }
+            if (!creating) {
+                mutationError?.let { failure ->
+                    item { CronError(stringResource(R.string.hermes_cron_page_action_failed), failure) }
                 }
-                if (loadedJobs?.isEmpty() == true && loadError == null) {
-                    item {
-                        Text(
-                            stringResource(R.string.hermes_cron_page_empty),
-                            modifier = Modifier.padding(16.dp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+            }
+            if (loadedJobs?.isEmpty() == true && loadError == null) {
+                item {
+                    Text(
+                        stringResource(R.string.hermes_cron_page_empty),
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                if (loadedJobs != null) {
-                    itemsIndexed(loadedJobs, key = { _, job -> job.id }) { index, job ->
-                        CronJobRow(
-                            job = job,
-                            modifier = Modifier.clip(cardGroupItemShape(index, loadedJobs.size)),
-                            actionsEnabled = canMutate,
-                            onToggle = { mutate { repository.setEnabled(job.id, !job.enabled) } },
-                            onDelete = { pendingDelete = job },
-                        )
-                    }
+            }
+            if (loadedJobs != null) {
+                itemsIndexed(loadedJobs, key = { _, job -> job.id }) { index, job ->
+                    CronJobRow(
+                        job = job,
+                        modifier = Modifier.clip(cardGroupItemShape(index, loadedJobs.size)),
+                        actionsEnabled = canMutate,
+                        onToggle = { mutate { repository.setEnabled(job.id, !job.enabled) } },
+                        onDelete = { pendingDelete = job },
+                    )
                 }
             }
         }
@@ -328,6 +324,7 @@ private fun CreateCronJobDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.hermes_cron_page_create)) },
         text = {
+            GlobalLoadingOverlay(priority = 10)
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -357,7 +354,6 @@ private fun CreateCronJobDialog(
                     enabled = !busy,
                     minLines = 3,
                 )
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { CronError(stringResource(R.string.hermes_cron_page_action_failed), it) }
             }
         },

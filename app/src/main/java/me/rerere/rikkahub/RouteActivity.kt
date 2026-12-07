@@ -71,6 +71,7 @@ import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.service.MediaCreationForegroundService
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
 import me.rerere.rikkahub.ui.components.ui.TTSController
 import me.rerere.rikkahub.ui.context.LocalASRState
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -689,6 +690,7 @@ class RouteActivity : ComponentActivity() {
                             }
                         }
                     }
+                    GlobalLoadingOverlay(priority = -1)
                     Toaster(
                         state = toastState,
                         modifier = Modifier.align(Alignment.TopCenter),

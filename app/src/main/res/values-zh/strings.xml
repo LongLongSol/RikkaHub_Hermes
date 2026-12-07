@@ -2151,4 +2151,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="loading_projects">正在加载项目…</string>
   <string name="loading_archived_chats">正在加载已归档对话…</string>
   <string name="loading_skill">正在加载技能…</string>
+  <string name="loading_processing">正在处理…</string>
+  <string name="loading_older_messages">正在加载更早消息…</string>
+  <string name="loading_recent_messages">正在加载最近消息…</string>
+  <string name="loading_opening_conversation">正在打开对话…</string>
 </resources>

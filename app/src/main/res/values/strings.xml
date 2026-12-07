@@ -2149,4 +2149,8 @@
   <string name="loading_projects">Loading projects…</string>
   <string name="loading_archived_chats">Loading archived chats…</string>
   <string name="loading_skill">Loading skill…</string>
+  <string name="loading_processing">Processing…</string>
+  <string name="loading_older_messages">Loading earlier messages…</string>
+  <string name="loading_recent_messages">Loading recent messages…</string>
+  <string name="loading_opening_conversation">Opening conversation…</string>
 </resources>

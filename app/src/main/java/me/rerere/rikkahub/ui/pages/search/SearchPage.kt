@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -56,6 +55,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.navigateToChatPage
@@ -73,6 +73,24 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
     LaunchedEffect(Unit) {
         focusRequester.requestFocus()
     }
+
+    val searchOverlayMessage = when {
+        vm.isRebuilding -> {
+            val (current, total) = vm.rebuildProgress
+            if (total > 0) {
+                stringResource(R.string.search_page_rebuilding, current, total)
+            } else {
+                stringResource(R.string.search_page_rebuilding_simple)
+            }
+        }
+        vm.isOpeningResult -> stringResource(R.string.loading_opening_conversation)
+        else -> stringResource(R.string.loading_searching)
+    }
+    LoadingOverlayEffect(
+        source = "search_page",
+        visible = vm.isLoading || vm.isRebuilding || vm.isOpeningResult,
+        message = searchOverlayMessage,
+    )
 
     if (showRebuildDialog) {
         AlertDialog(
@@ -232,10 +250,6 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
             }
 
             Box(modifier = Modifier.weight(1f)) {
-                if (vm.isLoading || vm.isRebuilding || vm.isOpeningResult || progress != null) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-
                 when {
                     vm.isRebuilding -> {
                         Box(
