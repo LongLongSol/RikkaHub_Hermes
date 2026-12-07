@@ -10,5 +10,5 @@
   个人自用不受影响。若需公开分发，改用 OFL 字体并把本文件替换掉即可，代码无需改动。
 
 ## 加载优先级
-`Mao.ChatEmptyGreeting` 按顺序尝试 `res/font/yati.ttf` → `res/font/greeting_kai.ttf`（可选，默认不带）
+`ChatEmptyGreeting.kt` 按顺序尝试 `res/font/yati.ttf` → `res/font/greeting_kai.ttf`（可选，默认不带）
 → `FontFamily.Serif`。
