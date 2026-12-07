@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,7 +54,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenuPopup
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.ModalNavigationDrawer
@@ -110,6 +110,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
@@ -123,10 +124,12 @@ import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Share04
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
@@ -147,15 +150,16 @@ import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatEmptyGreeting
 import me.rerere.rikkahub.ui.components.ai.ChatInput
+import me.rerere.rikkahub.ui.components.ai.ChatModelTwoTierSheet
 import me.rerere.rikkahub.ui.components.ai.ChatStatusPanel
 import me.rerere.rikkahub.ui.components.ai.ChatStatusTopBar
 import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.extractRunningSubagents
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.HermesErrorBanner
+import me.rerere.rikkahub.ui.components.ai.HermesModelFavoritesStore
 import me.rerere.rikkahub.ui.components.ai.HermesModelPickerSheet
 import me.rerere.rikkahub.ui.components.ai.HermesRequestPanel
-import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
@@ -167,6 +171,7 @@ import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.utils.base64Decode
 import me.rerere.rikkahub.utils.navigateToChatPage
+import okhttp3.OkHttpClient
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
@@ -707,6 +712,9 @@ private fun ChatPageContent(
                             showDeleteConfirm = true
                         },
                         onUpdateChatModel = vm::setChatModel,
+                        onUpdateReasoningLevel = { level ->
+                            vm.updateAssistant(assistant.copy(reasoningLevel = level))
+                        },
                     )
                     if (isHermes) {
                         key(conversation.id) {
@@ -1185,8 +1193,13 @@ private fun TopBar(
     onExport: () -> Unit,
     onDelete: () -> Unit,
     onUpdateChatModel: (Model) -> Unit,
+    onUpdateReasoningLevel: (ReasoningLevel) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current.applicationContext
+    val appScope: AppScope = koinInject()
+    val settingsStore: SettingsStore = koinInject()
+    val okHttpClient: OkHttpClient = koinInject()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val chatProviders = remember(settings, assistant) {
@@ -1198,6 +1211,18 @@ private fun TopBar(
         type = ModelType.CHAT,
     )
     var showHermesModelSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(hermesTarget?.provider?.id, hermesTarget?.profileKey) {
+        val target = hermesTarget ?: return@LaunchedEffect
+        appScope.launch {
+            HermesModelFavoritesStore.syncIfNeeded(
+                context = appContext,
+                target = target,
+                client = okHttpClient,
+                settingsStore = settingsStore,
+            )
+        }
+    }
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -1230,56 +1255,30 @@ private fun TopBar(
                         modelListState.open()
                     }
                 },
+                modifier = Modifier.heightIn(min = 48.dp),
                 shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
             ) {
-                Column {
-                    val provider = chatModel?.findProvider(providers = settings.providers, checkOverwrite = false)
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                            modifier = Modifier.weight(1f, fill = false),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.bodyMedium,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = HugeIcons.ArrowDown01,
-                            contentDescription = stringResource(R.string.model_list_select_model),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    if (hermesTarget != null) {
-                        val modelLabel = hermesSessionMetrics?.model?.takeIf { it.isNotBlank() }
-                            ?: assistant.hermesSelectedModel?.takeIf { it.isNotBlank() }
-                            ?: chatModel?.displayName
-                            ?: hermesTarget.model.displayName
-                        val providerLabel = hermesSessionMetrics?.provider?.takeIf { it.isNotBlank() }
-                            ?: assistant.hermesSelectedProvider?.takeIf { it.isNotBlank() }
-                            ?: hermesTarget.provider.name
-                        Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / $modelLabel ($providerLabel)",
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
-                        )
-                    } else if (chatModel != null && provider != null) {
-                        Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${chatModel.displayName} (${provider.name})",
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
-                        )
-                    }
+                Row(
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        style = MaterialTheme.typography.titleMediumEmphasized.copy(
+                            fontSize = 18.sp,
+                            lineHeight = 24.sp,
+                        ),
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = HugeIcons.ArrowDown01,
+                        contentDescription = stringResource(R.string.model_list_select_model),
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
         },
@@ -1300,7 +1299,12 @@ private fun TopBar(
             }
         },
     )
-    ModelListSheet(state = modelListState, onSelect = onUpdateChatModel)
+    ChatModelTwoTierSheet(
+        state = modelListState,
+        reasoningLevel = assistant.reasoningLevel,
+        onUpdateReasoningLevel = onUpdateReasoningLevel,
+        onSelect = onUpdateChatModel,
+    )
     if (hermesTarget != null) {
         HermesModelPickerSheet(
             visible = showHermesModelSheet,

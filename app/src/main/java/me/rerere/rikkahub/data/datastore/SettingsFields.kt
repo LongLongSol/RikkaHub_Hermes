@@ -193,6 +193,34 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
                     ?.takeIf { it.isNotEmpty() }
             },
         ),
+
+        // Hermes 模型收藏缓存与待补传标记
+        SettingsField(
+            HERMES_FAVORITE_MODELS,
+            Settings::hermesFavoriteModels,
+            { copy(hermesFavoriteModels = it) },
+            encode = { map ->
+                map.takeIf { it.isNotEmpty() }?.let { JsonInstant.encodeToString<Map<String, List<String>>>(it) }
+            },
+            decode = { raw ->
+                runCatching { JsonInstant.decodeFromString<Map<String, List<String>>>(raw) }
+                    .getOrNull()
+                    .orEmpty()
+            },
+        ),
+        SettingsField(
+            HERMES_FAVORITE_MODELS_DIRTY,
+            Settings::hermesFavoriteModelsDirty,
+            { copy(hermesFavoriteModelsDirty = it) },
+            encode = { set ->
+                set.takeIf { it.isNotEmpty() }?.let { JsonInstant.encodeToString<Set<String>>(it) }
+            },
+            decode = { raw ->
+                runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }
+                    .getOrNull()
+                    .orEmpty()
+            },
+        ),
     )
 }
 

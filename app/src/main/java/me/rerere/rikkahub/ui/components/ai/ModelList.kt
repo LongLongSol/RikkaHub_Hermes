@@ -1,10 +1,16 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
@@ -13,10 +19,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -25,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -46,6 +59,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -60,6 +74,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -68,11 +83,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastFilter
 import androidx.compose.ui.util.fastForEach
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -81,6 +100,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.provider.providers.hermes.HERMES_REASONING_EFFORT_VALUES
 import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesModelOptionProvider
 import me.rerere.ai.provider.providers.hermes.HermesModelOptionsResult
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -90,10 +110,10 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.DragDropHorizontal
 import me.rerere.hugeicons.stroke.Favourite
 import me.rerere.hugeicons.stroke.Image03
-import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Text
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -973,6 +993,452 @@ fun ModelAbilityTag(model: Model) {
     }
 }
 
+/**
+ * 两级模型与思考强度弹窗容器（单自绘 Dialog 容器内上下相连两块，避免双 Dialog 点击穿透错乱）：
+ * - 第一级（下层，zIndex = 1f）：底部圆角卡片，顶部拖动条 + 当前模型名标题 + 推理强度一排；
+ * - 第二级（上层，zIndex = 2f）：水平居中浮起面板，底部紧贴第一级卡片顶部，仅含搜索框、可长滑模型列表、右侧星标；
+ * - 点击两级卡片之外的任何区域（含第二级左右留白与上方遮罩）或系统返回键，两级一起关闭。
+ */
+@Composable
+private fun TwoTierModelPickerContainer(
+    onDismiss: () -> Unit,
+    modelPanelContent: @Composable ColumnScope.() -> Unit,
+    reasoningCardContent: @Composable ColumnScope.() -> Unit,
+) {
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 48.dp.toPx() } }
+    var dragDistancePx by remember { mutableFloatStateOf(0f) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .statusBarsPadding()
+                    .imePadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Bottom,
+            ) {
+                // 第二级：自选模型面板（z 轴更高，水平居中，底部与第一级顶部平直区段无缝相连）
+                Surface(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                        .heightIn(max = 440.dp)
+                        .zIndex(2f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                    shape = RoundedCornerShape(
+                        topStart = 24.dp,
+                        topEnd = 24.dp,
+                        bottomStart = 0.dp,
+                        bottomEnd = 0.dp,
+                    ),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 8.dp,
+                    border = BorderStroke(
+                        width = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp, start = 8.dp, end = 8.dp, bottom = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        content = modelPanelContent,
+                    )
+                }
+
+                // 第一级：底部圆角思考强度卡片（顶部拖动条 + 当前模型名 + 推理强度）
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .zIndex(1f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                    shape = RoundedCornerShape(
+                        topStart = 24.dp,
+                        topEnd = 24.dp,
+                        bottomStart = 0.dp,
+                        bottomEnd = 0.dp,
+                    ),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 2.dp,
+                    shadowElevation = 4.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .draggable(
+                                    orientation = Orientation.Vertical,
+                                    state = rememberDraggableState { delta ->
+                                        if (delta > 0f) dragDistancePx += delta
+                                    },
+                                    onDragStarted = { dragDistancePx = 0f },
+                                    onDragStopped = {
+                                        if (dragDistancePx >= dismissThresholdPx) {
+                                            onDismiss()
+                                        }
+                                        dragDistancePx = 0f
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BottomSheetDefaults.DragHandle()
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            content = reasoningCardContent,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelPanelSearchBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.model_list_search_placeholder),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            shape = RoundedCornerShape(50),
+            colors = TextFieldDefaults.colors(
+                unfocusedIndicatorColor = Color.Transparent,
+                focusedIndicatorColor = Color.Transparent,
+                focusedContainerColor = Color.Transparent,
+                unfocusedContainerColor = Color.Transparent,
+            ),
+            leadingIcon = { Icon(HugeIcons.Search01, contentDescription = null) },
+            singleLine = true,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ModelFavoriteStarButton(
+    favorited: Boolean,
+    onClick: () -> Unit,
+) {
+    IconButton(onClick = onClick) {
+        Icon(
+            imageVector = if (favorited) StarFilledIcon else StarOutlineIcon,
+            contentDescription = stringResource(
+                if (favorited) R.string.chat_message_remove_favorite else R.string.chat_message_add_favorite,
+            ),
+            modifier = Modifier.size(20.dp),
+            tint = if (favorited) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                LocalContentColor.current.copy(alpha = 0.55f)
+            },
+        )
+    }
+}
+
+@Composable
+private fun ReasoningCardHeader(
+    title: String,
+    reasoningSupported: Boolean,
+    applyingEffort: Boolean = false,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMediumEmphasized,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (!reasoningSupported) {
+            Text(
+                text = stringResource(R.string.hermes_reasoning_unsupported),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (applyingEffort) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+            )
+        }
+    }
+}
+
+/**
+ * 对话页非 Hermes 模型的两级选择弹窗：
+ * - 第一级：当前模型名 + 思考强度一排；
+ * - 第二级：居中浮于第一级顶部，仅保留搜索框、可长滑模型列表（收藏置顶且搜索结果优先）、右侧星标。
+ */
+@Composable
+fun ChatModelTwoTierSheet(
+    state: ModelListState,
+    reasoningLevel: ReasoningLevel,
+    onUpdateReasoningLevel: (ReasoningLevel) -> Unit,
+    onSelect: (Model) -> Unit,
+) {
+    if (!state.visible) return
+
+    val appScope: AppScope = koinInject()
+    val settingsStore: SettingsStore = koinInject()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    var searchKeywords by remember { mutableStateOf("") }
+
+    val providers = state.filteredProviders
+    val currentModel = state.currentModel
+    val favoriteIds = settings.favoriteModels
+    val favoriteIdSet = remember(favoriteIds) { favoriteIds.toSet() }
+
+    val matchedFavorites = remember(providers, state.type, favoriteIds, searchKeywords) {
+        val keywords = searchKeywords.trim().split(" ").filter { it.isNotBlank() }
+        favoriteIds.distinct().mapNotNull { modelId ->
+            val model = providers.findModelById(modelId) ?: return@mapNotNull null
+            if (model.type != state.type) return@mapNotNull null
+            val provider = model.findProvider(providers = providers, checkOverwrite = false) ?: return@mapNotNull null
+            if (keywords.isNotEmpty()) {
+                val matched = keywords.all { kw ->
+                    model.displayName.contains(kw, ignoreCase = true) ||
+                        model.modelId.contains(kw, ignoreCase = true) ||
+                        provider.name.contains(kw, ignoreCase = true)
+                }
+                if (!matched) return@mapNotNull null
+            }
+            model to provider
+        }
+    }
+
+    val filteredProviders = remember(providers, state.type, favoriteIdSet, searchKeywords) {
+        val isSearching = searchKeywords.isNotBlank()
+        providers.mapNotNull { provider ->
+            val typeModels = provider.models.fastFilter { it.type == state.type }
+            val matched = if (isSearching) {
+                typeModels.filterByKeywords(searchKeywords)
+                    .sortedByDescending { it.id in favoriteIdSet }
+            } else {
+                typeModels
+            }
+            if (matched.isEmpty()) null else provider to matched
+        }
+    }
+
+    fun toggleFavorite(modelId: Uuid) {
+        appScope.launch {
+            settingsStore.update { latest ->
+                if (modelId in latest.favoriteModels) {
+                    latest.copy(favoriteModels = latest.favoriteModels.filter { it != modelId })
+                } else {
+                    latest.copy(favoriteModels = latest.favoriteModels + modelId)
+                }
+            }
+        }
+    }
+
+    val cardTitle = currentModel?.displayName?.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.reasoning_picker_title)
+    val reasoningSupported = currentModel?.abilities?.contains(ModelAbility.REASONING) == true
+
+    TwoTierModelPickerContainer(
+        onDismiss = { state.close() },
+        modelPanelContent = {
+            ModelPanelSearchBar(
+                value = searchKeywords,
+                onValueChange = { searchKeywords = it },
+            )
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp),
+            ) {
+                if (providers.isEmpty()) {
+                    item(key = "chat-no-providers") {
+                        Text(
+                            text = stringResource(R.string.model_list_no_providers),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.extendColors.gray6,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+
+                if (matchedFavorites.isNotEmpty()) {
+                    stickyHeader(key = "chat-fav-header") {
+                        Text(
+                            text = stringResource(R.string.model_list_favorite),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                    items(
+                        items = matchedFavorites,
+                        key = { (model, _) -> "chat-fav:${model.id}" },
+                    ) { (model, provider) ->
+                        ModelItem(
+                            model = model,
+                            providerSetting = provider,
+                            select = model.id == state.modelId,
+                            onSelect = {
+                                onSelect(it)
+                                state.close()
+                            },
+                            onDismiss = { state.close() },
+                            tail = {
+                                ModelFavoriteStarButton(
+                                    favorited = true,
+                                    onClick = { toggleFavorite(model.id) },
+                                )
+                            },
+                        )
+                    }
+                }
+
+                filteredProviders.forEach { (provider, models) ->
+                    stickyHeader(key = "chat-provider-header:${provider.id}") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = provider.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            ProviderQuotaText(
+                                providerSetting = provider,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    items(
+                        items = models,
+                        key = { model -> "chat-item:${provider.id}:${model.id}" },
+                    ) { model ->
+                        val isFav = model.id in favoriteIdSet
+                        ModelItem(
+                            model = model,
+                            providerSetting = provider,
+                            select = model.id == state.modelId,
+                            onSelect = {
+                                onSelect(it)
+                                state.close()
+                            },
+                            onDismiss = { state.close() },
+                            tail = {
+                                ModelFavoriteStarButton(
+                                    favorited = isFav,
+                                    onClick = { toggleFavorite(model.id) },
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        },
+        reasoningCardContent = {
+            ReasoningCardHeader(
+                title = cardTitle,
+                reasoningSupported = reasoningSupported,
+            )
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                items(ReasoningLevel.entries, key = { it.name }) { level ->
+                    FilterChip(
+                        selected = reasoningLevel == level,
+                        onClick = { onUpdateReasoningLevel(level) },
+                        enabled = reasoningSupported,
+                        label = { Text(standardReasoningLevelLabel(level)) },
+                    )
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun standardReasoningLevelLabel(level: ReasoningLevel): String = when (level) {
+    ReasoningLevel.OFF -> stringResource(R.string.reasoning_off)
+    ReasoningLevel.AUTO -> stringResource(R.string.reasoning_auto)
+    ReasoningLevel.LOW -> stringResource(R.string.reasoning_light)
+    ReasoningLevel.MEDIUM -> stringResource(R.string.reasoning_medium)
+    ReasoningLevel.HIGH -> stringResource(R.string.reasoning_heavy)
+    ReasoningLevel.XHIGH -> stringResource(R.string.reasoning_xhigh)
+    ReasoningLevel.MAX -> stringResource(R.string.reasoning_max)
+}
+
 private data class HermesPickerLoadState(
     val loading: Boolean = false,
     val options: HermesModelOptionsResult? = null,
@@ -988,10 +1454,10 @@ private data class PendingHermesModelConfirm(
 )
 
 /**
- * Hermes 助手（如「珑」）的对话页模型与推理强度选择面板：
- * - 模型清单直接从服务端 `model.options` 读取，绝不写死；失败时展示错误与重试；
- * - 按服务商页勾选的 `Assistant.hermesEnabledModels` 过滤聊天可见模型；
- * - 推理强度使用服务端 `VALID_REASONING_EFFORTS` + `none`，通过 `session.mutate` / `config.set` / `session.create` 真正写回会话。
+ * Hermes 助手（如「珑」）的对话页两级模型与推理强度选择弹窗：
+ * - 第一级：底部圆角卡片，标题为当前模型名，展示推理强度档位；
+ * - 第二级：居中浮起于第一级顶部，仅含搜索框、可长滑模型列表（收藏分组置顶，搜索优先展示收藏）与星标；
+ * - 收藏走本地 DataStore 缓存并后台与网关 `config.get`/`config.set(models.favorites)` 同步，断网不转圈。
  */
 @Composable
 fun HermesModelPickerSheet(
@@ -1009,13 +1475,11 @@ fun HermesModelPickerSheet(
     val okHttpClient: OkHttpClient = koinInject()
     val registry: HermesSessionRegistry = koinInject()
     val settingsStore: SettingsStore = koinInject()
+    val appScope: AppScope = koinInject()
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-    )
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
 
     var refreshCount by remember { mutableIntStateOf(0) }
     var searchKeywords by remember { mutableStateOf("") }
@@ -1025,10 +1489,19 @@ fun HermesModelPickerSheet(
     var localModelOverride by remember(conversationId) { mutableStateOf<Pair<String, String>?>(null) }
     var pendingConfirm by remember { mutableStateOf<PendingHermesModelConfirm?>(null) }
 
-    fun dismiss() {
-        scope.launch {
-            sheetState.hide()
-            onDismiss()
+    val profileCacheKey = remember(hermesTarget.provider.id, hermesTarget.profileKey) {
+        hermesFavoritesProfileKey(hermesTarget)
+    }
+    val favoriteKeys: List<String> = settings.hermesFavoriteModels[profileCacheKey].orEmpty()
+
+    LaunchedEffect(profileCacheKey) {
+        appScope.launch {
+            HermesModelFavoritesStore.syncIfNeeded(
+                context = context,
+                target = hermesTarget,
+                client = okHttpClient,
+                settingsStore = settingsStore,
+            )
         }
     }
 
@@ -1064,12 +1537,19 @@ fun HermesModelPickerSheet(
     ) {
         "${hermesTarget.provider.id}|${hermesTarget.provider.baseUrl}|${hermesTarget.provider.apiKey}|${hermesTarget.profileName}|$conversationId"
     }
+    val initialCachedOptions = remember(loadKey) { HermesModelFavoritesStore.getCachedOptions(loadKey) }
+    val initialCachedEffort = remember(loadKey) { HermesModelFavoritesStore.getCachedReasoningEffort(loadKey) }
+
     val loadState by produceState(
-        HermesPickerLoadState(loading = true),
+        HermesPickerLoadState(
+            loading = initialCachedOptions == null,
+            options = initialCachedOptions,
+            reasoningEffort = initialCachedEffort,
+        ),
         loadKey,
         refreshCount,
     ) {
-        value = value.copy(loading = true, error = null)
+        value = value.copy(loading = value.options == null, error = null)
         val storedId = storedSessionId()
         try {
             val options = HermesGateway.fetchModelOptions(
@@ -1082,6 +1562,7 @@ fun HermesModelPickerSheet(
                 includeUnconfigured = false,
                 refresh = refreshCount > 0,
             )
+            HermesModelFavoritesStore.putCachedOptions(loadKey, options)
             val effort = try {
                 HermesGateway.fetchReasoningEffort(
                     context = context,
@@ -1089,11 +1570,11 @@ fun HermesModelPickerSheet(
                     client = okHttpClient,
                     profile = hermesTarget.profileName,
                     storedSessionId = storedId,
-                )
+                )?.also { HermesModelFavoritesStore.putCachedReasoningEffort(loadKey, it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                null
+                value.reasoningEffort
             }
             value = HermesPickerLoadState(
                 loading = false,
@@ -1106,7 +1587,11 @@ fun HermesModelPickerSheet(
         } catch (e: Exception) {
             value = value.copy(
                 loading = false,
-                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+                error = if (value.options == null) {
+                    e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                } else {
+                    null
+                },
             )
         }
     }
@@ -1151,7 +1636,7 @@ fun HermesModelPickerSheet(
         }
     }
 
-    val filteredProviders = remember(enabledProviders, searchKeywords) {
+    val filteredProviders = remember(enabledProviders, searchKeywords, favoriteKeys) {
         val keywords = searchKeywords.trim().split(" ").filter { it.isNotBlank() }
         if (keywords.isEmpty()) {
             enabledProviders
@@ -1171,19 +1656,57 @@ fun HermesModelPickerSheet(
                         }
                     }
                 }
-                if (matched.isEmpty()) null else row to matched
+                if (matched.isEmpty()) {
+                    null
+                } else {
+                    row to matched.sortedByDescending { modelId ->
+                        isHermesModelFavorited(favoriteKeys, row, modelId)
+                    }
+                }
             }
         }
     }
 
-    val lazyListState = rememberLazyListState()
-    val providerPositions = remember(filteredProviders) {
-        var idx = 0
-        buildMap {
-            filteredProviders.forEach { (row, models) ->
-                put(row.slug, idx)
-                idx += 1 + models.size
+    val favoriteEntries: List<Pair<HermesModelOptionProvider, String>> = remember(filteredProviders, favoriteKeys) {
+        if (favoriteKeys.isEmpty()) {
+            emptyList()
+        } else {
+            val seen = mutableSetOf<String>()
+            val result = mutableListOf<Pair<HermesModelOptionProvider, String>>()
+            favoriteKeys.forEach { favEntry ->
+                for ((row, models) in filteredProviders) {
+                    val matchedModel = models.firstOrNull { modelId ->
+                        matchesHermesFavoriteEntry(favEntry, row, modelId)
+                    }
+                    if (matchedModel != null) {
+                        val dedupKey = hermesModelFavoriteKey(row.slug, matchedModel)
+                        if (seen.add(dedupKey)) {
+                            result.add(row to matchedModel)
+                        }
+                        break
+                    }
+                }
             }
+            result
+        }
+    }
+
+    fun toggleFavorite(row: HermesModelOptionProvider, modelId: String) {
+        val latestList = settingsStore.settingsFlow.value.hermesFavoriteModels[profileCacheKey].orEmpty()
+        val updated = toggleHermesModelFavorite(latestList, row, modelId)
+        appScope.launch {
+            settingsStore.updateHermesFavoriteModels(
+                profileCacheKey = profileCacheKey,
+                favorites = updated,
+                markDirty = true,
+            )
+            HermesModelFavoritesStore.pushToGateway(
+                context = context,
+                target = hermesTarget,
+                client = okHttpClient,
+                settingsStore = settingsStore,
+                favorites = updated,
+            )
         }
     }
 
@@ -1237,7 +1760,7 @@ fun HermesModelPickerSheet(
                         type = ToastType.Info,
                     )
                 }
-                dismiss()
+                onDismiss()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1269,6 +1792,7 @@ fun HermesModelPickerSheet(
                     globalScope = false,
                 )
                 localEffortOverride = applied
+                HermesModelFavoritesStore.putCachedReasoningEffort(loadKey, applied)
                 settingsStore.update { latest ->
                     latest.withHermesSelection(
                         assistantId = assistant.id,
@@ -1289,113 +1813,33 @@ fun HermesModelPickerSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(8.dp)
-                .fillMaxHeight(0.85f)
-                .imePadding(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // 顶部搜索与刷新栏
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    OutlinedTextField(
-                        value = searchKeywords,
-                        onValueChange = { searchKeywords = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text(stringResource(R.string.model_list_search_placeholder)) },
-                        shape = RoundedCornerShape(50),
-                        colors = TextFieldDefaults.colors(
-                            unfocusedIndicatorColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                        ),
-                        leadingIcon = { Icon(HugeIcons.Search01, null) },
-                        maxLines = 1,
-                    )
-                }
-                IconButton(
-                    onClick = { refreshCount++ },
-                    enabled = !loadState.loading && !applyingModel && !applyingEffort,
-                ) {
-                    Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.hermes_model_retry))
-                }
-            }
+    val tierOneTitle = activeModel.takeIf { it.isNotBlank() }
+        ?: hermesTarget.model.displayName.takeIf { it.isNotBlank() }
+        ?: stringResource(R.string.reasoning_picker_title)
 
-            if (loadState.loading || applyingModel) {
+    TwoTierModelPickerContainer(
+        onDismiss = onDismiss,
+        modelPanelContent = {
+            ModelPanelSearchBar(
+                value = searchKeywords,
+                onValueChange = { searchKeywords = it },
+            )
+
+            if ((loadState.loading && loadState.options == null) || applyingModel) {
                 LinearWavyProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 12.dp),
                 )
             }
 
-            // 推理强度档位（服务端真实档位：none / minimal / low / medium / high / xhigh / max / ultra）
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.hermes_reasoning_effort_title),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    if (!reasoningSupported) {
-                        Text(
-                            text = stringResource(R.string.hermes_reasoning_unsupported),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else if (applyingEffort) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    }
-                }
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    items(effortChoices, key = { it }) { level ->
-                        FilterChip(
-                            selected = activeEffort == level,
-                            onClick = { applyEffort(level) },
-                            enabled = reasoningSupported && !applyingEffort && !applyingModel,
-                            label = { Text(hermesEffortLabel(level)) },
-                        )
-                    }
-                }
-            }
-
-            // 错误提示 + 重试（绝不回退写死列表）
             loadState.error?.let { errorMessage ->
                 Surface(
                     shape = MaterialTheme.shapes.large,
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp),
+                        .padding(horizontal = 4.dp),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1414,7 +1858,7 @@ fun HermesModelPickerSheet(
                                 text = errorMessage,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
-                                maxLines = 4,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -1429,8 +1873,7 @@ fun HermesModelPickerSheet(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .padding(horizontal = 16.dp, vertical = 24.dp),
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                 ) {
@@ -1441,7 +1884,7 @@ fun HermesModelPickerSheet(
                     )
                     Button(
                         onClick = {
-                            dismiss()
+                            onDismiss()
                             navController.navigate(
                                 Screen.SettingProviderDetail(hermesTarget.provider.id.toString()),
                             )
@@ -1452,18 +1895,48 @@ fun HermesModelPickerSheet(
                 }
             } else {
                 LazyColumn(
-                    state = lazyListState,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp),
                 ) {
+                    if (favoriteEntries.isNotEmpty()) {
+                        stickyHeader(key = "hermes-fav-header") {
+                            Text(
+                                text = stringResource(R.string.model_list_favorite),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        items(
+                            items = favoriteEntries,
+                            key = { (row, modelId) -> "hermes-fav:${row.slug}:$modelId" },
+                        ) { (row, modelId) ->
+                            HermesModelOptionCard(
+                                row = row,
+                                modelId = modelId,
+                                selected = row.matchesProvider(activeProvider) && modelId == activeModel,
+                                favorited = true,
+                                enabled = !applyingModel,
+                                onSelect = { applyModel(row.slug, modelId) },
+                                onToggleFavorite = { toggleFavorite(row, modelId) },
+                            )
+                        }
+                    }
+
                     filteredProviders.forEach { (row, models) ->
                         stickyHeader(key = "hermes-header:${row.slug}") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1485,107 +1958,41 @@ fun HermesModelPickerSheet(
                             items = models,
                             key = { modelId -> "hermes-item:${row.slug}:$modelId" },
                         ) { modelId ->
-                            val selected = row.matchesProvider(activeProvider) && modelId == activeModel
-                            val cap = row.capabilities[modelId]
-                            val price = row.pricing[modelId]
-                            Card(
-                                onClick = { applyModel(row.slug, modelId) },
+                            HermesModelOptionCard(
+                                row = row,
+                                modelId = modelId,
+                                selected = row.matchesProvider(activeProvider) && modelId == activeModel,
+                                favorited = isHermesModelFavorited(favoriteKeys, row, modelId),
                                 enabled = !applyingModel,
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (selected) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surface
-                                    },
-                                    contentColor = if (selected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                ),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 12.dp, horizontal = 16.dp),
-                                ) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        shape = MaterialTheme.shapes.small,
-                                    ) {
-                                        AutoAIIcon(
-                                            name = modelId,
-                                            modifier = Modifier
-                                                .padding(4.dp)
-                                                .size(32.dp),
-                                        )
-                                    }
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = modelId,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                                        ) {
-                                            if (price?.free == true) {
-                                                Tag(type = TagType.SUCCESS) {
-                                                    Text(stringResource(R.string.hermes_model_free_tag))
-                                                }
-                                            }
-                                            if (cap?.fast == true) {
-                                                Tag(type = TagType.WARNING) {
-                                                    Text("Fast")
-                                                }
-                                            }
-                                            if (cap?.reasoning == true) {
-                                                Tag(type = TagType.INFO) {
-                                                    Icon(
-                                                        painter = painterResource(R.drawable.deepthink),
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(LocalTextStyle.current.lineHeight.toDp()),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (filteredProviders.size > 1) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        items(filteredProviders, key = { it.first.slug }) { (row, _) ->
-                            AssistChip(
-                                onClick = {
-                                    val pos = providerPositions[row.slug] ?: 0
-                                    scope.launch { lazyListState.animateScrollToItem(pos) }
-                                },
-                                label = { Text(row.name) },
-                                leadingIcon = {
-                                    AutoAIIcon(name = row.name, modifier = Modifier.size(16.dp))
-                                },
+                                onSelect = { applyModel(row.slug, modelId) },
+                                onToggleFavorite = { toggleFavorite(row, modelId) },
                             )
                         }
                     }
                 }
             }
-        }
-    }
+        },
+        reasoningCardContent = {
+            ReasoningCardHeader(
+                title = tierOneTitle,
+                reasoningSupported = reasoningSupported,
+                applyingEffort = applyingEffort,
+            )
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                items(effortChoices, key = { it }) { level ->
+                    FilterChip(
+                        selected = activeEffort == level,
+                        onClick = { applyEffort(level) },
+                        enabled = reasoningSupported && !applyingEffort && !applyingModel,
+                        label = { Text(hermesEffortLabel(level)) },
+                    )
+                }
+            }
+        },
+    )
 
     pendingConfirm?.let { confirm ->
         AlertDialog(
@@ -1613,6 +2020,95 @@ fun HermesModelPickerSheet(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun HermesModelOptionCard(
+    row: HermesModelOptionProvider,
+    modelId: String,
+    selected: Boolean,
+    favorited: Boolean,
+    enabled: Boolean,
+    onSelect: () -> Unit,
+    onToggleFavorite: () -> Unit,
+) {
+    val cap = row.capabilities[modelId]
+    val price = row.pricing[modelId]
+    Card(
+        onClick = onSelect,
+        enabled = enabled,
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            contentColor = if (selected) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        ),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = MaterialTheme.shapes.small,
+            ) {
+                AutoAIIcon(
+                    name = modelId,
+                    modifier = Modifier
+                        .padding(4.dp)
+                        .size(32.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = modelId,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (price?.free == true) {
+                        Tag(type = TagType.SUCCESS) {
+                            Text(stringResource(R.string.hermes_model_free_tag))
+                        }
+                    }
+                    if (cap?.fast == true) {
+                        Tag(type = TagType.WARNING) {
+                            Text("Fast")
+                        }
+                    }
+                    if (cap?.reasoning == true) {
+                        Tag(type = TagType.INFO) {
+                            Icon(
+                                painter = painterResource(R.drawable.deepthink),
+                                contentDescription = null,
+                                modifier = Modifier.size(LocalTextStyle.current.lineHeight.toDp()),
+                            )
+                        }
+                    }
+                }
+            }
+            ModelFavoriteStarButton(
+                favorited = favorited,
+                onClick = onToggleFavorite,
+            )
+        }
     }
 }
 

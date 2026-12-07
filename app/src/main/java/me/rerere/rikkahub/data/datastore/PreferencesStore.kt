@@ -193,6 +193,9 @@ class SettingsStore internal constructor(
 
         // Hermes 项目分组缓存（按 providerId|baseUrl 映射 JSON，权威来源在 Hermes 网关）
         val HERMES_PROJECTS_CACHE = stringPreferencesKey("hermes_projects_cache")
+        // Hermes 模型收藏本地缓存与待补传标记（按 providerId|profileKey 映射）
+        val HERMES_FAVORITE_MODELS = stringPreferencesKey("hermes_favorite_models")
+        val HERMES_FAVORITE_MODELS_DIRTY = stringPreferencesKey("hermes_favorite_models_dirty")
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
@@ -439,6 +442,49 @@ class SettingsStore internal constructor(
                         JsonInstant.encodeToString<Map<String, HermesProjectsTreeCache>>(updated)
                 }
             }
+        }
+    }
+
+    /** 更新指定 Hermes profile 的本地模型收藏缓存；[markDirty] 为 true 时记录待补传给网关。 */
+    suspend fun updateHermesFavoriteModels(
+        profileCacheKey: String,
+        favorites: List<String>,
+        markDirty: Boolean,
+    ) {
+        val normalized = favorites.mapNotNull { it.trim().takeIf { item -> item.isNotEmpty() } }.distinct()
+        update { settings ->
+            val currentMap = settings.hermesFavoriteModels
+            val nextMap = if (normalized.isEmpty()) {
+                currentMap - profileCacheKey
+            } else {
+                currentMap + (profileCacheKey to normalized)
+            }
+            val nextDirty = if (markDirty) {
+                settings.hermesFavoriteModelsDirty + profileCacheKey
+            } else {
+                settings.hermesFavoriteModelsDirty - profileCacheKey
+            }
+            if (nextMap == currentMap && nextDirty == settings.hermesFavoriteModelsDirty) {
+                return@update settings
+            }
+            settings.copy(
+                hermesFavoriteModels = nextMap,
+                hermesFavoriteModelsDirty = nextDirty,
+            )
+        }
+    }
+
+    /** 仅当本地缓存仍等于 [expectedFavorites] 时清除待补传标记，避免并发切换漏传最新修改。 */
+    suspend fun clearHermesFavoriteModelsDirtyIfMatches(
+        profileCacheKey: String,
+        expectedFavorites: List<String>,
+    ) {
+        val normalized = expectedFavorites.mapNotNull { it.trim().takeIf { item -> item.isNotEmpty() } }.distinct()
+        update { settings ->
+            if (profileCacheKey !in settings.hermesFavoriteModelsDirty) return@update settings
+            val current = settings.hermesFavoriteModels[profileCacheKey].orEmpty()
+            if (current != normalized) return@update settings
+            settings.copy(hermesFavoriteModelsDirty = settings.hermesFavoriteModelsDirty - profileCacheKey)
         }
     }
 }

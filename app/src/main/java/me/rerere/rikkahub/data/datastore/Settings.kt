@@ -88,6 +88,10 @@ data class Settings(
     val sponsorAlertDismissedAt: Int = 0,
     // 按 Hermes profile（providerId|profileKey）缓存上次打开的 Bot Chat 服务端会话 ID
     val hermesBotChatSessions: Map<String, String>? = null,
+    // 按 Hermes profile（providerId|profileKey）缓存模型收藏清单（如 ["alibaba-cn/deepseek-v4.1-flash-1017"]）
+    val hermesFavoriteModels: Map<String, List<String>> = emptyMap(),
+    // 写回网关 config.set(models.favorites) 失败待补传的 profile key 集合
+    val hermesFavoriteModelsDirty: Set<String> = emptySet(),
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储
