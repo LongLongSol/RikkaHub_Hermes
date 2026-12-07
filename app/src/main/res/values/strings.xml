@@ -2140,4 +2140,13 @@
   <string name="chat_page_drawer_flag_sync_failed">Could not update conversation status. Try again.</string>
   <string name="chat_page_drawer_flag_sync_failed_detail">Could not update conversation status: %1$s</string>
   <string name="chat_page_drawer_flag_sync_unavailable">Hermes server is unavailable.</string>
+  <string name="loading_searching">Searching…</string>
+  <string name="loading_models">Loading models…</string>
+  <string name="loading_switching_model">Switching model…</string>
+  <string name="loading_switching_reasoning">Updating reasoning level…</string>
+  <string name="loading_side_question">Creating side question…</string>
+  <string name="loading_deleting">Deleting…</string>
+  <string name="loading_projects">Loading projects…</string>
+  <string name="loading_archived_chats">Loading archived chats…</string>
+  <string name="loading_skill">Loading skill…</string>
 </resources>

@@ -24,7 +24,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -77,6 +76,8 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
@@ -137,6 +138,12 @@ internal fun ChatSearchInline(
         }
     }
     BackHandler(enabled = state.expanded, onBack = onCollapse)
+    GlobalLoadingOverlay(priority = 0)
+    LoadingOverlayEffect(
+        source = "chat_inline_search",
+        visible = state.expanded && state.loading,
+        message = stringResource(R.string.loading_searching),
+    )
 
     val inputReady = state.expanded && icon.value == 1f
     val idle = !state.expanded && wings.value == 0f && icon.value == 0f
@@ -187,7 +194,7 @@ internal fun ChatSearchInline(
                     .height(ChatTopBarButtonSize)
                     .padding(start = 16.dp, end = ChatTopBarButtonSize),
             )
-            if (state.query.isNotBlank() && barBounds.width > 0) {
+            if (state.query.isNotBlank() && barBounds.width > 0 && (state.results.isNotEmpty() || !state.loading)) {
                 val windowHeight = LocalWindowInfo.current.containerSize.height
                 val bottomInset = maxOf(imeBottom, WindowInsets.navigationBars.getBottom(density))
                 val availableHeight = with(density) {
@@ -348,10 +355,6 @@ private fun InlineSearchResultsDropdown(
         ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (state.loading) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
-
             when {
                 visibleResults.isEmpty() && !state.loading -> {
                     Box(

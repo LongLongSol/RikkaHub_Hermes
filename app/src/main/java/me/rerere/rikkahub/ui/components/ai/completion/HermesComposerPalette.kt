@@ -59,6 +59,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
 import me.rerere.rikkahub.data.model.getChatModelOf
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.pages.chat.ChatVM
@@ -67,6 +68,7 @@ import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import java.io.IOException
 internal const val HERMES_PALETTE_TAG = "HermesComposerPalette"
+private const val HERMES_COMPLETION_DEBOUNCE_MS = 150L
 
 @Composable
 internal fun rememberHermesComposerPalette(
@@ -111,12 +113,16 @@ internal fun rememberHermesComposerPalette(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val skillsLabel = stringResource(R.string.extension_selector_tab_skills)
+    val loadingSkillMessage = stringResource(R.string.loading_skill)
     val id = conversation.id
+    val cacheKey = remember(hermes.provider.id, hermes.provider.baseUrl, hermes.profileKey) {
+        "${hermes.provider.id}|${hermes.provider.baseUrl.trimEnd('/')}|${hermes.profileKey}"
+    }
     fun storedSessionId(): String? = registry.getByConversationId(id)?.takeIf {
         it.providerId == hermes.provider.id.toString() && it.profileKey == hermes.profileKey
     }?.serverSessionId
 
-    val (connection, request) = remember(context, hermes.provider, hermes.profileName, id, registry, client) {
+    val (connection, request) = remember(context, hermes.provider, hermes.profileName, id, registry, client, cacheKey) {
         HermesGateway.openComposerRpc(
             context, hermes.provider, client, hermes.profileName, id.toString(),
             storedSessionId = ::storedSessionId,
@@ -129,12 +135,15 @@ internal fun rememberHermesComposerPalette(
                 }
                 registry.bind(id, hermes.provider.id, hermes.profileKey, stored, syncedFromServer = true)
             },
+            onReconnected = {
+                HermesCompletionCache.invalidateForTarget(cacheKey)
+            },
         )
     }
     DisposableEffect(connection) {
         onDispose { connection.close() }
     }
-    val palette = remember(input, request, skillsLabel, toaster) {
+    val palette = remember(input, request, skillsLabel, loadingSkillMessage, cacheKey, toaster) {
         val provider = HermesCompletionProvider(
             rpc = request,
             referenceHints = {
@@ -145,16 +154,22 @@ internal fun rememberHermesComposerPalette(
                 }
             },
             skillsLabel = skillsLabel,
+            cacheKey = cacheKey,
+            sessionScopeKey = { storedSessionId() ?: "draft" },
         )
         HermesComposerPalette(
             input = input,
             provider = provider,
             scope = scope,
+            loadingSkillMessage = loadingSkillMessage,
             onError = { toaster.show(it, type = ToastType.Error) },
         )
     }
     DisposableEffect(palette) {
         onDispose { palette.dispose() }
+    }
+    LaunchedEffect(palette) {
+        palette.prewarmCatalogIfNeeded()
     }
     LaunchedEffect(palette, input) {
         snapshotFlow { input.textContent.text.toString() }.collect { palette.retainSkillsIn(it) }
@@ -166,6 +181,7 @@ internal class HermesComposerPalette(
     private val input: ChatInputState,
     private val provider: HermesCompletionProvider,
     private val scope: CoroutineScope,
+    private val loadingSkillMessage: String = "",
     private val onError: (String) -> Unit,
 ) {
     private var focused by mutableStateOf(false)
@@ -209,24 +225,33 @@ internal class HermesComposerPalette(
         capturedKeys.clear()
     }
 
+    suspend fun prewarmCatalogIfNeeded() {
+        provider.prewarmCatalogIfNeeded()
+    }
+
     suspend fun load(token: HermesCompletionToken?) {
         if (token == null) {
             result = null
             loadedFor = null
             if (input.hermesCompletionToken() == null) {
                 dismissed = null
-                provider.clearCatalog()
             }
             return
         }
 
         selectedIndex = 0
-        val initial = provider.initialReferences(token)
-        if (activeToken() == token && initial != null) {
-            result = initial
+        // 优先同步命中本地缓存并本地过滤：打开面板这一刻零网络等待
+        val cached = provider.cachedResult(token)
+        if (activeToken() == token && cached.list != null) {
+            result = cached.list
             loadedFor = token
         }
-        delay(100)
+        if (!cached.needsRemote) return
+
+        // 需要打服务端（参数补全 / 目录拉取）时做 150ms 防抖，避免每敲一字发一次网络
+        if (cached.debounce) {
+            delay(HERMES_COMPLETION_DEBOUNCE_MS)
+        }
         val response = try {
             provider.complete(token)
         } catch (e: CancellationException) {
@@ -235,15 +260,19 @@ internal class HermesComposerPalette(
             Log.w(
                 HERMES_PALETTE_TAG,
                 "completion_failed trigger=${if (token.isSlash) "slash" else "reference"} " +
-                    "exception=${e.javaClass.simpleName} hasFallback=${initial != null}",
+                    "exception=${e.javaClass.simpleName} hasFallback=${cached.list != null}",
             )
-            initial
+            cached.list
         }
         if (token.prefix == "/" && response?.items?.isEmpty() == true) {
             Log.w(HERMES_PALETTE_TAG, "completion_empty trigger=slash method=commands.catalog")
         }
         if (activeToken() == token) {
-            result = response
+            // 服务端失败或为空且本地已有缓存时保留旧数据，不清空重来
+            result = when {
+                response != null && (response.items.isNotEmpty() || cached.list == null) -> response
+                else -> cached.list ?: response
+            }
             loadedFor = token
         }
     }
@@ -260,6 +289,7 @@ internal class HermesComposerPalette(
 
     fun dispose() {
         operation?.cancel()
+        LoadingCoordinator.hide("hermes_skill_dispatch")
     }
 
     fun accept(index: Int) {
@@ -327,6 +357,7 @@ internal class HermesComposerPalette(
         val argument = draft.text.removeRange(invocation.range).trim()
         dismiss()
         busy = true
+        LoadingCoordinator.show("hermes_skill_dispatch", loadingSkillMessage)
         operation = scope.launch {
             try {
                 val (display, message) = provider.dispatchSkill(invocation.value, argument)
@@ -342,6 +373,7 @@ internal class HermesComposerPalette(
                 onError(e.message ?: "无法加载 Hermes 技能")
             } finally {
                 busy = false
+                LoadingCoordinator.hide("hermes_skill_dispatch")
             }
         }
         return true
