@@ -68,6 +68,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
 import me.rerere.rikkahub.data.hermes.HermesPinnedSessions
@@ -112,6 +113,7 @@ private const val BOT_CHAT_IDS = "conversation_ids"
 private const val LAST_CONVERSATION_ID_PREF = "lastConversationId"
 private const val BOT_CHAT_ATTACH_WATCH_TIMEOUT_MS = 15_000L
 private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
+private const val INLINE_SEARCH_DEBOUNCE_MS = 200L
 
 data class HermesProjectsUiState(
     val projects: List<HermesProjectGroup> = emptyList(),
@@ -250,6 +252,11 @@ class ChatDrawerVM(
     ) { assistantId, folderId, pinned ->
         pinned.filter { it.assistantId == assistantId && it.folderId == folderId }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _inlineSearchState = MutableStateFlow(InlineSearchState())
+    val inlineSearchState: StateFlow<InlineSearchState> = _inlineSearchState.asStateFlow()
+    private var inlineSearchJob: Job? = null
+    private var inlineSearchOpenJob: Job? = null
 
     val isCurrentAssistantHermes: StateFlow<Boolean> = settingsStore.settingsFlow
         .map { settings -> settings.resolveHermesTarget(settings.getCurrentAssistant()) != null }
@@ -1457,6 +1464,183 @@ class ChatDrawerVM(
         }
     }
 
+    fun expandInlineSearch() {
+        val current = _inlineSearchState.value
+        if (!current.expanded) {
+            _inlineSearchState.value = current.copy(expanded = true)
+        }
+    }
+
+    fun collapseInlineSearch() {
+        inlineSearchJob?.cancel()
+        inlineSearchJob = null
+        _inlineSearchState.value = InlineSearchState()
+    }
+
+    fun onInlineSearchQueryChange(query: String) {
+        val current = _inlineSearchState.value
+        val trimmed = query.trim()
+        val previousTrimmed = current.query.trim()
+        if (trimmed.isEmpty()) {
+            inlineSearchJob?.cancel()
+            inlineSearchJob = null
+            _inlineSearchState.value = current.copy(
+                query = query,
+                results = emptyList(),
+                loading = false,
+                failed = false,
+            )
+            return
+        }
+        if (trimmed == previousTrimmed && query == current.query) return
+        _inlineSearchState.value = current.copy(
+            query = query,
+            loading = trimmed != previousTrimmed || current.loading,
+            failed = false,
+        )
+        if (trimmed == previousTrimmed) return
+        inlineSearchJob?.cancel()
+        inlineSearchJob = viewModelScope.launch {
+            delay(INLINE_SEARCH_DEBOUNCE_MS)
+            executeInlineSearch(trimmed)
+        }
+    }
+
+    fun searchInlineImmediately() {
+        val trimmed = _inlineSearchState.value.query.trim()
+        if (trimmed.isEmpty()) return
+        inlineSearchJob?.cancel()
+        _inlineSearchState.value = _inlineSearchState.value.copy(
+            loading = true,
+            failed = false,
+        )
+        inlineSearchJob = viewModelScope.launch {
+            executeInlineSearch(trimmed)
+        }
+    }
+
+    fun openInlineSearchResult(
+        item: InlineSearchResultItem,
+        onOpen: (conversationId: Uuid, nodeId: Uuid?) -> Unit,
+    ) {
+        val conversationId = item.conversationId
+        val nodeId = item.nodeId
+        val messageId = item.messageId
+        if (nodeId == null || messageId == null || !hermesSessionHub.isHermesBound(conversationId)) {
+            onOpen(conversationId, nodeId)
+            return
+        }
+        inlineSearchOpenJob?.cancel()
+        inlineSearchOpenJob = viewModelScope.launch {
+            val prepared = try {
+                hermesSessionHub.prepareSearchJump(conversationId, messageId) {
+                    chatService.getConversation(conversationId)?.currentMessages.orEmpty()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not prepare Hermes inline search jump", e)
+                false
+            }
+            onOpen(conversationId, if (prepared) nodeId else null)
+        }
+    }
+
+    private suspend fun executeInlineSearch(trimmed: String) {
+        try {
+            val settings = settingsStore.settingsFlow.value.takeUnless { it.init }
+                ?: settingsStore.awaitLoaded()
+            val assistantId = settings.getCurrentAssistant().id
+
+            // 复用原搜索页的 FTS 检索仓储方法（SearchVM.performSearch -> ConversationRepository.searchMessages）
+            val messageMatches = conversationRepo.searchMessages(
+                keyword = trimmed,
+                sort = MessageSearchSort.RELEVANCE,
+                assistantId = assistantId,
+            )
+            // 补充复用现有标题检索方法，覆盖仅有会话标题命中但消息尚未建索引的会话
+            val titleMatches = try {
+                withContext(Dispatchers.IO) {
+                    conversationRepo.searchConversationsOfAssistantPage(
+                        assistantId = assistantId,
+                        titleKeyword = trimmed,
+                        offset = 0,
+                        limit = INLINE_SEARCH_MAX_RESULTS,
+                    ).items
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Inline title search failed", e)
+                emptyList()
+            }
+
+            val seenConversationIds = HashSet<String>(messageMatches.size + titleMatches.size)
+            val merged = buildList(INLINE_SEARCH_MAX_RESULTS) {
+                for (match in messageMatches) {
+                    if (size >= INLINE_SEARCH_MAX_RESULTS) break
+                    val conversationId = runCatching { Uuid.parse(match.conversationId) }.getOrNull() ?: continue
+                    val nodeId = runCatching { Uuid.parse(match.nodeId) }.getOrNull()
+                    val messageId = runCatching { Uuid.parse(match.messageId) }.getOrNull()
+                    seenConversationIds.add(match.conversationId)
+                    add(
+                        InlineSearchResultItem(
+                            key = "${match.conversationId}:${match.messageId}",
+                            conversationId = conversationId,
+                            nodeId = nodeId,
+                            messageId = messageId,
+                            title = match.title,
+                            snippet = match.snippet,
+                        ),
+                    )
+                }
+                for (conversation in titleMatches) {
+                    if (size >= INLINE_SEARCH_MAX_RESULTS) break
+                    val idText = conversation.id.toString()
+                    if (!seenConversationIds.add(idText)) continue
+                    add(
+                        InlineSearchResultItem(
+                            key = "title:$idText",
+                            conversationId = conversation.id,
+                            nodeId = null,
+                            messageId = null,
+                            title = conversation.title,
+                            snippet = "",
+                        ),
+                    )
+                }
+            }
+
+            val latest = _inlineSearchState.value
+            if (latest.expanded && latest.query.trim() == trimmed) {
+                _inlineSearchState.value = latest.copy(
+                    results = merged,
+                    loading = false,
+                    failed = false,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Inline search failed", e)
+            val latest = _inlineSearchState.value
+            if (latest.expanded && latest.query.trim() == trimmed) {
+                _inlineSearchState.value = latest.copy(
+                    results = emptyList(),
+                    loading = false,
+                    failed = true,
+                )
+            }
+        }
+    }
+
+    private fun Conversation.sortDate(sortOrder: ConversationSortOrder): LocalDate {
+        val instant = when (sortOrder) {
+            ConversationSortOrder.UPDATE_TIME -> updateAt
+            ConversationSortOrder.CREATE_TIME -> createAt
+        }
+        return instant.atZone(ZoneId.systemDefault()).toLocalDate()
+    }
 
 }
 

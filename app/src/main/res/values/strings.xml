@@ -291,6 +291,10 @@
   <string name="chat_page_save">Save</string>
   <string name="chat_page_scroll_to_bottom">Scroll to bottom</string>
   <string name="chat_page_search_chats">Search Chats</string>
+  <string name="chat_page_search_close">Close search</string>
+  <string name="chat_page_search_placeholder">Search chats or messages…</string>
+  <string name="chat_page_today">Today</string>
+  <string name="chat_page_yesterday">Yesterday</string>
   <string name="citations_count">%1$d Citations</string>
   <string name="code_block_collapse">Collapse</string>
   <string name="code_block_copy">Copy Code</string>
