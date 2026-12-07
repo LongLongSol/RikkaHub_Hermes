@@ -21,6 +21,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -449,6 +452,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 private val RightBrowserDefaultWidth = 300.dp
 private val RightBrowserMinWidth = 260.dp
 private val RightBrowserDividerWidth = 8.dp
+private val RightBrowserSwipeEdgeWidth = 32.dp
 private const val RightBrowserMaxWidthFraction = 0.6f
 private const val RightBrowserSlideMillis = 250
 
@@ -598,7 +602,7 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
-    BackHandler(rightBrowserOpen) {
+    BackHandler(!bigScreen && rightBrowserOpen) {
         onRightBrowserPresentationChange(
             if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
         )
@@ -609,8 +613,22 @@ private fun ChatPageContent(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxSize()
     ) {
-        val swipeModifier = if (!bigScreen && !rightBrowserFullscreen) {
-            Modifier.previewSwipeGesture(
+        val swipeModifier = when {
+            bigScreen && !rightBrowserOpen -> Modifier.pointerInput(Unit) {
+                val edgeWidth = RightBrowserSwipeEdgeWidth.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (down.position.x < size.width - edgeWidth) return@awaitEachGesture
+
+                    awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                        if (over < 0f) change.consume()
+                    } ?: return@awaitEachGesture
+
+                    changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+                }
+            }
+
+            !bigScreen && !rightBrowserFullscreen -> Modifier.previewSwipeGesture(
                 progress = previewProgress,
                 scope = scope,
                 layoutDirection = layoutDirection,
@@ -622,8 +640,8 @@ private fun ChatPageContent(
                     )
                 },
             )
-        } else {
-            Modifier
+
+            else -> Modifier
         }
         BoxWithConstraints(
             modifier = Modifier
@@ -645,12 +663,13 @@ private fun ChatPageContent(
             }
             val showSplit = bigScreen && rightBrowserInPanel && splitWidth > 0.dp
             val centerRightInset = if (showSplit) panelWidth + RightBrowserDividerWidth else 0.dp
+            val centerObscured = rightBrowserOpen && (!bigScreen || rightBrowserFullscreen)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .absolutePadding(right = centerRightInset)
                     .clipToBounds()
-                    .then(if (rightBrowserOpen) Modifier.clearAndSetSemantics {} else Modifier),
+                    .then(if (centerObscured) Modifier.clearAndSetSemantics {} else Modifier),
             ) {
                 AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
                 Scaffold(
@@ -673,7 +692,7 @@ private fun ChatPageContent(
                         },
                         onToggleRightBrowser = {
                             if (rightBrowserOpen) {
-                                closeRightBrowser()
+                                if (!bigScreen) closeRightBrowser()
                             } else {
                                 selectionState.selecting = false
                                 onRightBrowserPresentationChange(RightBrowserPresentation.PANEL)
@@ -681,7 +700,7 @@ private fun ChatPageContent(
                         },
                         onExport = {
                             // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                            closeRightBrowser()
+                            if (!bigScreen) closeRightBrowser()
                             selectionState.start(conversation.messageNodes.map { it.id })
                         },
                         onDelete = {
@@ -966,19 +985,17 @@ private fun ChatPageContent(
             }
 
             AnimatedVisibility(
-                visible = rightBrowserInPanel,
-                modifier = Modifier.matchParentSize().absolutePadding(right = centerRightInset),
-                enter = if (bigScreen) EnterTransition.None else fadeIn(tween(RightBrowserSlideMillis)),
-                exit = if (bigScreen) ExitTransition.None else fadeOut(tween(RightBrowserSlideMillis)),
+                visible = !bigScreen && rightBrowserInPanel,
+                modifier = Modifier.matchParentSize(),
+                enter = fadeIn(tween(RightBrowserSlideMillis)),
+                exit = fadeOut(tween(RightBrowserSlideMillis)),
                 label = "RightBrowserDismissArea",
             ) {
                 val closeLabel = stringResource(R.string.right_browser_close_panel)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            if (bigScreen) Color.Transparent else MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f),
-                        )
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f))
                         .clickable(
                             interactionSource = null,
                             indication = null,
@@ -1018,21 +1035,7 @@ private fun ChatPageContent(
                                 true
                             }
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .width(1.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(width = 4.dp, height = 32.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.outline),
-                    )
-                }
+                )
             }
 
             rightBrowserTransition.AnimatedVisibility(
