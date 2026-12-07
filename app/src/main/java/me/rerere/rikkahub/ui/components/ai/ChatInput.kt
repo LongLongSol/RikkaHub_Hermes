@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
@@ -43,7 +42,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -63,7 +61,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,7 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -95,6 +95,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -232,7 +233,7 @@ fun ChatInput(
     val navigationBars = WindowInsets.navigationBars
     val toggleGuard = remember { AttachmentToggleGuard() }
     val currentDrawerOpen by rememberUpdatedState(attachmentDrawerOpen)
-    var inputAnchorBounds by remember { mutableStateOf<IntRect?>(null) }
+    val inputAnchorBoundsState = remember { mutableStateOf<IntRect?>(null) }
 
     fun toggleDrawer() {
         if (toggleGuard.suppressNextToggle) {
@@ -252,10 +253,9 @@ fun ChatInput(
     }
 
     // 输入栏底部 inset 仅跟随系统键盘与导航栏，不随加号弹层变化，保证输入框位置零跳动。
-    val bottomInsets = imeInsets.union(navigationBars)
-        .only(WindowInsetsSides.Bottom)
-
-    val containerShape = RoundedCornerShape(28.dp)
+    val bottomInsets = remember(imeInsets, navigationBars) {
+        imeInsets.union(navigationBars).only(WindowInsetsSides.Bottom)
+    }
     fun finishInput() {
         dismissDrawer()
         focusManager.clearFocus(force = true)
@@ -320,15 +320,14 @@ fun ChatInput(
 
     // 底部渐变遮罩：从输入区顶部一直过渡到屏幕底部（键盘弹出时到键盘上沿），避免消息透到系统导航栏
     val scrimColor = MaterialTheme.colorScheme.background
+    val scrimBrushCache = remember(scrimColor) {
+        ScrimBrushCache(listOf(scrimColor.copy(alpha = 0f), scrimColor))
+    }
     Surface(
         color = Color.Transparent,
-        modifier = modifier.drawWithCache {
-            val brush = Brush.verticalGradient(
-                colors = listOf(scrimColor.copy(alpha = 0f), scrimColor),
-                startY = 0f,
-                endY = (size.height - bottomInsets.getBottom(this)).coerceAtLeast(1f),
-            )
-            onDrawBehind { drawRect(brush) }
+        modifier = modifier.drawBehind {
+            val endY = (size.height - bottomInsets.getBottom(this)).coerceAtLeast(1f)
+            drawRect(scrimBrushCache.get(endY))
         },
     ) {
         Column(
@@ -354,30 +353,35 @@ fun ChatInput(
                 }
             }
             Box(modifier = Modifier.fillMaxWidth()) {
+                val anchorBoundsModifier = if (attachmentDrawerOpen) {
+                    Modifier.onGloballyPositioned { coordinates ->
+                        if (!coordinates.isAttached) return@onGloballyPositioned
+                        val rect = coordinates.boundsInWindow()
+                        val next = IntRect(
+                            left = rect.left.roundToInt(),
+                            top = rect.top.roundToInt(),
+                            right = rect.right.roundToInt(),
+                            bottom = rect.bottom.roundToInt(),
+                        )
+                        if (inputAnchorBoundsState.value != next) {
+                            inputAnchorBoundsState.value = next
+                        }
+                    }
+                } else {
+                    Modifier
+                }
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { coordinates ->
-                            if (!coordinates.isAttached) return@onGloballyPositioned
-                            val rect = coordinates.boundsInWindow()
-                            val next = IntRect(
-                                left = rect.left.roundToInt(),
-                                top = rect.top.roundToInt(),
-                                right = rect.right.roundToInt(),
-                                bottom = rect.bottom.roundToInt(),
-                            )
-                            if (inputAnchorBounds != next) {
-                                inputAnchorBounds = next
-                            }
-                        }
-                        .clip(containerShape)
+                        .then(anchorBoundsModifier)
+                        .clip(ChatInputContainerShape)
                         .chatInputHaze(
                             hazeState = hazeState,
                             displaySetting = settings.displaySetting,
                             containerColor = containerColor,
-                            shape = containerShape,
+                            shape = ChatInputContainerShape,
                         ),
-                    shape = containerShape,
+                    shape = ChatInputContainerShape,
                     tonalElevation = 0.dp,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
                     color = if (settings.displaySetting.enableBlurEffect) Color.Transparent else containerColor,
@@ -527,7 +531,9 @@ fun ChatInput(
 
                 if (attachmentDrawerOpen) {
                     AttachmentSheetPopup(
-                        inputAnchorBounds = inputAnchorBounds,
+                        inputAnchorBoundsState = inputAnchorBoundsState,
+                        imeInsets = imeInsets,
+                        navigationBars = navigationBars,
                         onDismissRequest = {
                             toggleGuard.lastOutsideDismissUptimeMs = SystemClock.uptimeMillis()
                             onAttachmentDrawerOpenChange(false)
@@ -543,26 +549,50 @@ fun ChatInput(
 }
 
 private const val OUTSIDE_DISMISS_TOGGLE_GUARD_MS = 100L
+private val ChatInputContainerShape = RoundedCornerShape(28.dp)
+private val AttachmentSheetShape = RoundedCornerShape(24.dp)
+private val VoiceWaveBarHeights = floatArrayOf(0.25f, 0.55f, 0.85f, 0.55f, 0.25f)
 
 private class AttachmentToggleGuard {
     var lastOutsideDismissUptimeMs: Long = 0L
     var suppressNextToggle: Boolean = false
 }
 
-@Composable
-private fun AttachmentSheetPopup(
-    inputAnchorBounds: IntRect?,
-    onDismissRequest: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    val density = LocalDensity.current
-    val windowHeightPx = LocalWindowInfo.current.containerSize.height
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density)
-    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
-    val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+private class ScrimBrushCache(private val colors: List<Color>) {
+    private var cachedEndY: Float = Float.NaN
+    private var cachedBrush: Brush? = null
 
-    val gapPx = with(density) { 6.dp.roundToPx() }
+    fun get(endY: Float): Brush {
+        val existing = cachedBrush
+        if (existing != null && cachedEndY == endY) return existing
+        return Brush.verticalGradient(
+            colors = colors,
+            startY = 0f,
+            endY = endY,
+        ).also {
+            cachedEndY = endY
+            cachedBrush = it
+        }
+    }
+}
+
+private data class AttachmentPopupMetrics(
+    val safeTopPx: Int,
+    val imeVisible: Boolean,
+    val availableBelowPx: Int,
+    val availableAbovePx: Int,
+)
+
+private fun computeAttachmentPopupMetrics(
+    windowHeightPx: Int,
+    imeBottomPx: Int,
+    imeTargetBottomPx: Int,
+    navBottomPx: Int,
+    statusBarTopPx: Int,
+    anchorBounds: IntRect?,
+    gapPx: Int,
+    fallbackInputHeightPx: Int,
+): AttachmentPopupMetrics {
     val safeTopPx = statusBarTopPx + gapPx
 
     // 仅当软键盘已展开且未处于收起动画中，才把键盘可用高度（扣除导航栏）视为向下覆盖区域。
@@ -572,8 +602,8 @@ private fun AttachmentSheetPopup(
     val keyboardUsablePx = (effectiveImeBottomPx - navBottomPx).coerceAtLeast(0)
 
     val availableBelowPx = if (imeVisible) {
-        val belowAnchorPx = if (inputAnchorBounds != null && windowHeightPx > 0) {
-            (windowHeightPx - navBottomPx - (inputAnchorBounds.bottom + gapPx)).coerceAtLeast(0)
+        val belowAnchorPx = if (anchorBounds != null && windowHeightPx > 0) {
+            (windowHeightPx - navBottomPx - (anchorBounds.bottom + gapPx)).coerceAtLeast(0)
         } else {
             keyboardUsablePx
         }
@@ -582,33 +612,69 @@ private fun AttachmentSheetPopup(
         0
     }
 
-    val availableAbovePx = if (inputAnchorBounds != null) {
-        (inputAnchorBounds.top - gapPx - safeTopPx).coerceAtLeast(0)
+    val availableAbovePx = if (anchorBounds != null) {
+        (anchorBounds.top - gapPx - safeTopPx).coerceAtLeast(0)
     } else if (windowHeightPx > 0) {
-        (windowHeightPx - maxOf(effectiveImeBottomPx, navBottomPx) - safeTopPx - with(density) { 72.dp.roundToPx() })
+        (windowHeightPx - maxOf(effectiveImeBottomPx, navBottomPx) - safeTopPx - fallbackInputHeightPx)
             .coerceAtLeast(0)
     } else {
         0
     }
 
-    // 矮屏横屏下可能出现 availableBelowPx > availableAbovePx：
-    // 若内容放不进键盘区域而改走向上弹，锁存为按 availableAbovePx 限高，避免收缩后反向抖动。
-    var forceUpwardClamp by remember(availableAbovePx, availableBelowPx) {
-        mutableStateOf(false)
-    }
+    return AttachmentPopupMetrics(
+        safeTopPx = safeTopPx,
+        imeVisible = imeVisible,
+        availableBelowPx = availableBelowPx,
+        availableAbovePx = availableAbovePx,
+    )
+}
 
-    val measureMaxHeightPx = when {
-        forceUpwardClamp || !imeVisible || availableBelowPx <= 0 -> availableAbovePx
-        else -> maxOf(availableAbovePx, availableBelowPx)
+private class AttachmentPopupClampState {
+    var lastAvailableAbovePx: Int = -1
+    var lastAvailableBelowPx: Int = -1
+    var forceUpwardClamp by mutableStateOf(false)
+
+    fun resetIfSpaceChanged(availableAbovePx: Int, availableBelowPx: Int) {
+        if (lastAvailableAbovePx != availableAbovePx || lastAvailableBelowPx != availableBelowPx) {
+            lastAvailableAbovePx = availableAbovePx
+            lastAvailableBelowPx = availableBelowPx
+            forceUpwardClamp = false
+        }
+    }
+}
+
+@Composable
+private fun AttachmentSheetPopup(
+    inputAnchorBoundsState: MutableState<IntRect?>,
+    imeInsets: WindowInsets,
+    navigationBars: WindowInsets,
+    onDismissRequest: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val windowInfo = LocalWindowInfo.current
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
+    val statusBars = WindowInsets.statusBars
+
+    val gapPx = remember(density) { with(density) { 6.dp.roundToPx() } }
+    val horizontalFallbackPaddingPx = remember(density) { with(density) { 6.dp.roundToPx() } }
+    val fallbackInputHeightPx = remember(density) { with(density) { 72.dp.roundToPx() } }
+    val clampState = remember { AttachmentPopupClampState() }
+
+    DisposableEffect(inputAnchorBoundsState) {
+        onDispose { inputAnchorBoundsState.value = null }
     }
 
     val positionProvider = remember(
-        imeVisible,
-        availableBelowPx,
-        availableAbovePx,
-        safeTopPx,
+        density,
+        windowInfo,
+        imeInsets,
+        imeTargetInsets,
+        navigationBars,
+        statusBars,
         gapPx,
-        forceUpwardClamp,
+        fallbackInputHeightPx,
+        clampState,
     ) {
         object : PopupPositionProvider {
             override fun calculatePosition(
@@ -617,11 +683,22 @@ private fun AttachmentSheetPopup(
                 layoutDirection: LayoutDirection,
                 popupContentSize: IntSize,
             ): IntOffset {
-                val expandDown = !forceUpwardClamp &&
-                    imeVisible &&
-                    availableBelowPx > 0 &&
+                val windowHeightPx = windowInfo.containerSize.height.takeIf { it > 0 } ?: windowSize.height
+                val metrics = computeAttachmentPopupMetrics(
+                    windowHeightPx = windowHeightPx,
+                    imeBottomPx = imeInsets.getBottom(density),
+                    imeTargetBottomPx = imeTargetInsets.getBottom(density),
+                    navBottomPx = navigationBars.getBottom(density),
+                    statusBarTopPx = statusBars.getTop(density),
+                    anchorBounds = anchorBounds,
+                    gapPx = gapPx,
+                    fallbackInputHeightPx = fallbackInputHeightPx,
+                )
+                val expandDown = !clampState.forceUpwardClamp &&
+                    metrics.imeVisible &&
+                    metrics.availableBelowPx > 0 &&
                     popupContentSize.height > 0 &&
-                    popupContentSize.height < availableBelowPx
+                    popupContentSize.height < metrics.availableBelowPx
 
                 val x = anchorBounds.left.coerceIn(
                     0,
@@ -630,28 +707,14 @@ private fun AttachmentSheetPopup(
                 val y = if (expandDown) {
                     anchorBounds.bottom + gapPx
                 } else {
-                    (anchorBounds.top - gapPx - popupContentSize.height).coerceAtLeast(safeTopPx)
+                    (anchorBounds.top - gapPx - popupContentSize.height).coerceAtLeast(metrics.safeTopPx)
                 }
                 return IntOffset(x, y)
             }
         }
     }
 
-    val popupWidthModifier = if (inputAnchorBounds != null && inputAnchorBounds.width > 0) {
-        Modifier.width(with(density) { inputAnchorBounds.width.toDp() })
-    } else {
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 6.dp)
-    }
-    val popupMaxHeightModifier = if (windowHeightPx > 0 || measureMaxHeightPx > 0) {
-        Modifier.heightIn(max = with(density) { measureMaxHeightPx.coerceAtLeast(1).toDp() })
-    } else {
-        Modifier
-    }
-
     val reveal = remember { MutableTransitionState(false).apply { targetState = true } }
-    val shape = RoundedCornerShape(24.dp)
 
     // 不夺焦 Popup（FLAG_NOT_FOCUSABLE）保证输入法不收起；clippingEnabled = false 允许向下覆盖键盘区域。
     Popup(
@@ -669,21 +732,79 @@ private fun AttachmentSheetPopup(
             enter = fadeIn(),
         ) {
             Surface(
-                modifier = popupWidthModifier
-                    .then(popupMaxHeightModifier)
-                    .onGloballyPositioned { coordinates ->
-                        val measuredHeight = coordinates.size.height
-                        if (
-                            !forceUpwardClamp &&
-                            imeVisible &&
-                            availableBelowPx > availableAbovePx &&
-                            availableAbovePx > 0 &&
-                            measuredHeight >= availableBelowPx
-                        ) {
-                            forceUpwardClamp = true
-                        }
-                    },
-                shape = shape,
+                modifier = Modifier.layout { measurable, constraints ->
+                    val anchorBounds = inputAnchorBoundsState.value
+                    val windowHeightPx = windowInfo.containerSize.height
+                    val metrics = computeAttachmentPopupMetrics(
+                        windowHeightPx = windowHeightPx,
+                        imeBottomPx = imeInsets.getBottom(this),
+                        imeTargetBottomPx = imeTargetInsets.getBottom(this),
+                        navBottomPx = navigationBars.getBottom(this),
+                        statusBarTopPx = statusBars.getTop(this),
+                        anchorBounds = anchorBounds,
+                        gapPx = gapPx,
+                        fallbackInputHeightPx = fallbackInputHeightPx,
+                    )
+
+                    // 矮屏横屏下可能出现 availableBelowPx > availableAbovePx：
+                    // 若内容放不进键盘区域而改走向上弹，锁存为按 availableAbovePx 限高，避免收缩后反向抖动。
+                    clampState.resetIfSpaceChanged(metrics.availableAbovePx, metrics.availableBelowPx)
+                    val clampedUpward = clampState.forceUpwardClamp
+                    val measureMaxHeightPx = when {
+                        clampedUpward || !metrics.imeVisible || metrics.availableBelowPx <= 0 ->
+                            metrics.availableAbovePx
+                        else -> maxOf(metrics.availableAbovePx, metrics.availableBelowPx)
+                    }
+
+                    val targetWidthPx = if (anchorBounds != null && anchorBounds.width > 0) {
+                        anchorBounds.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+                    } else if (constraints.hasBoundedWidth) {
+                        (constraints.maxWidth - horizontalFallbackPaddingPx * 2)
+                            .coerceAtLeast(0)
+                            .coerceIn(constraints.minWidth, constraints.maxWidth)
+                    } else if (windowInfo.containerSize.width > 0) {
+                        (windowInfo.containerSize.width - horizontalFallbackPaddingPx * 2)
+                            .coerceAtLeast(0)
+                            .coerceIn(constraints.minWidth, constraints.maxWidth)
+                    } else {
+                        null
+                    }
+                    val targetMaxHeightPx = if (windowHeightPx > 0 || measureMaxHeightPx > 0) {
+                        measureMaxHeightPx.coerceAtLeast(1).coerceIn(constraints.minHeight, constraints.maxHeight)
+                    } else {
+                        constraints.maxHeight
+                    }
+
+                    val childConstraints = if (targetWidthPx != null) {
+                        constraints.copy(
+                            minWidth = targetWidthPx,
+                            maxWidth = targetWidthPx,
+                            minHeight = constraints.minHeight,
+                            maxHeight = targetMaxHeightPx,
+                        )
+                    } else {
+                        constraints.copy(
+                            minHeight = constraints.minHeight,
+                            maxHeight = targetMaxHeightPx,
+                        )
+                    }
+                    val placeable = measurable.measure(childConstraints)
+
+                    if (
+                        !clampedUpward &&
+                        metrics.imeVisible &&
+                        metrics.availableBelowPx > metrics.availableAbovePx &&
+                        metrics.availableAbovePx > 0 &&
+                        placeable.height >= metrics.availableBelowPx
+                    ) {
+                        clampState.forceUpwardClamp = true
+                    }
+
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                },
+                shape = AttachmentSheetShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 0.dp,
                 shadowElevation = 0.dp,
@@ -736,9 +857,9 @@ private fun SendButton(
             if (showVoice) {
                 val label = stringResource(R.string.chat_page_voice_title)
                 Canvas(Modifier.size(22.dp).semantics { contentDescription = label }) {
-                    val heights = listOf(0.25f, 0.55f, 0.85f, 0.55f, 0.25f)
-                    heights.forEachIndexed { index, fraction ->
-                        val x = size.width * (index + 1) / (heights.size + 1)
+                    for (index in VoiceWaveBarHeights.indices) {
+                        val fraction = VoiceWaveBarHeights[index]
+                        val x = size.width * (index + 1) / (VoiceWaveBarHeights.size + 1)
                         val half = size.height * fraction / 2
                         drawLine(
                             color = contentColor,
@@ -891,7 +1012,11 @@ private fun ComposerField(
         }
     }
 
-    val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+    val bodyLarge = MaterialTheme.typography.bodyLarge
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val textStyle = remember(bodyLarge, onSurface) { bodyLarge.copy(color = onSurface) }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val cursorBrush = remember(primaryColor) { SolidColor(primaryColor) }
     val textMeasurer = rememberTextMeasurer()
     val horizontalPadding = 6.dp
     Layout(
@@ -910,7 +1035,7 @@ private fun ComposerField(
                     )
                     .contentReceiver(receiveContentListener),
                 textStyle = textStyle,
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                cursorBrush = cursorBrush,
                 lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 10),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.Sentences,
