@@ -276,4 +276,6 @@ private val STORED_KEYS = setOf(
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
     "hermes_bot_chat_sessions",
+    "hermes_favorite_models",
+    "hermes_favorite_models_dirty",
 )
