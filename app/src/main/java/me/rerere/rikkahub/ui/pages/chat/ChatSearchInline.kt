@@ -5,25 +5,32 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -40,11 +47,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -60,6 +71,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.input.ImeAction
@@ -75,13 +88,15 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.modifier.shimmer
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 internal const val INLINE_SEARCH_MAX_RESULTS = 20
+private const val INLINE_SEARCH_VISIBLE_ROWS = 3
 private const val SEARCH_WINGS_DURATION_MS = 220
 private const val SEARCH_ICON_DURATION_MS = 40
 
@@ -89,8 +104,18 @@ internal val ChatTopBarButtonSize = 48.dp
 internal val ChatTopBarIconSize = 24.dp
 private val DROPDOWN_GAP = 6.dp
 private val DROPDOWN_BOTTOM_MARGIN = 16.dp
-private val DROPDOWN_MAX_HEIGHT_PHONE = 360.dp
-private val DROPDOWN_MAX_HEIGHT_TABLET = 420.dp
+private val INLINE_SEARCH_ROW_HEIGHT = 72.dp
+private val INLINE_SEARCH_ROW_SPACING = 2.dp
+private val INLINE_SEARCH_LIST_VERTICAL_PADDING = 6.dp
+private val INLINE_SEARCH_DROPDOWN_HEIGHT =
+    INLINE_SEARCH_LIST_VERTICAL_PADDING * 2 +
+        INLINE_SEARCH_ROW_HEIGHT * INLINE_SEARCH_VISIBLE_ROWS +
+        INLINE_SEARCH_ROW_SPACING * (INLINE_SEARCH_VISIBLE_ROWS - 1)
+private val SCROLLBAR_WIDTH = 4.dp
+private val SCROLLBAR_END_INSET = 4.dp
+private val SCROLLBAR_VERTICAL_INSET = 8.dp
+private val SCROLLBAR_MIN_THUMB_HEIGHT = 24.dp
+private val SKELETON_BAR_CORNER_RADIUS = 6.dp
 
 @Immutable
 data class InlineSearchResultItem(
@@ -114,12 +139,10 @@ data class InlineSearchState(
 @Composable
 internal fun ChatSearchInline(
     state: InlineSearchState,
-    bigScreen: Boolean,
     onCollapse: () -> Unit,
     onQueryChange: (String) -> Unit,
     onSelectResult: (InlineSearchResultItem) -> Unit,
     onSearchImmediate: () -> Unit,
-    controls: @Composable (idle: Boolean, wingsProgress: Float, iconProgress: Float) -> Unit,
 ) {
     val density = LocalDensity.current
     val imeBottom = WindowInsets.ime.getBottom(density)
@@ -138,15 +161,8 @@ internal fun ChatSearchInline(
         }
     }
     BackHandler(enabled = state.expanded, onBack = onCollapse)
-    GlobalLoadingOverlay(priority = 0)
-    LoadingOverlayEffect(
-        source = "chat_inline_search",
-        visible = state.expanded && state.loading,
-        message = stringResource(R.string.loading_searching),
-    )
 
     val inputReady = state.expanded && icon.value == 1f
-    val idle = !state.expanded && wings.value == 0f && icon.value == 0f
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     var barBounds by remember { mutableStateOf(IntRect.Zero) }
 
@@ -156,11 +172,13 @@ internal fun ChatSearchInline(
             .height(ChatTopBarButtonSize)
             .onGloballyPositioned { coordinates ->
                 val bounds = coordinates.boundsInWindow()
+                val leftPx = bounds.left.roundToInt()
+                val topPx = bounds.top.roundToInt()
                 barBounds = IntRect(
-                    left = bounds.left.roundToInt(),
-                    top = bounds.top.roundToInt(),
-                    right = bounds.right.roundToInt(),
-                    bottom = bounds.bottom.roundToInt(),
+                    left = leftPx,
+                    top = topPx,
+                    right = leftPx + coordinates.size.width,
+                    bottom = topPx + coordinates.size.height,
                 )
             }
             .drawBehind {
@@ -169,18 +187,31 @@ internal fun ChatSearchInline(
                     val halfWidth = size.width / 2f
                     val startWidth = ChatTopBarButtonSize.toPx().coerceAtMost(halfWidth)
                     val wingWidth = lerp(startWidth, halfWidth, progress)
-                    // Reveal both ends of a single shape so the meeting point has no seam.
-                    clipRect(left = wingWidth, right = size.width - wingWidth, clipOp = ClipOp.Difference) {
+                    val cornerRadius = CornerRadius(size.height / 2f)
+                    val fillColor = containerColor.copy(alpha = (progress * 4f).coerceAtMost(1f))
+                    if (progress >= 1f || wingWidth >= halfWidth) {
+                        // Draw one unbroken pill once the two wings meet so there is never a seam.
                         drawRoundRect(
-                            color = containerColor.copy(alpha = (progress * 4f).coerceAtMost(1f)),
-                            cornerRadius = CornerRadius(size.height / 2f),
+                            color = fillColor,
+                            cornerRadius = cornerRadius,
                         )
+                    } else {
+                        // Reveal both ends of a single shape so outer corners stay round and inner edges stay flush.
+                        clipRect(
+                            left = wingWidth,
+                            right = size.width - wingWidth,
+                            clipOp = ClipOp.Difference,
+                        ) {
+                            drawRoundRect(
+                                color = fillColor,
+                                cornerRadius = cornerRadius,
+                            )
+                        }
                     }
                 }
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        controls(idle, wings.value, icon.value)
         if (inputReady) {
             InlineSearchInput(
                 state = state,
@@ -194,7 +225,7 @@ internal fun ChatSearchInline(
                     .height(ChatTopBarButtonSize)
                     .padding(start = 16.dp, end = ChatTopBarButtonSize),
             )
-            if (state.query.isNotBlank() && barBounds.width > 0 && (state.results.isNotEmpty() || !state.loading)) {
+            if (state.query.isNotBlank() && barBounds.width > 0) {
                 val windowHeight = LocalWindowInfo.current.containerSize.height
                 val bottomInset = maxOf(imeBottom, WindowInsets.navigationBars.getBottom(density))
                 val availableHeight = with(density) {
@@ -224,14 +255,29 @@ internal fun ChatSearchInline(
                     ) {
                         InlineSearchResultsDropdown(
                             state = state,
-                            maxHeight = availableHeight.coerceAtMost(
-                                if (bigScreen) DROPDOWN_MAX_HEIGHT_TABLET else DROPDOWN_MAX_HEIGHT_PHONE,
-                            ),
+                            dropdownHeight = INLINE_SEARCH_DROPDOWN_HEIGHT.coerceAtMost(availableHeight),
                             onSelectResult = onSelectResult,
                             modifier = Modifier.width(with(density) { barBounds.width.toDp() }),
                         )
                     }
                 }
+            }
+        }
+        if (icon.value > 0f) {
+            IconButton(
+                onClick = onCollapse,
+                enabled = inputReady,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .size(ChatTopBarButtonSize)
+                    .alpha(icon.value),
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Search01,
+                    contentDescription = if (inputReady) stringResource(R.string.chat_page_search_close) else null,
+                    modifier = Modifier.size(ChatTopBarIconSize),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
             }
         }
     }
@@ -277,7 +323,7 @@ private fun InlineSearchInput(
     }
 
     fun submitFirstResult() {
-        val first = state.results.firstOrNull()
+        val first = state.results.firstOrNull().takeUnless { state.loading }
         if (first != null) {
             onSelectResult(first)
         } else if (state.query.isNotBlank()) {
@@ -334,16 +380,24 @@ private fun InlineSearchInput(
 @Composable
 private fun InlineSearchResultsDropdown(
     state: InlineSearchState,
-    maxHeight: Dp,
+    dropdownHeight: Dp,
     onSelectResult: (InlineSearchResultItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val visibleResults = remember(state.results) {
         state.results.take(INLINE_SEARCH_MAX_RESULTS)
     }
+    val listState = rememberLazyListState()
+    LaunchedEffect(visibleResults) {
+        if (visibleResults.isNotEmpty()) {
+            listState.scrollToItem(0)
+        }
+    }
+    val scrollbarThumbBaseColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val scrollbarTrackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
 
     Surface(
-        modifier = modifier.heightIn(max = maxHeight),
+        modifier = modifier.height(dropdownHeight),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
@@ -354,45 +408,192 @@ private fun InlineSearchResultsDropdown(
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
         ),
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            when {
-                visibleResults.isEmpty() && !state.loading -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(
-                                if (state.failed) R.string.error_title_operation else R.string.search_page_no_results,
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+        when {
+            state.loading -> {
+                InlineSearchSkeletonList(
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
-                visibleResults.isNotEmpty() -> {
-                    LazyColumn(
-                        contentPadding = PaddingValues(vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        items(
-                            items = visibleResults,
-                            key = { it.key },
-                        ) { item ->
-                            InlineSearchResultRow(
-                                item = item,
-                                onClick = { onSelectResult(item) },
-                            )
-                        }
+            visibleResults.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (state.failed) R.string.error_title_operation else R.string.search_page_no_results,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(vertical = INLINE_SEARCH_LIST_VERTICAL_PADDING),
+                    verticalArrangement = Arrangement.spacedBy(INLINE_SEARCH_ROW_SPACING),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .inlineSearchVerticalScrollbar(
+                            listState = listState,
+                            itemCount = visibleResults.size,
+                            rowHeight = INLINE_SEARCH_ROW_HEIGHT,
+                            rowSpacing = INLINE_SEARCH_ROW_SPACING,
+                            verticalPadding = INLINE_SEARCH_LIST_VERTICAL_PADDING,
+                            thumbBaseColor = scrollbarThumbBaseColor,
+                            trackColor = scrollbarTrackColor,
+                        ),
+                ) {
+                    items(
+                        items = visibleResults,
+                        key = { it.key },
+                    ) { item ->
+                        InlineSearchResultRow(
+                            item = item,
+                            onClick = { onSelectResult(item) },
+                        )
                     }
                 }
             }
         }
     }
+}
+
+private data class SkeletonRowSpec(
+    val titleFraction: Float,
+    val snippetLine1Fraction: Float,
+    val snippetLine2Fraction: Float,
+)
+
+private val SKELETON_ROW_SPECS = listOf(
+    SkeletonRowSpec(titleFraction = 0.48f, snippetLine1Fraction = 0.92f, snippetLine2Fraction = 0.68f),
+    SkeletonRowSpec(titleFraction = 0.38f, snippetLine1Fraction = 0.84f, snippetLine2Fraction = 0.56f),
+    SkeletonRowSpec(titleFraction = 0.54f, snippetLine1Fraction = 0.88f, snippetLine2Fraction = 0.62f),
+)
+
+@Composable
+private fun InlineSearchSkeletonList(
+    modifier: Modifier = Modifier,
+) {
+    val searchingLabel = stringResource(R.string.loading_searching)
+    val titleBarColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.18f)
+    val snippetBarColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f)
+    val barShape = RoundedCornerShape(SKELETON_BAR_CORNER_RADIUS)
+
+    Column(
+        modifier = modifier
+            .padding(vertical = INLINE_SEARCH_LIST_VERTICAL_PADDING)
+            .shimmer(isLoading = true)
+            .semantics { contentDescription = searchingLabel },
+        verticalArrangement = Arrangement.spacedBy(INLINE_SEARCH_ROW_SPACING),
+    ) {
+        for (index in 0 until INLINE_SEARCH_VISIBLE_ROWS) {
+            val spec = SKELETON_ROW_SPECS[index % SKELETON_ROW_SPECS.size]
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(INLINE_SEARCH_ROW_HEIGHT)
+                    .padding(start = 6.dp, end = 12.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(spec.titleFraction)
+                            .height(14.dp)
+                            .background(titleBarColor, barShape),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(spec.snippetLine1Fraction)
+                            .height(11.dp)
+                            .background(snippetBarColor, barShape),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(spec.snippetLine2Fraction)
+                            .height(11.dp)
+                            .background(snippetBarColor, barShape),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun Modifier.inlineSearchVerticalScrollbar(
+    listState: LazyListState,
+    itemCount: Int,
+    rowHeight: Dp,
+    rowSpacing: Dp,
+    verticalPadding: Dp,
+    thumbBaseColor: Color,
+    trackColor: Color,
+): Modifier = drawWithContent {
+    drawContent()
+    if (itemCount <= 0) return@drawWithContent
+    val viewportHeight = size.height
+    if (viewportHeight <= 0f) return@drawWithContent
+
+    val rowHeightPx = rowHeight.toPx()
+    val spacingPx = rowSpacing.toPx()
+    val paddingPx = verticalPadding.toPx()
+    val stridePx = rowHeightPx + spacingPx
+    val totalContentHeight = paddingPx * 2f + itemCount * rowHeightPx + (itemCount - 1) * spacingPx
+    if (totalContentHeight <= viewportHeight + 0.5f) return@drawWithContent
+
+    val layoutInfo = listState.layoutInfo
+    val firstVisible = layoutInfo.visibleItemsInfo.firstOrNull()
+    val scrollOffsetPx = if (firstVisible != null) {
+        val itemTopInContent = paddingPx + firstVisible.index * stridePx
+        val itemTopInViewport = firstVisible.offset - layoutInfo.viewportStartOffset
+        itemTopInContent - itemTopInViewport
+    } else {
+        listState.firstVisibleItemIndex * stridePx + listState.firstVisibleItemScrollOffset
+    }
+    val maxScrollPx = (totalContentHeight - viewportHeight).coerceAtLeast(1f)
+    val scrollFraction = (scrollOffsetPx / maxScrollPx).coerceIn(0f, 1f)
+
+    val trackInset = SCROLLBAR_VERTICAL_INSET.toPx()
+    val trackHeight = (viewportHeight - trackInset * 2f).coerceAtLeast(0f)
+    if (trackHeight <= 0f) return@drawWithContent
+
+    val barWidth = SCROLLBAR_WIDTH.toPx()
+    val endInset = SCROLLBAR_END_INSET.toPx()
+    val barLeft = if (layoutDirection == LayoutDirection.Ltr) {
+        size.width - endInset - barWidth
+    } else {
+        endInset
+    }
+    val cornerRadius = CornerRadius(barWidth / 2f)
+
+    drawRoundRect(
+        color = trackColor,
+        topLeft = Offset(barLeft, trackInset),
+        size = Size(barWidth, trackHeight),
+        cornerRadius = cornerRadius,
+    )
+
+    val minThumbHeight = SCROLLBAR_MIN_THUMB_HEIGHT.toPx().coerceAtMost(trackHeight)
+    val thumbHeight = (trackHeight * (viewportHeight / totalContentHeight))
+        .coerceIn(minThumbHeight, trackHeight)
+    val thumbTop = trackInset + (trackHeight - thumbHeight) * scrollFraction
+    val thumbAlpha = if (listState.isScrollInProgress) 0.8f else 0.5f
+    drawRoundRect(
+        color = thumbBaseColor.copy(alpha = thumbAlpha),
+        topLeft = Offset(barLeft, thumbTop),
+        size = Size(barWidth, thumbHeight),
+        cornerRadius = cornerRadius,
+    )
 }
 
 @Composable
@@ -412,13 +613,14 @@ private fun InlineSearchResultRow(
         shape = MaterialTheme.shapes.medium,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp),
+            .height(INLINE_SEARCH_ROW_HEIGHT)
+            .padding(start = 6.dp, end = 12.dp),
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
         ) {
             Text(
                 text = item.title.ifBlank { untitled },
