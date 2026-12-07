@@ -52,11 +52,9 @@ import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,8 +67,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -142,7 +138,6 @@ import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.components.Tooltip
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
-import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 private const val HERMES_BOT_NAME = "珑"
@@ -195,27 +190,6 @@ fun ChatDrawerContent(
     val hermesPins by drawerVm.hermesPinnedSessions.collectAsStateWithLifecycle()
     val hermesArchivedState by drawerVm.hermesArchivedState.collectAsStateWithLifecycle()
     val nativePins by drawerVm.nativePinnedConversations.collectAsStateWithLifecycle()
-    val inlineSearchState by drawerVm.inlineSearchState.collectAsStateWithLifecycle()
-    var drawerLeftPx by remember { mutableIntStateOf(0) }
-    DisposableEffect(Unit) {
-        onDispose {
-            drawerVm.collapseInlineSearch()
-        }
-    }
-    LaunchedEffect(drawerLeftPx, inlineSearchState.expanded, permanent) {
-        if (!permanent && inlineSearchState.expanded && drawerLeftPx < -32) {
-            drawerVm.collapseInlineSearch()
-        }
-    }
-    fun openInlineSearchResult(item: InlineSearchResultItem) {
-        drawerVm.collapseInlineSearch()
-        drawerVm.openInlineSearchResult(item) { conversationId, nodeId ->
-            if (!permanent) {
-                onCloseDrawer()
-            }
-            navigateToChatPage(navController, chatId = conversationId, nodeId = nodeId)
-        }
-    }
     val useHermesProjects = isHermesAssistant && !hermesProjectsState.unsupported
     val pendingProjectChange by drawerVm.pendingProjectChange.collectAsStateWithLifecycle()
     val conversationListState = rememberLazyListState(
@@ -623,17 +597,6 @@ fun ChatDrawerContent(
                             ),
                     )
                 }
-                ChatSearchInlineTrigger(
-                    state = inlineSearchState,
-                    drawerWidth = drawerWidth,
-                    permanent = permanent,
-                    drawerLeftPx = drawerLeftPx,
-                    onExpand = drawerVm::expandInlineSearch,
-                    onCollapse = drawerVm::collapseInlineSearch,
-                    onQueryChange = drawerVm::onInlineSearchQueryChange,
-                    onSelectResult = { openInlineSearchResult(it) },
-                    onSearchImmediate = drawerVm::searchInlineImmediately,
-                )
             }
 
             val isConversationsLoading = conversations.loadState.refresh is LoadState.Loading ||
@@ -1097,8 +1060,7 @@ fun ChatDrawerContent(
         Surface(
             modifier = Modifier
                 .width(drawerWidth)
-                .fillMaxHeight()
-                .onGloballyPositioned { drawerLeftPx = it.boundsInWindow().left.roundToInt() },
+                .fillMaxHeight(),
             shape = DrawerDefaults.shape,
             color = DrawerDefaults.modalContainerColor,
             contentColor = contentColorFor(DrawerDefaults.modalContainerColor),
@@ -1115,8 +1077,7 @@ fun ChatDrawerContent(
     } else {
         ModalDrawerSheet(
             modifier = Modifier
-                .width(drawerWidth)
-                .onGloballyPositioned { drawerLeftPx = it.boundsInWindow().left.roundToInt() },
+                .width(drawerWidth),
         ) {
             drawerBody()
         }
