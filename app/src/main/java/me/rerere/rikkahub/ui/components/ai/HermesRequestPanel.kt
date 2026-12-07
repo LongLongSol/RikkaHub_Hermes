@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -79,6 +80,7 @@ import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProvider
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.rikkahub.R
 
 /** 提问卡片内容区固定高度：确保同批多题轮播与单题/过期态卡片尺寸一致，不随文案长短跳动 */
 private val QUESTION_CARD_BODY_HEIGHT = 212.dp
@@ -133,16 +135,22 @@ private fun submitHermesAsk(
     result: JsonObject,
     onFinished: () -> Unit,
 ) {
-    scope.launch {
+    scope.launch(start = if (ask.isApproval) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
         try {
             when (val outcome = ask.answer(result)) {
-                HermesAnswerResult.Confirmed -> Unit
+                HermesAnswerResult.Confirmed, HermesAnswerResult.Submitted -> Unit
+                HermesAnswerResult.SendFailed ->
+                    Toast.makeText(context, R.string.hermes_approval_send_failed, Toast.LENGTH_SHORT).show()
+
                 HermesAnswerResult.HandledElsewhere ->
                     Toast.makeText(context, "已在其他客户端处理", Toast.LENGTH_SHORT).show()
                 is HermesAnswerResult.Cancelled ->
                     Toast.makeText(context, outcome.summary, Toast.LENGTH_SHORT).show()
-                is HermesAnswerResult.Unconfirmed ->
+                is HermesAnswerResult.Unconfirmed -> if (ask.isApproval) {
+                    Unit
+                } else {
                     Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                }
             }
         } catch (e: CancellationException) {
             throw e

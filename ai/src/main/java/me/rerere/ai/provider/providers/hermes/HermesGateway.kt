@@ -152,6 +152,8 @@ private fun File.compressHermesUploadImage(): ByteArray? {
 
 sealed interface HermesAnswerResult {
     data object Confirmed : HermesAnswerResult
+    data object Submitted : HermesAnswerResult
+    data object SendFailed : HermesAnswerResult
     data object HandledElsewhere : HermesAnswerResult
     data class Cancelled(val summary: String) : HermesAnswerResult
     data class Unconfirmed(val message: String = "发送失败") : HermesAnswerResult
@@ -1146,6 +1148,7 @@ class HermesGateway internal constructor(
         logWarn("Uncaught watcher error for $conversationId: ${throwable.message}")
     }
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + watcherExceptionHandler)
+    private val disconnectedApprovals = mutableSetOf<RequestState>()
     private val recoveryEventsChannel = Channel<RecoveryEvent>(Channel.UNLIMITED)
 
     class ResumedTurn internal constructor(
@@ -1678,6 +1681,7 @@ class HermesGateway internal constructor(
             val existing = findRequest(candidateIds)
             if (existing != null) {
                 existing.addAliases(candidateIds)
+                if (disconnectedApprovals.remove(existing)) requests[existing.ask.id] = existing
                 existing.turn?.startRequest(existing)
                 return
             }
@@ -1714,9 +1718,11 @@ class HermesGateway internal constructor(
         private fun findRequest(candidateIds: List<JsonPrimitive>): RequestState? =
             candidateIds.firstNotNullOfOrNull { requests[it] }
                 ?: requests.values.firstOrNull { existing -> existing.allIds().any { it in candidateIds } }
+                ?: disconnectedApprovals.firstOrNull { existing -> existing.allIds().any { it in candidateIds } }
 
         private fun findRequest(id: JsonPrimitive): RequestState? =
             requests[id] ?: requests.values.firstOrNull { id in it.allIds() }
+                ?: disconnectedApprovals.firstOrNull { id in it.allIds() }
 
         private fun normalizeApprovalParams(
             method: String,
@@ -1781,33 +1787,54 @@ class HermesGateway internal constructor(
                 val rpcId = if (request.viaRpc) nextId++ else null
                 val pending = AnswerAttempt(choice, rpcId, result)
                 request.attempt = pending
+                if (ask.isApproval) {
+                    hideRequestCard(ask)
+                    if (request.turn == null) request.turn = ensureResumedTurn()
+                }
                 try {
                     if (rpcId == null) {
                         replyToRequest(ask.id, "result", result)
                     } else {
-                        approvalReplies[rpcId] = request
-                        send(rpcId, "approval.respond", sessionParams {
-                            val promptId = ask.params.requestId("prompt_id")
-                            val requestId = ask.params.requestId("request_id")
+                        val promptId = ask.params.requestId("prompt_id")
+                        val requestId = ask.params.requestId("request_id")
+                        val generation = ask.params["execution_generation"].unlessNull() ?: executionGeneration
+                        if (canonical && generation == null) {
+                            return@synchronized AnswerStart.Immediate(
+                                finishUnsentApproval(request, pending, "缺少审批所属轮次"),
+                            )
+                        }
+                        val params = sessionParams {
                             if (canonical || promptId != null) {
                                 put("prompt_id", promptId ?: ask.id)
-                                val generation = ask.params["execution_generation"].unlessNull() ?: executionGeneration
-                                if (generation != null) {
-                                    put("execution_generation", generation)
-                                } else if (canonical) {
-                                    throw IOException("缺少审批所属轮次")
-                                }
+                                requestId?.let { put("request_id", it) }
+                                generation?.let { put("execution_generation", it) }
                             } else {
                                 put("request_id", requestId ?: ask.id)
                             }
                             put("choice", choice)
-                        })
+                        }
+                        pending.approvalParams = params
+                        approvalReplies[rpcId] = request
+                        send(rpcId, "approval.respond", params)
                     }
                 } catch (e: IOException) {
+                    if (ask.isApproval) {
+                        return@synchronized AnswerStart.Immediate(restoreApprovalAfterSendFailure(request, pending))
+                    }
                     val message = e.message?.takeIf { it.isNotBlank() && !it.startsWith("发送失败：") } ?: "发送失败"
                     return@synchronized AnswerStart.Immediate(
                         abandonAttempt(request, pending, HermesAnswerResult.Unconfirmed(message)),
                     )
+                }
+                if (ask.isApproval) {
+                    recordApprovalSubmission(request, pending)
+                    val deadline = watcherScope.launch {
+                        delay(answerAckTimeoutMs)
+                        synchronized(stateLock) {
+                            resolveUnconfirmedAttempt(request, pending, "未收到服务端确认")
+                        }
+                    }
+                    pending.outcome.invokeOnCompletion { deadline.cancel() }
                 }
                 AnswerStart.InFlight(request, pending, owner = true)
             }
@@ -1815,6 +1842,7 @@ class HermesGateway internal constructor(
             val inFlight = started as AnswerStart.InFlight
             val request = inFlight.request
             val pending = inFlight.attempt
+            if (ask.isApproval) return pending.outcome.await()
             if (!inFlight.owner) {
                 return withTimeoutOrNull(answerAckTimeoutMs) { pending.outcome.await() }
                     ?: HermesAnswerResult.Unconfirmed("未收到服务端确认，请重试")
@@ -1833,6 +1861,39 @@ class HermesGateway internal constructor(
             }
         }
 
+        private fun finishUnsentApproval(
+            request: RequestState,
+            attempt: AnswerAttempt,
+            message: String,
+        ): HermesAnswerResult {
+            val outcome = abandonAttempt(request, attempt, HermesAnswerResult.Unconfirmed(message))
+            removeRequest(request)
+            recordSettledOutcome(request, outcome)
+            request.turn?.recordRequest(request, message, failed = true)
+            return outcome
+        }
+
+        private fun restoreApprovalAfterSendFailure(
+            request: RequestState,
+            attempt: AnswerAttempt,
+        ): HermesAnswerResult {
+            val outcome = abandonAttempt(request, attempt, HermesAnswerResult.SendFailed)
+            val ask = request.ask
+            if (requests[ask.id] === request) {
+                pendingRequests.update { it + (ask.key to ask) }
+            }
+            request.turn?.recordRequest(request, "发送失败，请重试", failed = true)
+            return outcome
+        }
+
+        private fun recordApprovalSubmission(request: RequestState, attempt: AnswerAttempt, detail: String? = null) {
+            val summary = attempt.approvalSummary(detail)
+            val activeTurn = request.turn ?: return
+            if (attempt.recordedSummary == summary) return
+            attempt.recordedSummary = summary
+            activeTurn.recordRequest(request, summary)
+        }
+
         private fun abandonAttempt(
             request: RequestState,
             pending: AnswerAttempt,
@@ -1841,9 +1902,8 @@ class HermesGateway internal constructor(
             if (request.attempt !== pending) {
                 return pending.outcome.completedOrNull() ?: result
             }
+            forgetApprovalReply(pending)
             request.attempt = null
-            pending.rpcId?.let { approvalReplies.remove(it) }
-            // 未收到服务端确认：绝不提前向时间线写 FAILED，保留卡片与 IN_PROGRESS 状态待确认/重试。
             pending.outcome.complete(result)
             return result
         }
@@ -1858,7 +1918,23 @@ class HermesGateway internal constructor(
             }
             val settlement = request.pendingServerSettlement
             if (settlement != null) {
+                if (request.ask.isApproval && settlement.reason == "resolved" &&
+                    pending.rpcId?.let { approvalReplies[it] === request } == true
+                ) {
+                    pending.outcome.complete(HermesAnswerResult.Submitted)
+                    recordApprovalSubmission(request, pending)
+                    return pending.outcome.completedOrNull() ?: HermesAnswerResult.Submitted
+                }
                 return finalizeFromServerSettlement(request, settlement)
+            }
+            if (request.ask.isApproval) {
+                // 服务端发起的 JSON-RPC 请求只收答复，本身没有第二次回执。
+                val outcome = if (request.viaRpc) HermesAnswerResult.Unconfirmed(message) else HermesAnswerResult.Submitted
+                if (pending.outcome.complete(outcome) && request.viaRpc) {
+                    recordApprovalSubmission(request, pending, "未收到服务端确认")
+                }
+                // 保留对应关系，晚到的回执或结算事件仍可更新同一条时间线。
+                return pending.outcome.completedOrNull() ?: outcome
             }
             return abandonAttempt(request, pending, HermesAnswerResult.Unconfirmed(message))
         }
@@ -1878,9 +1954,9 @@ class HermesGateway internal constructor(
             settlement: ServerSettlement,
         ): HermesAnswerResult {
             val attempt = request.attempt
+            attempt?.let(::forgetApprovalReply)
             request.attempt = null
             request.pendingServerSettlement = null
-            attempt?.rpcId?.let { approvalReplies.remove(it) }
             removeRequest(request)
             val display = serverSettlementDisplay(
                 settlement = settlement,
@@ -1890,7 +1966,11 @@ class HermesGateway internal constructor(
                 attemptPayload = attempt?.payload,
             )
             recordSettledOutcome(request, display.outcome)
-            request.turn?.recordRequest(request, display.summary, failed = display.failed)
+            if (request.ask.isApproval && display.outcome == HermesAnswerResult.Confirmed && attempt != null) {
+                recordApprovalSubmission(request, attempt)
+            } else {
+                request.turn?.recordRequest(request, display.summary, failed = display.failed)
+            }
             if (!request.ask.isApproval && settlement.reason == "timeout") {
                 publishExpiredClarifyCard(request.ask, attempt?.payload?.get("answers") as? JsonObject)
             }
@@ -1904,23 +1984,36 @@ class HermesGateway internal constructor(
             error: JsonObject?,
         ) {
             val attempt = request.attempt ?: return
+            val retryParams = if (request.pendingServerSettlement == null) {
+                approvalParamsAfterFieldRejection(attempt.approvalParams, error)
+            } else {
+                null
+            }
+            if (retryParams != null) {
+                val retryId = nextId++
+                attempt.rpcId = retryId
+                attempt.approvalParams = retryParams
+                approvalReplies[retryId] = request
+                try {
+                    send(retryId, "approval.respond", retryParams)
+                } catch (_: IOException) {
+                    restoreApprovalAfterSendFailure(request, attempt)
+                }
+                return
+            }
             when (classifyApprovalReply(result, error, request.pendingServerSettlement)) {
                 ApprovalReplyKind.CONFIRMED -> {
                     request.attempt = null
                     request.pendingServerSettlement = null
-                    attempt.rpcId?.let { approvalReplies.remove(it) }
                     removeRequest(request)
-                    val denied = attempt.choice == "deny"
-                    val summary = if (denied) "已拒绝" else "已允许"
                     recordSettledOutcome(request, HermesAnswerResult.Confirmed)
-                    request.turn?.recordRequest(request, summary, failed = denied)
+                    recordApprovalSubmission(request, attempt)
                     attempt.outcome.complete(HermesAnswerResult.Confirmed)
                 }
 
                 ApprovalReplyKind.HANDLED_ELSEWHERE -> {
                     request.attempt = null
                     request.pendingServerSettlement = null
-                    attempt.rpcId?.let { approvalReplies.remove(it) }
                     removeRequest(request)
                     recordSettledOutcome(request, HermesAnswerResult.HandledElsewhere)
                     request.turn?.recordRequest(request, "已在其他客户端处理", failed = false)
@@ -1928,26 +2021,38 @@ class HermesGateway internal constructor(
                 }
 
                 ApprovalReplyKind.CANCELLED -> {
-                    val settlement = request.pendingServerSettlement
-                        ?: ServerSettlement(
-                            reason = error.cancelReason() ?: result.cancelReason() ?: "cancelled",
-                            handledByOther = false,
-                        )
+                    val reason = error.cancelReason() ?: result.cancelReason()
+                    val settlement = reason?.let { ServerSettlement(it, handledByOther = false) }
+                        ?: request.pendingServerSettlement
+                        ?: ServerSettlement("cancelled", handledByOther = false)
                     finalizeFromServerSettlement(request, settlement)
                 }
 
                 ApprovalReplyKind.UNCONFIRMED -> {
                     val sessionGone = error?.isSessionGoneError() == true
-                    val message = error?.string("message") ?: "发送失败"
-                    abandonAttempt(
-                        request,
-                        attempt,
-                        HermesAnswerResult.Unconfirmed(message),
-                    )
+                    val message = error?.string("message") ?: "未收到服务端确认"
+                    resolveUnconfirmedAttempt(request, attempt, message)
                     if (sessionGone) {
                         disconnect(IOException(message))
                     }
                 }
+            }
+        }
+
+        private fun approvalParamsAfterFieldRejection(params: JsonObject?, error: JsonObject?): JsonObject? {
+            if (params == null || "prompt_id" !in params || "request_id" !in params || error == null) return null
+            // 两种严格网关都会在执行前拒绝额外字段；重发时仍保留该网关认可的精确 ID。
+            val code = error.requestId("code")?.longOrNull
+            val data = error["data"] as? JsonObject
+            val fields = data?.get("fields") as? JsonArray
+            val message = error.string("message").orEmpty()
+            return when {
+                code == 4001L && data?.string("reason") == "invalid_params" &&
+                    fields?.singleOrNull() == JsonPrimitive("request_id") -> JsonObject(params - "request_id")
+                code == 4000L && (message.startsWith("invalid params for approval.respond: prompt_id:") ||
+                    message.startsWith("invalid params for approval.respond: execution_generation:")) ->
+                    JsonObject(params - setOf("prompt_id", "execution_generation"))
+                else -> null
             }
         }
 
@@ -1964,7 +2069,21 @@ class HermesGateway internal constructor(
             request.expiryJob?.cancel()
             request.expiryJob = null
             val ask = request.ask
+            disconnectedApprovals.remove(request)
             if (!requests.remove(ask.id, request)) return
+            hideRequestCard(ask)
+        }
+
+        private fun forgetApprovalReply(attempt: AnswerAttempt) {
+            val id = attempt.rpcId ?: return
+            // 跨重连保留的审批可能还带着旧连接的 RPC ID。
+            if (approvalReplies[id]?.attempt === attempt) {
+                approvalReplies.remove(id)
+                link?.forgetReply(id)
+            }
+        }
+
+        private fun hideRequestCard(ask: HermesAsk) {
             pendingRequests.update { pending ->
                 if (pending[ask.key] === ask) pending - ask.key else pending
             }
@@ -2021,18 +2140,26 @@ class HermesGateway internal constructor(
             if (!ready.isCompleted) settledDuringResume.add(id)
             val request = findRequest(id) ?: return
             val normalizedReason = normalizeSettleReason(reason)
-            val handledByOther = payload.indicatesOtherResponder()
-            removeRequest(request)
+            val handledByOther = payload.indicatesOtherResponder() ||
+                (request.ask.isApproval && payload?.string("status")?.lowercase() in
+                    setOf("resolved_elsewhere", "other_client", "handled_elsewhere", "already_resolved"))
             val settlement = ServerSettlement(normalizedReason, handledByOther)
-            if (request.attempt != null) {
-                if (normalizedReason == "resolved" && request.viaRpc && !handledByOther) {
+            val attempt = request.attempt
+            if (attempt != null) {
+                if (normalizedReason == "resolved" && !handledByOther &&
+                    attempt.rpcId?.let { approvalReplies[it] === request } == true
+                ) {
                     // 等待 approval.respond 回执以区分本端抢答成功还是其他客户端抢先。
                     request.pendingServerSettlement = settlement
+                    if (attempt.outcome.isCompleted) {
+                        recordApprovalSubmission(request, attempt)
+                    }
                     return
                 }
                 finalizeFromServerSettlement(request, settlement)
                 return
             }
+            removeRequest(request)
             val display = serverSettlementDisplay(
                 settlement = settlement,
                 isViaRpc = request.viaRpc,
@@ -2674,7 +2801,7 @@ class HermesGateway internal constructor(
                     if (ids.isNotEmpty()) {
                         ids.forEach { settleRequest(it, reason, body) }
                     } else {
-                        requests.values.filter { it.ask.isApproval }.map { it.ask.id }.forEach {
+                        (requests.values + disconnectedApprovals).filter { it.ask.isApproval }.map { it.ask.id }.forEach {
                             settleRequest(it, reason, body)
                         }
                     }
@@ -2889,9 +3016,12 @@ class HermesGateway internal constructor(
             for (request in allRequests) {
                 val pending = request.attempt
                 if (pending != null) {
+                    forgetApprovalReply(pending)
                     resolveUnconfirmedAttempt(request, pending, "连接已断开，请重试")
                 }
+                val keepSubmission = wasActive && !closed && request.ask.isApproval && request.attempt != null
                 removeRequest(request)
+                if (keepSubmission) disconnectedApprovals.add(request)
             }
             approvalReplies.clear()
             replies.values.forEach { it.completeExceptionally(cause) }
@@ -3104,7 +3234,7 @@ class HermesGateway internal constructor(
         }
 
         fun clearRequests(summary: String) {
-            val allRequests = (requests.values + approvalReplies.values).toSet()
+            val allRequests = (requests.values + approvalReplies.values + disconnectedApprovals).toSet()
             for (request in allRequests) {
                 val pending = request.attempt
                 removeRequest(request)
@@ -3114,6 +3244,11 @@ class HermesGateway internal constructor(
                     val settlement = request.pendingServerSettlement
                     if (settlement != null) {
                         finalizeFromServerSettlement(request, settlement)
+                    } else if (request.ask.isApproval) {
+                        forgetApprovalReply(pending)
+                        val outcome = resolveUnconfirmedAttempt(request, pending, "未收到服务端确认")
+                        request.attempt = null
+                        recordSettledOutcome(request, outcome)
                     } else {
                         request.attempt = null
                         pending.rpcId?.let { approvalReplies.remove(it) }
@@ -3188,8 +3323,20 @@ class HermesGateway internal constructor(
         fun allIds(): List<JsonPrimitive> = aliasIds.toList()
     }
 
-    private class AnswerAttempt(val choice: String?, val rpcId: Long?, val payload: JsonObject? = null) {
+    private class AnswerAttempt(val choice: String?, var rpcId: Long?, val payload: JsonObject? = null) {
         val outcome = CompletableDeferred<HermesAnswerResult>()
+        var approvalParams: JsonObject? = null
+        var recordedSummary: String? = null
+
+        fun approvalSummary(detail: String? = null): String {
+            val decision = when (choice) {
+                "deny" -> "拒绝"
+                "always" -> "总是允许"
+                "session" -> "本会话允许"
+                else -> "允许"
+            }
+            return if (detail == null) "已提交：$decision" else "已提交：$decision（$detail）"
+        }
     }
 
     private inner class Turn(
@@ -3692,6 +3839,7 @@ class HermesGateway internal constructor(
                 else -> ApprovalReplyKind.UNCONFIRMED
             }
         }
+        if (error.cancelReason() != null) return ApprovalReplyKind.CANCELLED
         if (settlement != null) {
             return if (settlement.reason == "resolved") {
                 ApprovalReplyKind.HANDLED_ELSEWHERE
@@ -3724,10 +3872,6 @@ class HermesGateway internal constructor(
                 "unknown request" in text ||
                 "no such approval" in text ||
                 "no active approval" in text -> ApprovalReplyKind.HANDLED_ELSEWHERE
-
-            "timeout" in text || "timed out" in text || "expired" in text ||
-                "interrupted" in text || "cancelled" in text || "canceled" in text ->
-                ApprovalReplyKind.CANCELLED
 
             else -> ApprovalReplyKind.UNCONFIRMED
         }
@@ -4096,6 +4240,7 @@ class HermesGateway internal constructor(
             val job = watcherJob
             watcherJob = null
             connection?.disconnect(cause, graceful = true)
+            disconnectedApprovals.clear()
             btwWaiters.values.forEach { it.completeExceptionally(cause) }
             btwWaiters.clear()
             earlyBtwResults.clear()
