@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -65,6 +66,11 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
+import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
+import me.rerere.rikkahub.data.hermes.HermesProjectGroup
+import me.rerere.rikkahub.data.hermes.HermesProjectSession
+import me.rerere.rikkahub.data.hermes.HermesProjectsStore
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.SideQuestionListFilter
@@ -103,6 +109,25 @@ private const val BOT_CHAT_IDS = "conversation_ids"
 private const val LAST_CONVERSATION_ID_PREF = "lastConversationId"
 private const val BOT_CHAT_ATTACH_WATCH_TIMEOUT_MS = 15_000L
 private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
+
+data class HermesProjectsUiState(
+    val projects: List<HermesProjectGroup> = emptyList(),
+    val activeProjectId: String? = null,
+    val scopedSessionIds: Set<String> = emptySet(),
+    val providerId: Uuid? = null,
+    val profileKey: String = HERMES_DEFAULT_PROFILE_KEY,
+    val loading: Boolean = false,
+    val isStale: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+data class HermesOpenedProjectUiState(
+    val project: HermesProjectGroup,
+    val sessions: List<HermesProjectSession> = project.previewSessions,
+    val loading: Boolean = false,
+    val isStale: Boolean = false,
+    val errorMessage: String? = null,
+)
 
 class ChatDrawerVM(
     private val context: Application,
@@ -174,12 +199,58 @@ class ChatDrawerVM(
             .map { entries -> SideQuestionListFilter.excludedConversationIds(entries) }
             .distinctUntilChanged()
 
+    private val hermesProjectsStore = HermesProjectsStore(context, settingsStore, httpClient)
+    private val _hermesProjectsState = MutableStateFlow(HermesProjectsUiState())
+    val hermesProjectsState: StateFlow<HermesProjectsUiState> = _hermesProjectsState.asStateFlow()
+
+    private val _openedHermesProject = MutableStateFlow<HermesOpenedProjectUiState?>(null)
+    val openedHermesProject: StateFlow<HermesOpenedProjectUiState?> = _openedHermesProject.asStateFlow()
+    private var projectSessionsLoadJob: Job? = null
+
+    private data class HermesScopedSessionFilter(
+        val providerId: Uuid? = null,
+        val serverSessionIds: Set<String> = emptySet(),
+        val deterministicConversationIds: Set<String> = emptySet(),
+    )
+
+    // 属于 Hermes 项目的会话 ID 集合（直接来自 projects.tree 的 scoped_session_ids，不按标题猜测）。
+    private val hermesScopedSessionFilter: Flow<HermesScopedSessionFilter> = _hermesProjectsState
+        .map { state ->
+            val providerId = state.providerId
+            val scopedIds = state.scopedSessionIds
+            if (providerId == null || scopedIds.isEmpty()) {
+                HermesScopedSessionFilter()
+            } else {
+                HermesScopedSessionFilter(
+                    providerId = providerId,
+                    serverSessionIds = scopedIds,
+                    deterministicConversationIds = scopedIds.mapTo(HashSet(scopedIds.size)) { sid ->
+                        hermesConversationId(providerId, state.profileKey, sid).toString()
+                    },
+                )
+            }
+        }
+        .distinctUntilChanged()
+
+    private data class DrawerFilterState(
+        val sideQuestionIds: Set<String>,
+        val botIds: Set<String>,
+        val hermesScoped: HermesScopedSessionFilter,
+    )
+
+    private val drawerFilterState: Flow<DrawerFilterState> = combine(
+        sideQuestionConversationIds,
+        botChatIds,
+        hermesScopedSessionFilter,
+    ) { sideQuestionIds, botIds, hermesScoped ->
+        DrawerFilterState(sideQuestionIds, botIds, hermesScoped)
+    }
+
     private data class ConversationListQuery(
         val assistantId: Uuid,
         val folderId: Uuid?,
         val sortOrder: ConversationSortOrder,
-        val sideQuestionIds: Set<String>,
-        val botIds: Set<String>,
+        val filter: DrawerFilterState,
     )
 
     val conversations: Flow<PagingData<ConversationListItem>> =
@@ -187,12 +258,11 @@ class ChatDrawerVM(
             assistantIdFlow,
             _selectedFolderId,
             sortOrderFlow,
-            sideQuestionConversationIds,
-            botChatIds,
-        ) { assistantId, folderId, sortOrder, sideQuestionIds, botIds ->
-            ConversationListQuery(assistantId, folderId, sortOrder, sideQuestionIds, botIds)
+            drawerFilterState,
+        ) { assistantId, folderId, sortOrder, filter ->
+            ConversationListQuery(assistantId, folderId, sortOrder, filter)
         }
-            .flatMapLatest { (assistantId, folderId, sortOrder, sideQuestionIds, botIds) ->
+            .flatMapLatest { (assistantId, folderId, sortOrder, filter) ->
                 val paging = if (folderId == null) {
                     conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                 } else {
@@ -200,12 +270,17 @@ class ChatDrawerVM(
                 }
                 paging.map { pagingData ->
                     pagingData
-                        // 侧问是主对话的分支，只在右屏「侧问」分区里出现，不污染左屏会话列表。
+                        // 侧问只在右屏显示；属于 Hermes 项目的会话按 scoped_session_ids 排除出未分组时间列表。
                         .filter { conversation ->
-                            SideQuestionListFilter.isVisibleInConversationList(
-                                conversation.id.toString(),
-                                sideQuestionIds,
-                            ) && conversation.id.toString() !in botIds &&
+                            val isScopedToProject = folderId == null && isScopedHermesConversation(
+                                conversationId = conversation.id,
+                                scoped = filter.hermesScoped,
+                            )
+                            !isScopedToProject &&
+                                SideQuestionListFilter.isVisibleInConversationList(
+                                    conversation.id.toString(),
+                                    filter.sideQuestionIds,
+                                ) && conversation.id.toString() !in filter.botIds &&
                                 !(conversation.title == BOT_CHAT_TITLE && hermesSessionHub.isHermesBound(conversation.id))
                         }
                         .map { ConversationListItem.Item(it) }
@@ -260,6 +335,25 @@ class ChatDrawerVM(
                 hermesSessionHub.syncSessionsForAssistant(assistantId)
             }
         }
+        // 启动及切换助手时拉取 Hermes 项目分组（受 60 秒缓存窗口保护，先展示缓存再按需刷新）
+        viewModelScope.launch {
+            assistantIdFlow.collectLatest { assistantId ->
+                syncHermesProjectsForAssistant(assistantId, force = false)
+            }
+        }
+        // 凭据更新（登录/切换账号）后清空项目内存缓存并重新同步
+        viewModelScope.launch {
+            var initialized = false
+            HermesCredentialStore.version.collect {
+                if (!initialized) {
+                    initialized = true
+                    return@collect
+                }
+                hermesProjectsStore.invalidateMemoryCache()
+                val assistantId = assistantIdFlow.first()
+                syncHermesProjectsForAssistant(assistantId, force = true)
+            }
+        }
         // 响应外部显式切换项目请求（如 Debug 入口或启动参数指定 testproject）
         viewModelScope.launch {
             hermesSessionHub.projectSelectionRequests.collect { selection ->
@@ -273,13 +367,199 @@ class ChatDrawerVM(
 
     fun refreshHermes(includeProfiles: Boolean = false) {
         viewModelScope.launch {
+            val assistantId = assistantIdFlow.first()
+            launch {
+                syncHermesProjectsForAssistant(assistantId, force = includeProfiles)
+            }
             if (includeProfiles) {
                 hermesSessionHub.syncProfilesAndSessions()
             } else {
-                val assistantId = assistantIdFlow.first()
                 hermesSessionHub.syncSessionsForAssistant(assistantId)
             }
         }
+    }
+
+    fun refreshHermesProjects(force: Boolean = true) {
+        viewModelScope.launch {
+            val assistantId = assistantIdFlow.first()
+            syncHermesProjectsForAssistant(assistantId, force = force)
+        }
+    }
+
+    fun openHermesProject(project: HermesProjectGroup, force: Boolean = false) {
+        projectSessionsLoadJob?.cancel()
+        projectSessionsLoadJob = viewModelScope.launch {
+            val settings = settingsStore.awaitLoaded()
+            val assistant = settings.getCurrentAssistant()
+            val target = settings.resolveHermesTarget(assistant) ?: return@launch
+            if (!hermesSessionHub.hasCredentials(target.provider)) return@launch
+
+            val cachedSessions = hermesProjectsStore.getCachedProjectSessions(target.provider, project.id)
+            _openedHermesProject.value = HermesOpenedProjectUiState(
+                project = project,
+                sessions = cachedSessions ?: project.previewSessions,
+                loading = true,
+                isStale = false,
+                errorMessage = null,
+            )
+
+            val result = hermesProjectsStore.loadProjectSessions(
+                provider = target.provider,
+                projectId = project.id,
+                fallbackPreview = project.previewSessions,
+                force = force,
+            )
+            if (_openedHermesProject.value?.project?.id == project.id) {
+                _openedHermesProject.value = HermesOpenedProjectUiState(
+                    project = project,
+                    sessions = result.sessions,
+                    loading = false,
+                    isStale = result.isStale,
+                    errorMessage = result.errorMessage,
+                )
+            }
+        }
+    }
+
+    fun closeHermesProject() {
+        projectSessionsLoadJob?.cancel()
+        _openedHermesProject.value = null
+        if (_selectedFolderId.value != null) {
+            hermesSessionHub.clearTargetProjectOverride()
+            _selectedFolderId.value = null
+        }
+    }
+
+    /** 根据服务端会话 ID 解析本地 Conversation ID，用于高亮当前打开的会话。 */
+    fun resolveHermesProjectSessionConversationId(serverSessionId: String): Uuid? {
+        val state = _hermesProjectsState.value
+        val providerId = state.providerId ?: return null
+        return hermesSessionHub.registry.findConversationId(providerId, state.profileKey, serverSessionId)
+            ?: hermesConversationId(providerId, state.profileKey, serverSessionId)
+    }
+
+    /** 打开项目分组中的某条 Hermes 会话：按精确 serverSessionId 确保本地绑定与占位行就绪。 */
+    suspend fun openHermesProjectSession(session: HermesProjectSession): Uuid? {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getCurrentAssistant()
+        val target = settings.resolveHermesTarget(assistant) ?: return null
+        if (!hermesSessionHub.hasCredentials(target.provider)) return null
+
+        val conversationId = hermesSessionHub.registry.resolveOrRegisterSynced(
+            providerId = target.provider.id,
+            profileKey = target.profileKey,
+            serverSessionId = session.id,
+        )
+        if (!conversationRepo.existsConversationById(conversationId)) {
+            conversationRepo.upsertRemoteSummary(
+                session.toSessionSummary().toNativeConversationStub(
+                    conversationId = conversationId,
+                    assistantId = assistant.id,
+                    modelId = target.model.id,
+                ),
+            )
+        }
+        return conversationId
+    }
+
+    private suspend fun syncHermesProjectsForAssistant(
+        assistantId: Uuid,
+        force: Boolean,
+    ) {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getAssistantById(assistantId)
+        val target = assistant?.let { settings.resolveHermesTarget(it) }
+        if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
+            _hermesProjectsState.value = HermesProjectsUiState()
+            _openedHermesProject.value = null
+            projectSessionsLoadJob?.cancel()
+            return
+        }
+
+        val previous = _hermesProjectsState.value
+        val providerChanged = previous.providerId != null && previous.providerId != target.provider.id
+        if (providerChanged) {
+            _openedHermesProject.value = null
+            projectSessionsLoadJob?.cancel()
+        }
+
+        // 先读取本地缓存（内存/DataStore），保证网关不可达或慢响应时也能先渲染
+        val cached = hermesProjectsStore.loadCachedTree(target.provider)
+        if (cached != null) {
+            val ageMs = System.currentTimeMillis() - cached.fetchedAtEpochMillis
+            val cacheExpired = cached.fetchedAtEpochMillis <= 0L || ageMs !in 0 until HERMES_PROJECTS_CACHE_TTL_MS
+            _hermesProjectsState.value = HermesProjectsUiState(
+                projects = cached.projects,
+                activeProjectId = cached.activeId,
+                scopedSessionIds = cached.scopedSessionIds,
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                loading = force || cacheExpired,
+                isStale = !providerChanged && previous.isStale,
+                errorMessage = if (!providerChanged) previous.errorMessage else null,
+            )
+        } else {
+            _hermesProjectsState.value = HermesProjectsUiState(
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                loading = true,
+            )
+        }
+
+        val result = hermesProjectsStore.fetchOrRefreshTree(
+            provider = target.provider,
+            force = force,
+        )
+        if (result.unsupported) {
+            _hermesProjectsState.value = HermesProjectsUiState(
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+            )
+            _openedHermesProject.value = null
+            return
+        }
+        val tree = result.tree
+        if (tree != null) {
+            _hermesProjectsState.value = HermesProjectsUiState(
+                projects = tree.projects,
+                activeProjectId = tree.activeId,
+                scopedSessionIds = tree.scopedSessionIds,
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                loading = false,
+                isStale = result.isStale,
+                errorMessage = result.errorMessage,
+            )
+            val currentOpened = _openedHermesProject.value
+            if (currentOpened != null) {
+                val refreshedProject = tree.projects.firstOrNull { it.id == currentOpened.project.id }
+                if (refreshedProject == null) {
+                    _openedHermesProject.value = null
+                } else if (refreshedProject != currentOpened.project) {
+                    _openedHermesProject.value = currentOpened.copy(project = refreshedProject)
+                }
+            }
+        } else {
+            _hermesProjectsState.value = HermesProjectsUiState(
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                loading = false,
+                isStale = false,
+                errorMessage = result.errorMessage,
+            )
+        }
+    }
+
+    private fun isScopedHermesConversation(
+        conversationId: Uuid,
+        scoped: HermesScopedSessionFilter,
+    ): Boolean {
+        if (scoped.serverSessionIds.isEmpty()) return false
+        if (conversationId.toString() in scoped.deterministicConversationIds) return true
+        val binding = hermesSessionHub.registry.getByConversationId(conversationId) ?: return false
+        val expectedProviderId = scoped.providerId?.toString()
+        if (expectedProviderId != null && binding.providerId != expectedProviderId) return false
+        return binding.serverSessionId in scoped.serverSessionIds
     }
 
     internal suspend fun openHermesBotChat(assistantId: Uuid?): Uuid {

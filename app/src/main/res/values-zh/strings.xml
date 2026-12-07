@@ -2046,4 +2046,13 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="right_browser_enter_fullscreen">进入全屏</string>
   <string name="right_browser_exit_fullscreen">退出全屏</string>
   <string name="right_browser_resize_panel">调整右屏宽度</string>
+  <string name="chat_page_hermes_projects_title">项目</string>
+  <string name="chat_page_hermes_projects_all">全部</string>
+  <string name="chat_page_hermes_projects_stale">缓存 · 可能已过期</string>
+  <string name="chat_page_hermes_projects_stale_banner">网关不可达，当前展示缓存数据，可能已过期。</string>
+  <string name="chat_page_hermes_projects_refresh">刷新项目</string>
+  <string name="chat_page_hermes_projects_back">返回全部会话</string>
+  <string name="chat_page_hermes_project_view_all">查看全部 %1$d 个会话</string>
+  <string name="chat_page_hermes_project_open_failed">无法打开该项目会话。</string>
+  <string name="chat_page_hermes_projects_write_unsupported">项目分组以 Hermes 网关为准，客户端暂不支持修改。</string>
 </resources>

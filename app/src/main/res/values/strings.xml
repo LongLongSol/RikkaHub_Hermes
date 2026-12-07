@@ -2044,4 +2044,13 @@
   <string name="right_browser_enter_fullscreen">Enter full screen</string>
   <string name="right_browser_exit_fullscreen">Exit full screen</string>
   <string name="right_browser_resize_panel">Resize right panel</string>
+  <string name="chat_page_hermes_projects_title">Projects</string>
+  <string name="chat_page_hermes_projects_all">All chats</string>
+  <string name="chat_page_hermes_projects_stale">Cached · may be outdated</string>
+  <string name="chat_page_hermes_projects_stale_banner">Gateway unreachable. Showing cached data that may be outdated.</string>
+  <string name="chat_page_hermes_projects_refresh">Refresh projects</string>
+  <string name="chat_page_hermes_projects_back">Back to all chats</string>
+  <string name="chat_page_hermes_project_view_all">View all %1$d sessions</string>
+  <string name="chat_page_hermes_project_open_failed">Could not open this project session.</string>
+  <string name="chat_page_hermes_projects_write_unsupported">Project grouping is synced from Hermes and is currently read-only.</string>
 </resources>
