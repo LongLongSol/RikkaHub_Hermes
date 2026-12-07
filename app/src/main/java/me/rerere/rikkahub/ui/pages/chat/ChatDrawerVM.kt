@@ -68,7 +68,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
-import me.rerere.rikkahub.data.hermes.HermesProjectCreateResult
+import me.rerere.rikkahub.data.hermes.HermesProjectChange
 import me.rerere.rikkahub.data.hermes.HermesProjectGroup
 import me.rerere.rikkahub.data.hermes.HermesProjectSession
 import me.rerere.rikkahub.data.hermes.HermesProjectsStore
@@ -114,6 +114,7 @@ private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
 data class HermesProjectsUiState(
     val projects: List<HermesProjectGroup> = emptyList(),
     val activeProjectId: String? = null,
+    val archivedProjects: List<HermesProjectGroup> = emptyList(),
     val scopedSessionIds: Set<String> = emptySet(),
     val providerId: Uuid? = null,
     val profileKey: String = HERMES_DEFAULT_PROFILE_KEY,
@@ -203,6 +204,9 @@ class ChatDrawerVM(
             .distinctUntilChanged()
 
     private val hermesProjectsStore = HermesProjectsStore(context, settingsStore, httpClient)
+    private val projectSyncMutex = Mutex()
+    private val _pendingProjectChange = MutableStateFlow<HermesProjectChange?>(null)
+    val pendingProjectChange = _pendingProjectChange.asStateFlow()
     private val _hermesProjectsState = MutableStateFlow(HermesProjectsUiState())
     val hermesProjectsState: StateFlow<HermesProjectsUiState> = _hermesProjectsState.asStateFlow()
 
@@ -409,38 +413,64 @@ class ChatDrawerVM(
         }
     }
 
-    suspend fun createHermesProject(name: String): HermesProjectCreateResult {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) {
-            return HermesProjectCreateResult(
-                errorMessage = context.getString(R.string.chat_page_hermes_project_name_empty),
-            )
-        }
-        val settings = settingsStore.awaitLoaded()
-        val assistant = settings.getCurrentAssistant()
-        val target = settings.resolveHermesTarget(assistant)
-            ?: return HermesProjectCreateResult(
-                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unavailable),
-            )
-        if (!hermesSessionHub.hasCredentials(target.provider)) {
-            return HermesProjectCreateResult(
-                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unavailable),
-            )
-        }
-        val result = hermesProjectsStore.createProject(
-            provider = target.provider,
-            name = trimmed,
-            profileName = target.profileName,
-        )
-        if (result.success) {
-            syncHermesProjectsForAssistant(assistant.id, force = true)
-        }
-        return if (result.unsupported) {
-            result.copy(
-                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unsupported),
-            )
-        } else {
-            result
+    fun changeHermesProject(
+        change: HermesProjectChange,
+        expectedProviderId: Uuid?,
+        expectedProfileKey: String,
+        onFinished: (errorMessage: String?) -> Unit,
+    ) {
+        if (!_pendingProjectChange.compareAndSet(null, change)) return
+        viewModelScope.launch {
+            val error = try {
+                projectSyncMutex.withLock {
+                    val settings = settingsStore.awaitLoaded()
+                    val assistant = settings.getCurrentAssistant()
+                    val target = settings.resolveHermesTarget(assistant)
+                    if (target == null || target.provider.id != expectedProviderId ||
+                        target.profileKey != expectedProfileKey || !hermesSessionHub.hasCredentials(target.provider)
+                    ) {
+                        return@withLock context.getString(R.string.chat_page_hermes_project_create_unavailable)
+                    }
+                    val result = hermesProjectsStore.changeProject(target.provider, target.profileName, change)
+                    val tree = result.tree ?: return@withLock result.errorMessage
+                    val currentSettings = settingsStore.awaitLoaded()
+                    val currentTarget = currentSettings.resolveHermesTarget(currentSettings.getCurrentAssistant())
+                    if (currentTarget == null ||
+                        hermesProjectsStore.cacheKeyFor(currentTarget.provider, currentTarget.profileName) !=
+                        hermesProjectsStore.cacheKeyFor(target.provider, target.profileName)
+                    ) {
+                        return@withLock null
+                    }
+
+                    _hermesProjectsState.value = HermesProjectsUiState(
+                        projects = tree.projects,
+                        archivedProjects = tree.archivedProjects,
+                        activeProjectId = tree.activeId,
+                        scopedSessionIds = tree.scopedSessionIds,
+                        providerId = target.provider.id,
+                        profileKey = target.profileKey,
+                        hasLoaded = true,
+                    )
+                    _openedHermesProject.value?.let { opened ->
+                        val project = tree.projects.firstOrNull { it.id == opened.project.id }
+                        if (project == null) {
+                            closeHermesProject()
+                        } else {
+                            _openedHermesProject.value = opened.copy(project = project)
+                        }
+                    }
+                    if (change.affectsGrouping) refreshHermesProjects()
+                    null
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not change Hermes project", e)
+                context.getString(R.string.chat_page_hermes_project_operation_failed)
+            } finally {
+                _pendingProjectChange.value = null
+            }
+            onFinished(error)
         }
     }
 
@@ -452,14 +482,20 @@ class ChatDrawerVM(
             val target = settings.resolveHermesTarget(assistant) ?: return@launch
             if (!hermesSessionHub.hasCredentials(target.provider)) return@launch
 
+            val drawerState = _hermesProjectsState.value
+            if (drawerState.providerId != target.provider.id || drawerState.profileKey != target.profileKey) return@launch
+            val listedProject = drawerState.projects.firstOrNull { it.id == project.id } ?: return@launch
+            val currentProject = _openedHermesProject.value?.project
+                ?.takeIf { it.id == listedProject.id && listedProject.folders == null }
+                ?: listedProject
             val cachedSessions = hermesProjectsStore.getCachedProjectSessions(
                 provider = target.provider,
                 projectId = project.id,
                 profileName = target.profileName,
             )
             _openedHermesProject.value = HermesOpenedProjectUiState(
-                project = project,
-                sessions = cachedSessions ?: project.previewSessions,
+                project = currentProject,
+                sessions = cachedSessions ?: currentProject.previewSessions,
                 loading = true,
                 isStale = false,
                 errorMessage = null,
@@ -469,12 +505,15 @@ class ChatDrawerVM(
                 provider = target.provider,
                 projectId = project.id,
                 profileName = target.profileName,
-                fallbackPreview = project.previewSessions,
+                fallbackPreview = currentProject.previewSessions,
                 force = force,
+                includeProject = !currentProject.isAuto && (force || currentProject.folders == null),
             )
-            if (_openedHermesProject.value?.project?.id == project.id) {
-                _openedHermesProject.value = HermesOpenedProjectUiState(
-                    project = project,
+            val opened = _openedHermesProject.value
+            if (opened?.project?.id == project.id) {
+                val record = result.project?.takeIf { opened.project == currentProject && it.id == project.id && !it.archived }
+                _openedHermesProject.value = opened.copy(
+                    project = record?.let(opened.project::withRecord) ?: opened.project,
                     sessions = result.sessions,
                     loading = false,
                     isStale = result.isStale,
@@ -525,11 +564,15 @@ class ChatDrawerVM(
         return conversationId
     }
 
-    private suspend fun syncHermesProjectsForAssistant(
-        assistantId: Uuid,
-        force: Boolean,
-    ) {
+    private suspend fun syncHermesProjectsForAssistant(assistantId: Uuid, force: Boolean) {
+        projectSyncMutex.withLock {
+            syncHermesProjects(assistantId, force)
+        }
+    }
+
+    private suspend fun syncHermesProjects(assistantId: Uuid, force: Boolean) {
         val settings = settingsStore.awaitLoaded()
+        if (settings.getCurrentAssistant().id != assistantId) return
         val assistant = settings.getAssistantById(assistantId)
         val target = assistant?.let { settings.resolveHermesTarget(it) }
         if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
@@ -556,6 +599,7 @@ class ChatDrawerVM(
             val cacheExpired = cached.fetchedAtEpochMillis <= 0L || ageMs !in 0 until HERMES_PROJECTS_CACHE_TTL_MS
             _hermesProjectsState.value = HermesProjectsUiState(
                 projects = cached.projects,
+                archivedProjects = cached.archivedProjects,
                 activeProjectId = cached.activeId,
                 scopedSessionIds = cached.scopedSessionIds,
                 providerId = target.provider.id,
@@ -583,6 +627,7 @@ class ChatDrawerVM(
             profileName = target.profileName,
             force = force,
         )
+        if (settingsStore.awaitLoaded().getCurrentAssistant().id != assistantId) return
         if (result.unsupported) {
             _hermesProjectsState.value = HermesProjectsUiState(
                 providerId = target.provider.id,
@@ -602,6 +647,7 @@ class ChatDrawerVM(
             // 服务端数据或降级缓存整份覆盖客户端状态，不做本地合并
             _hermesProjectsState.value = HermesProjectsUiState(
                 projects = tree.projects,
+                archivedProjects = tree.archivedProjects,
                 activeProjectId = tree.activeId,
                 scopedSessionIds = tree.scopedSessionIds,
                 providerId = target.provider.id,
