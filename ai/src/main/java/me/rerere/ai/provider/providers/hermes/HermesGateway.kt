@@ -917,6 +917,47 @@ class HermesGateway internal constructor(
             return resumed.string("session_id") ?: throw IOException("Hermes 会话恢复失败")
         }
 
+        suspend fun moveSessionToWorkspace(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String?,
+            sessionId: String,
+            cwd: String,
+        ) {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                if (!wire.sessionAuthority) throw IOException("Hermes session authority is unavailable")
+                val snapshot = wire.rpc("session.resume", buildJsonObject {
+                    put("session_id", sessionId)
+                    put("omit_messages", true)
+                    put("defer_history", true)
+                    profile?.let { put("profile", it) }
+                })
+                val fence = fenceValuesFrom(snapshot)
+                    ?: throw IOException("Hermes did not return the session revision")
+                val generation = fence.second
+                    ?: throw IOException("Hermes did not return the execution generation")
+                mutateSessionWithRetry(
+                    wire = wire,
+                    sessionId = sessionId,
+                    operation = "workspace",
+                    payload = buildJsonObject { put("cwd", cwd) },
+                    profile = profile,
+                    expectedRevision = fence.first,
+                    expectedGeneration = generation,
+                )
+            } finally {
+                socket.close()
+            }
+        }
+
         private suspend fun mutateSessionWithRetry(
             wire: HermesSessionSocket.Wire,
             sessionId: String,
@@ -928,7 +969,9 @@ class HermesGateway internal constructor(
         ): JsonObject {
             fun frame(revision: Int, generation: Int?) = buildJsonObject {
                 put("session_id", sessionId)
-                put("request_id", UUID.randomUUID().toString().replace("-", ""))
+                val uuid = UUID.randomUUID()
+                val requestId = if (operation == "workspace") "move-to-project:$uuid" else uuid.toString().replace("-", "")
+                put("request_id", requestId)
                 put("operation", operation)
                 put("expected_revision", revision)
                 generation?.let { put("expected_generation", it) }

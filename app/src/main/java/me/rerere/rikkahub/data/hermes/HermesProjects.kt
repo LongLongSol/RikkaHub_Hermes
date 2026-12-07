@@ -106,6 +106,11 @@ data class HermesProjectGroup(
     val archived: Boolean = false,
     val sessionIds: Set<String>? = null,
 ) {
+    fun sessionDirectory(): String? {
+        val paths = folders.orEmpty().filter { it.path != null }
+        return paths.firstOrNull { it.isPrimary == true }?.path ?: paths.firstOrNull()?.path
+    }
+
     fun withRecord(record: HermesProjectGroup): HermesProjectGroup = copy(
         name = record.name,
         description = record.description,
@@ -654,6 +659,45 @@ internal class HermesProjectsRpc(
             fields()
         }
 
+    suspend fun createSession(cwd: String, profile: String?): HermesSessionSummary {
+        val requestId = "project-chat:${java.util.UUID.randomUUID()}"
+        suspend fun create(key: String) = call("session.create", projectParams(profile) {
+            put("source", "gui")
+            put(key, requestId)
+            put("cwd", cwd)
+            put("cwd_explicit", true)
+        })
+        val result = try {
+            create("request_id")
+        } catch (e: HermesRpcException) {
+            if (e.code != 4000L || "request_id" !in e.message.orEmpty()) throw e
+            create("idempotency_key")
+        }
+        val id = result.text("stored_session_id") ?: result.text("session_key") ?: result.text("session_id")
+            ?: throw IOException("Missing created session ID")
+        return HermesSessionSummary(id, result.text("title").orEmpty(), "", 0.0, 0)
+    }
+
+    suspend fun findStoredSession(id: String, profile: String?): HermesProjectSession? {
+        var cursor: String? = null
+        do {
+            val result = call("session.list", projectParams(profile) {
+                put("scope", "stored")
+                put("picker", true)
+                put("query", id)
+                cursor?.let { put("cursor", it) }
+            })
+            val rows = result["sessions"] as? JsonArray ?: throw IOException("Missing stored session list")
+            rows.filterIsInstance<JsonObject>().firstNotNullOfOrNull { row ->
+                parseProjectSession(row)?.takeIf { it.id == id }
+            }?.let { return it }
+            val next = result.text("next_cursor")?.takeIf { it.isNotBlank() }
+            if (next == cursor) return null
+            cursor = next
+        } while (cursor != null)
+        return null
+    }
+
     suspend fun listProjects(profile: String?): HermesProjectRecords =
         parseRecords(call("projects.list", projectParams(profile)))
 
@@ -888,6 +932,9 @@ internal class HermesProjectsRpc(
                         sessionCount = sessionCount,
                         previewSessions = previews,
                         isAuto = row.bool("isAuto") ?: isAutoProjectId(id),
+                        folders = row.text("path")?.takeIf { row.bool("isAuto") == true }?.let {
+                            listOf(HermesProjectFolder(path = it, label = null, isPrimary = true))
+                        },
                         sessionIds = nodeSessionIds,
                     ),
                 )
@@ -961,7 +1008,7 @@ internal class HermesProjectsRpc(
                 HermesProjectFolder(
                     path = path,
                     label = folder?.text("label")?.takeIf { it.isNotBlank() },
-                    isPrimary = folder?.bool("is_primary") ?: path?.let { primaryPath?.equals(it) },
+                    isPrimary = if (primaryPath != null) path == primaryPath else folder?.bool("is_primary"),
                 )
             }
             return HermesProjectGroup(

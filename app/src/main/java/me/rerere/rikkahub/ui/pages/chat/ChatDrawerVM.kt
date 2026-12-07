@@ -10,7 +10,6 @@ import androidx.lifecycle.viewModelScope
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.filter
-import androidx.paging.insertSeparators
 import androidx.paging.map
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -32,8 +31,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -50,6 +51,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
+import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
@@ -68,9 +70,11 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
+import me.rerere.rikkahub.data.hermes.HermesPinnedSessions
 import me.rerere.rikkahub.data.hermes.HermesProjectChange
 import me.rerere.rikkahub.data.hermes.HermesProjectGroup
 import me.rerere.rikkahub.data.hermes.HermesProjectSession
+import me.rerere.rikkahub.data.hermes.HermesProjectsRpc
 import me.rerere.rikkahub.data.hermes.HermesProjectsStore
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesTarget
@@ -86,7 +90,6 @@ import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.hooks.readStringPreference
-import me.rerere.rikkahub.utils.toLocalString
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -96,14 +99,13 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.logging.HttpLoggingInterceptor
 import java.io.IOException
-import java.time.LocalDate
-import java.time.ZoneId
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatDrawerVM"
+private val WINDOWS_ABSOLUTE_PATH = Regex("""^(?:[A-Za-z]:[\\/]|\\\\)""")
 private const val BOT_CHAT_TITLE = "Bot Chat"
 private const val BOT_CHAT_SOURCE = "bot-chat"
 private const val BOT_CHAT_IDS = "conversation_ids"
@@ -125,11 +127,9 @@ data class HermesProjectsUiState(
     val errorMessage: String? = null,
 )
 
-data class HermesOpenedProjectUiState(
-    val project: HermesProjectGroup,
-    val sessions: List<HermesProjectSession> = project.previewSessions,
+data class HermesProjectSessionsUiState(
+    val sessions: List<HermesProjectSession>,
     val loading: Boolean = false,
-    val isStale: Boolean = false,
     val errorMessage: String? = null,
 )
 
@@ -210,9 +210,46 @@ class ChatDrawerVM(
     private val _hermesProjectsState = MutableStateFlow(HermesProjectsUiState())
     val hermesProjectsState: StateFlow<HermesProjectsUiState> = _hermesProjectsState.asStateFlow()
 
-    private val _openedHermesProject = MutableStateFlow<HermesOpenedProjectUiState?>(null)
-    val openedHermesProject: StateFlow<HermesOpenedProjectUiState?> = _openedHermesProject.asStateFlow()
-    private var projectSessionsLoadJob: Job? = null
+    private val _projectSessions = MutableStateFlow<Map<String, HermesProjectSessionsUiState>>(emptyMap())
+    val projectSessions = _projectSessions.asStateFlow()
+    private val projectSessionsLoadJobs = mutableMapOf<String, Job>()
+    private val _projectExpansion = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val projectExpansion = _projectExpansion.asStateFlow()
+
+    private val pinnedSessions = HermesPinnedSessions(context)
+    private val pinnedRefresh = MutableStateFlow(0)
+    val hermesPinnedIds = pinnedSessions.ids
+    val hermesPinnedSessions = combine(
+        assistantIdFlow, hermesPinnedIds, pinnedRefresh, HermesCredentialStore.version,
+    ) { assistantId, ids, _, _ -> assistantId to ids }
+        .mapLatest { (assistantId, ids) ->
+            val settings = settingsStore.awaitLoaded()
+            val assistant = settings.getAssistantById(assistantId)
+            val target = assistant?.let { settings.resolveHermesTarget(it) }
+            if (ids.isEmpty() || target == null || !hermesSessionHub.hasCredentials(target.provider)) {
+                return@mapLatest assistantId to emptyList()
+            }
+            val sessions = HermesProjectsRpc(context, target.provider, httpClient).use { rpc ->
+                ids.mapNotNull { id ->
+                    try {
+                        rpc.findStoredSession(id, target.profileName)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not resolve pinned Hermes session", e)
+                        null
+                    }
+                }
+            }
+            assistantId to sessions.sortedByDescending { maxOf(it.lastActive, it.startedAt) }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val nativePinnedConversations = combine(
+        assistantIdFlow, _selectedFolderId, conversationRepo.getPinnedConversations(),
+    ) { assistantId, folderId, pinned ->
+        pinned.filter { it.assistantId == assistantId && it.folderId == folderId }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val isCurrentAssistantHermes: StateFlow<Boolean> = settingsStore.settingsFlow
         .map { settings -> settings.resolveHermesTarget(settings.getCurrentAssistant()) != null }
@@ -258,6 +295,7 @@ class ChatDrawerVM(
         val botIds: Set<String>,
         val hermesScoped: HermesScopedSessionFilter,
         val useServerProjects: Boolean,
+        val pinnedIds: Set<String>,
     )
 
     private val drawerFilterState: Flow<DrawerFilterState> = combine(
@@ -265,8 +303,9 @@ class ChatDrawerVM(
         botChatIds,
         hermesScopedSessionFilter,
         useHermesServerProjects,
-    ) { sideQuestionIds, botIds, hermesScoped, useServerProjects ->
-        DrawerFilterState(sideQuestionIds, botIds, hermesScoped, useServerProjects)
+        hermesPinnedIds,
+    ) { sideQuestionIds, botIds, hermesScoped, useServerProjects, pinnedIds ->
+        DrawerFilterState(sideQuestionIds, botIds, hermesScoped, useServerProjects, pinnedIds)
     }
 
     private data class ConversationListQuery(
@@ -276,7 +315,7 @@ class ChatDrawerVM(
         val filter: DrawerFilterState,
     )
 
-    val conversations: Flow<PagingData<ConversationListItem>> =
+    val conversations: Flow<PagingData<Conversation>> =
         combine(
             assistantIdFlow,
             _selectedFolderId,
@@ -288,52 +327,32 @@ class ChatDrawerVM(
             .flatMapLatest { (assistantId, folderId, sortOrder, filter) ->
                 // Hermes 网关项目模式以服务端分组为准，不再用本地 Room 文件夹补位或按本地 folder_id 隐藏会话
                 val paging = when {
-                    filter.useServerProjects -> conversationRepo.getConversationsOfAssistantPaging(assistantId)
+                    filter.useServerProjects -> conversationRepo.getConversationsOfAssistant(assistantId)
+                        .map { rows -> PagingData.from(rows.sortedByDescending { it.updateAt }) }
                     folderId == null -> conversationRepo.getUnfiledConversationsOfAssistantPaging(assistantId, sortOrder)
                     else -> conversationRepo.getConversationsOfFolderPaging(folderId, sortOrder)
                 }
-                val effectiveSortOrder = if (filter.useServerProjects) ConversationSortOrder.UPDATE_TIME else sortOrder
                 paging.map { pagingData ->
                     pagingData
                         // 侧问只在右屏显示；属于 Hermes 真实项目的会话按真实项目成员集排除出近期列表（兜底桶保留）。
                         .filter { conversation ->
+                            val binding = hermesSessionHub.registry.getByConversationId(conversation.id)
+                            val isPinned = if (filter.useServerProjects || binding != null) {
+                                binding != null && binding.serverSessionId in filter.pinnedIds
+                            } else {
+                                conversation.isPinned
+                            }
                             val isScopedToProject = (filter.useServerProjects || folderId == null) &&
                                 isScopedHermesConversation(
                                     conversationId = conversation.id,
                                     scoped = filter.hermesScoped,
                                 )
-                            !isScopedToProject &&
+                            !isPinned && !isScopedToProject &&
                                 SideQuestionListFilter.isVisibleInConversationList(
                                     conversation.id.toString(),
                                     filter.sideQuestionIds,
                                 ) && conversation.id.toString() !in filter.botIds &&
                                 !(conversation.title == BOT_CHAT_TITLE && hermesSessionHub.isHermesBound(conversation.id))
-                        }
-                        .map { ConversationListItem.Item(it) }
-                        .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
-                            when {
-                                after == null -> null
-                                after.conversation.isPinned -> {
-                                    if (before == null) ConversationListItem.PinnedHeader else null
-                                }
-
-                                else -> {
-                                    // 日期分组跟随排序依据：按创建时间排序时以创建日期分组
-                                    val afterDate = after.conversation.sortDate(effectiveSortOrder)
-                                    val sameGroup = before != null &&
-                                        !before.conversation.isPinned &&
-                                        before.conversation.sortDate(effectiveSortOrder) == afterDate
-                                    if (sameGroup) {
-                                        null
-                                    } else {
-                                        ConversationListItem.DateHeader(
-                                            date = afterDate,
-                                            label = getDateLabel(afterDate),
-                                            sortOrder = effectiveSortOrder,
-                                        )
-                                    }
-                                }
-                            }
                         }
                 }
             }
@@ -407,6 +426,7 @@ class ChatDrawerVM(
     }
 
     fun refreshHermesProjects(force: Boolean = true) {
+        pinnedRefresh.update { it + 1 }
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
             syncHermesProjectsForAssistant(assistantId, force = force)
@@ -451,14 +471,7 @@ class ChatDrawerVM(
                         profileKey = target.profileKey,
                         hasLoaded = true,
                     )
-                    _openedHermesProject.value?.let { opened ->
-                        val project = tree.projects.firstOrNull { it.id == opened.project.id }
-                        if (project == null) {
-                            closeHermesProject()
-                        } else {
-                            _openedHermesProject.value = opened.copy(project = project)
-                        }
-                    }
+                    retainProjectSessions(tree.projects)
                     if (change.affectsGrouping) refreshHermesProjects()
                     null
                 }
@@ -474,61 +487,141 @@ class ChatDrawerVM(
         }
     }
 
-    fun openHermesProject(project: HermesProjectGroup, force: Boolean = false) {
-        projectSessionsLoadJob?.cancel()
-        projectSessionsLoadJob = viewModelScope.launch {
-            val settings = settingsStore.awaitLoaded()
-            val assistant = settings.getCurrentAssistant()
-            val target = settings.resolveHermesTarget(assistant) ?: return@launch
-            if (!hermesSessionHub.hasCredentials(target.provider)) return@launch
+    fun setHermesProjectExpanded(projectId: String, expanded: Boolean) {
+        _projectExpansion.update { it + (projectId to expanded) }
+    }
 
-            val drawerState = _hermesProjectsState.value
-            if (drawerState.providerId != target.provider.id || drawerState.profileKey != target.profileKey) return@launch
-            val listedProject = drawerState.projects.firstOrNull { it.id == project.id } ?: return@launch
-            val currentProject = _openedHermesProject.value?.project
-                ?.takeIf { it.id == listedProject.id && listedProject.folders == null }
-                ?: listedProject
-            val cachedSessions = hermesProjectsStore.getCachedProjectSessions(
-                provider = target.provider,
-                projectId = project.id,
-                profileName = target.profileName,
-            )
-            _openedHermesProject.value = HermesOpenedProjectUiState(
-                project = currentProject,
-                sessions = cachedSessions ?: currentProject.previewSessions,
+    fun loadHermesProjectSessions(projectId: String, force: Boolean = false) {
+        if (projectSessionsLoadJobs[projectId]?.isActive == true && !force) return
+        if (!force && projectId in _projectSessions.value) return
+        val state = _hermesProjectsState.value
+        val project = state.projects.firstOrNull { it.id == projectId } ?: return
+        projectSessionsLoadJobs[projectId]?.cancel()
+        val previous = _projectSessions.value[projectId]
+        _projectSessions.update {
+            it + (projectId to HermesProjectSessionsUiState(
+                sessions = previous?.sessions ?: project.previewSessions,
                 loading = true,
-                isStale = false,
-                errorMessage = null,
-            )
-
+            ))
+        }
+        projectSessionsLoadJobs[projectId] = viewModelScope.launch {
+            val target = currentProjectTarget() ?: run {
+                _projectSessions.update {
+                    it + (projectId to HermesProjectSessionsUiState(
+                        sessions = previous?.sessions ?: project.previewSessions,
+                        errorMessage = context.getString(R.string.chat_page_hermes_project_sessions_retry),
+                    ))
+                }
+                return@launch
+            }
             val result = hermesProjectsStore.loadProjectSessions(
                 provider = target.provider,
-                projectId = project.id,
+                projectId = projectId,
                 profileName = target.profileName,
-                fallbackPreview = currentProject.previewSessions,
+                fallbackPreview = project.previewSessions,
                 force = force,
-                includeProject = !currentProject.isAuto && (force || currentProject.folders == null),
             )
-            val opened = _openedHermesProject.value
-            if (opened?.project?.id == project.id) {
-                val record = result.project?.takeIf { opened.project == currentProject && it.id == project.id && !it.archived }
-                _openedHermesProject.value = opened.copy(
-                    project = record?.let(opened.project::withRecord) ?: opened.project,
+            _projectSessions.update {
+                it + (projectId to HermesProjectSessionsUiState(
                     sessions = result.sessions,
-                    loading = false,
-                    isStale = result.isStale,
                     errorMessage = result.errorMessage,
-                )
+                ))
             }
         }
     }
 
-    fun closeHermesProject() {
-        projectSessionsLoadJob?.cancel()
-        _openedHermesProject.value = null
-        if (_selectedFolderId.value != null) {
-            hermesSessionHub.clearTargetProjectOverride()
-            _selectedFolderId.value = null
+    private fun retainProjectSessions(projects: List<HermesProjectGroup>) {
+        val ids = projects.mapTo(HashSet()) { it.id }
+        val removed = projectSessionsLoadJobs.keys - ids
+        removed.forEach { projectSessionsLoadJobs.remove(it)?.cancel() }
+        _projectSessions.update { rows -> rows.filterKeys { it in ids } }
+        _projectExpansion.update { rows -> rows.filterKeys { it in ids } }
+    }
+
+    fun toggleHermesPin(id: String) = pinnedSessions.toggle(id)
+
+    fun hermesSessionId(conversationId: Uuid): String? {
+        val binding = hermesSessionHub.registry.getByConversationId(conversationId) ?: return null
+        val state = _hermesProjectsState.value
+        return binding.serverSessionId.takeIf {
+            binding.providerId == state.providerId?.toString() && binding.profileKey == state.profileKey
+        }
+    }
+
+    private suspend fun currentProjectTarget(): HermesTarget? {
+        val settings = settingsStore.awaitLoaded()
+        val target = settings.resolveHermesTarget(settings.getCurrentAssistant()) ?: return null
+        val state = _hermesProjectsState.value
+        return target.takeIf {
+            state.providerId == it.provider.id && state.profileKey == it.profileKey &&
+                hermesSessionHub.hasCredentials(it.provider)
+        }
+    }
+
+    private suspend fun projectDirectory(target: HermesTarget, project: HermesProjectGroup): String? =
+        when {
+            project.folders != null -> project.sessionDirectory()
+            project.isAuto -> project.id.takeIf { it.startsWith("/") || WINDOWS_ABSOLUTE_PATH.containsMatchIn(it) }
+            else -> HermesProjectsRpc(context, target.provider, httpClient).use {
+                it.getProject(project.id, target.profileName).sessionDirectory()
+            }
+        }
+
+    suspend fun createHermesProjectSession(project: HermesProjectGroup): Uuid? {
+        val assistantId = assistantIdFlow.first()
+        val target = currentProjectTarget() ?: throw IOException("Hermes project is unavailable")
+        val cwd = projectDirectory(target, project)
+        if (cwd == null) {
+            setHermesProjectExpanded(project.id, true)
+            return null
+        }
+        val summary = HermesProjectsRpc(context, target.provider, httpClient).use {
+            it.createSession(cwd, target.profileName)
+        }
+        val conversationId = openHermesProjectSession(summary, target, assistantId)
+        if (assistantIdFlow.first() == assistantId && currentProjectTarget() == target) {
+            setHermesProjectExpanded(project.id, true)
+            refreshHermesProjects()
+        }
+        return conversationId
+    }
+
+    fun moveHermesSessionToProject(
+        sessionId: String,
+        project: HermesProjectGroup,
+        expectedProviderId: Uuid?,
+        expectedProfileKey: String,
+        onError: (String) -> Unit,
+    ) {
+        viewModelScope.launch {
+            try {
+                val moved = projectSyncMutex.withLock {
+                    val target = currentProjectTarget()
+                        ?.takeIf { it.provider.id == expectedProviderId && it.profileKey == expectedProfileKey }
+                        ?: throw IOException("Hermes project is unavailable")
+                    val currentProject = _hermesProjectsState.value.projects.firstOrNull { it.id == project.id }
+                    val cwd = currentProject?.let { projectDirectory(target, it) }
+                    if (cwd.isNullOrBlank()) {
+                        onError(context.getString(R.string.chat_page_hermes_project_move_invalid_directory))
+                        return@withLock false
+                    }
+                    HermesGateway.moveSessionToWorkspace(
+                        context, target.provider, httpClient, target.profileName, sessionId, cwd,
+                    )
+                    true
+                }
+                if (moved) refreshHermesProjects()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not move Hermes session to project", e)
+                val message = when ((e as? HermesRpcException)?.reason) {
+                    "session_busy" -> R.string.chat_page_hermes_project_move_busy
+                    "invalid_params" -> R.string.chat_page_hermes_project_move_invalid_directory
+                    else -> R.string.chat_page_hermes_project_move_failed
+                }
+                onError(context.getString(message))
+            }
         }
     }
 
@@ -542,11 +635,15 @@ class ChatDrawerVM(
 
     /** 打开项目分组中的某条 Hermes 会话：按精确 serverSessionId 确保本地绑定与占位行就绪。 */
     suspend fun openHermesProjectSession(session: HermesProjectSession): Uuid? {
-        val settings = settingsStore.awaitLoaded()
-        val assistant = settings.getCurrentAssistant()
-        val target = settings.resolveHermesTarget(assistant) ?: return null
-        if (!hermesSessionHub.hasCredentials(target.provider)) return null
+        val target = currentProjectTarget() ?: return null
+        return openHermesProjectSession(session.toSessionSummary(), target, assistantIdFlow.first())
+    }
 
+    private suspend fun openHermesProjectSession(
+        session: HermesSessionSummary,
+        target: HermesTarget,
+        assistantId: Uuid,
+    ): Uuid {
         val conversationId = hermesSessionHub.registry.resolveOrRegisterSynced(
             providerId = target.provider.id,
             profileKey = target.profileKey,
@@ -554,9 +651,9 @@ class ChatDrawerVM(
         )
         if (!conversationRepo.existsConversationById(conversationId)) {
             conversationRepo.upsertRemoteSummary(
-                session.toSessionSummary().toNativeConversationStub(
+                session.toNativeConversationStub(
                     conversationId = conversationId,
-                    assistantId = assistant.id,
+                    assistantId = assistantId,
                     modelId = target.model.id,
                 ),
             )
@@ -577,16 +674,14 @@ class ChatDrawerVM(
         val target = assistant?.let { settings.resolveHermesTarget(it) }
         if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
             _hermesProjectsState.value = HermesProjectsUiState()
-            _openedHermesProject.value = null
-            projectSessionsLoadJob?.cancel()
+            retainProjectSessions(emptyList())
             return
         }
 
         val previous = _hermesProjectsState.value
         val targetChanged = previous.providerId != target.provider.id || previous.profileKey != target.profileKey
         if (targetChanged) {
-            _openedHermesProject.value = null
-            projectSessionsLoadJob?.cancel()
+            retainProjectSessions(emptyList())
         }
         if (_selectedFolderId.value != null) {
             _selectedFolderId.value = null
@@ -638,8 +733,7 @@ class ChatDrawerVM(
                 hasLoaded = true,
                 errorMessage = null,
             )
-            projectSessionsLoadJob?.cancel()
-            _openedHermesProject.value = null
+            retainProjectSessions(emptyList())
             return
         }
         val tree = result.tree
@@ -658,20 +752,16 @@ class ChatDrawerVM(
                 hasLoaded = true,
                 errorMessage = result.errorMessage,
             )
-            val currentOpened = _openedHermesProject.value
-            if (currentOpened != null) {
-                val refreshedProject = tree.projects.firstOrNull { it.id == currentOpened.project.id }
-                if (refreshedProject == null) {
-                    projectSessionsLoadJob?.cancel()
-                    _openedHermesProject.value = null
-                } else if (!result.fromCache) {
-                    openHermesProject(refreshedProject, force = true)
-                } else if (refreshedProject != currentOpened.project || result.isStale != currentOpened.isStale) {
-                    _openedHermesProject.value = currentOpened.copy(
-                        project = refreshedProject,
-                        isStale = currentOpened.isStale || result.isStale,
-                        errorMessage = currentOpened.errorMessage ?: result.errorMessage,
-                    )
+            retainProjectSessions(tree.projects)
+            if (!result.fromCache) {
+                val loadedIds = projectSessionsLoadJobs.keys.toList()
+                loadedIds.forEach { projectId ->
+                    if (_projectExpansion.value[projectId] ?: (projectId == tree.activeId)) {
+                        loadHermesProjectSessions(projectId, force = true)
+                    } else {
+                        projectSessionsLoadJobs.remove(projectId)?.cancel()
+                        _projectSessions.update { it - projectId }
+                    }
                 }
             }
         } else {
@@ -684,13 +774,6 @@ class ChatDrawerVM(
                 hasLoaded = true,
                 errorMessage = result.errorMessage,
             )
-            val currentOpened = _openedHermesProject.value
-            if (currentOpened != null) {
-                _openedHermesProject.value = currentOpened.copy(
-                    isStale = true,
-                    errorMessage = result.errorMessage ?: currentOpened.errorMessage,
-                )
-            }
         }
     }
 
@@ -1374,23 +1457,7 @@ class ChatDrawerVM(
         }
     }
 
-    private fun Conversation.sortDate(sortOrder: ConversationSortOrder): LocalDate {
-        val instant = when (sortOrder) {
-            ConversationSortOrder.UPDATE_TIME -> updateAt
-            ConversationSortOrder.CREATE_TIME -> createAt
-        }
-        return instant.atZone(ZoneId.systemDefault()).toLocalDate()
-    }
 
-    private fun getDateLabel(date: LocalDate): String {
-        val today = LocalDate.now()
-        val yesterday = today.minusDays(1)
-        return when (date) {
-            today -> context.getString(R.string.chat_page_today)
-            yesterday -> context.getString(R.string.chat_page_yesterday)
-            else -> date.toLocalString(date.year != today.year)
-        }
-    }
 }
 
 // The SDK's public list and create helpers are for the ordinary session directory.

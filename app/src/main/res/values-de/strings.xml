@@ -248,8 +248,6 @@
   <string name="chat_page_save">Speichern</string>
   <string name="chat_page_scroll_to_bottom">Nach unten scrollen</string>
   <string name="chat_page_search_chats">Chats durchsuchen</string>
-  <string name="chat_page_today">Heute</string>
-  <string name="chat_page_yesterday">Gestern</string>
   <string name="chat_page_export_image_expand_reasoning">Reasoning erweitern</string>
   <string name="chat_page_export_markdown">Markdown</string>
   <string name="chat_page_export_markdown_desc">Unterhaltung als Markdown-Datei exportieren</string>
@@ -259,7 +257,6 @@
   <string name="chat_page_menu_ai_translator">KI-Übersetzer</string>
   <string name="chat_page_menu_image_generation">Bildgenerierung</string>
   <string name="chat_page_message_count">%d Nachrichten</string>
-  <string name="chat_page_move_to_assistant">Zum Assistenten verschieben</string>
   <string name="chat_page_conversation_system_prompt_save">Speichern</string>
   <string name="chat_page_delete">Löschen</string>
   <string name="chat_page_dismiss_error">Fehler verwerfen</string>

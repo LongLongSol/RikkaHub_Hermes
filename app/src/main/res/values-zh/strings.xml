@@ -283,7 +283,6 @@
   <string name="chat_page_menu_ai_translator">AI翻译</string>
   <string name="chat_page_menu_image_generation">图像生成</string>
   <string name="chat_page_message_count">%d 条消息</string>
-  <string name="chat_page_move_to_assistant">移至助手</string>
   <string name="chat_page_new_chat">新聊天</string>
   <string name="chat_page_new_message">新消息</string>
   <string name="chat_page_nickname_placeholder">请输入昵称</string>
@@ -292,8 +291,6 @@
   <string name="chat_page_save">保存</string>
   <string name="chat_page_scroll_to_bottom">滚动到底部</string>
   <string name="chat_page_search_chats">搜索聊天</string>
-  <string name="chat_page_today">今天</string>
-  <string name="chat_page_yesterday">昨天</string>
   <string name="citations_count">%1$d 条引用</string>
   <string name="code_block_collapse">折叠</string>
   <string name="code_block_copy">复制代码</string>
@@ -2112,4 +2109,19 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_hermes_project_operation_failed">无法完成项目操作，请重试。</string>
   <string name="chat_page_hermes_project_failure_detail">无法完成项目操作。%1$s</string>
   <string name="chat_page_hermes_project_operation_unsupported">当前 Hermes 网关版本不支持此项目操作。</string>
+  <string name="chat_page_drawer_pinned">置顶</string>
+  <string name="chat_page_drawer_all_chats">全部对话</string>
+  <string name="chat_page_drawer_new_chat">新建对话</string>
+  <string name="chat_page_drawer_expand_project">展开项目</string>
+  <string name="chat_page_drawer_collapse_project">收起项目</string>
+  <string name="chat_page_drawer_project_menu">项目菜单</string>
+  <string name="chat_page_hermes_project_sessions_retry">加载失败，点击重试</string>
+  <string name="chat_page_hermes_project_chat_create_failed">无法在该项目下新建对话</string>
+  <string name="chat_page_hermes_project_move">移动到项目</string>
+  <string name="chat_page_hermes_project_move_busy">会话正忙，稍后再试</string>
+  <string name="chat_page_hermes_project_move_invalid_directory">目标目录不可用</string>
+  <string name="chat_page_hermes_project_move_failed">无法移动对话</string>
+  <string name="chat_page_hermes_project_no_move_targets">没有可用的项目</string>
+  <string name="chat_page_drawer_pin_chat">置顶</string>
+  <string name="chat_page_drawer_unpin_chat">取消置顶</string>
 </resources>
