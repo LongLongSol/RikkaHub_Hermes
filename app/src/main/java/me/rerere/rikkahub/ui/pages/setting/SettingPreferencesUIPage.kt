@@ -131,6 +131,23 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
         ) {
             item {
                 CardGroup(
+                    title = { Text(stringResource(R.string.setting_display_page_panel_gestures)) },
+                ) {
+                    switchItem(
+                        checked = settings.enableLeftDrawerSwipe,
+                        onCheckedChange = { enabled -> vm.updateSettings { it.copy(enableLeftDrawerSwipe = enabled) } },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_left_drawer_swipe)) },
+                    )
+                    switchItem(
+                        checked = settings.enableRightBrowserSwipe,
+                        onCheckedChange = { enabled -> vm.updateSettings { it.copy(enableRightBrowserSwipe = enabled) } },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_right_browser_swipe)) },
+                    )
+                }
+            }
+
+            item {
+                CardGroup(
                     title = { Text(stringResource(R.string.setting_page_message_display_settings)) },
                 ) {
                     switchItem(

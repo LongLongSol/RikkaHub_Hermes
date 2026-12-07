@@ -106,6 +106,8 @@ class SettingsStore internal constructor(
         val THEME_ID = stringPreferencesKey("theme_id")
         val CUSTOM_THEMES = stringPreferencesKey("custom_themes")
         val DISPLAY_SETTING = stringPreferencesKey("display_setting")
+        val ENABLE_LEFT_DRAWER_SWIPE = booleanPreferencesKey("enable_left_drawer_swipe")
+        val ENABLE_RIGHT_BROWSER_SWIPE = booleanPreferencesKey("enable_right_browser_swipe")
         val NETWORK_SETTING = stringPreferencesKey("network_setting")
         val DEVELOPER_MODE = booleanPreferencesKey("developer_mode")
 
