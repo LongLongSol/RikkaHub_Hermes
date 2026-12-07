@@ -285,6 +285,8 @@
   <string name="chat_page_save">保存</string>
   <string name="chat_page_scroll_to_bottom">滾動到底部</string>
   <string name="chat_page_search_chats">搜尋聊天</string>
+  <string name="chat_page_search_close">收合搜尋</string>
+  <string name="chat_page_search_placeholder">搜尋對話或訊息…</string>
   <string name="chat_page_today">今天</string>
   <string name="chat_page_yesterday">昨天</string>
   <string name="citations_count">%1$d 條引用</string>
