@@ -23,6 +23,15 @@ internal fun UIMessagePart.Image.imageAnnotations(): List<ImageAnnotation> {
         .getOrDefault(emptyList())
 }
 
+internal fun UIMessagePart.Image.hasImageAnnotationsMetadata(): Boolean =
+    metadata?.containsKey(IMAGE_ANNOTATIONS) == true
+
+internal fun UIMessagePart.Image.hasImageAnnotationsChanged(annotations: List<ImageAnnotation>): Boolean {
+    val stored = imageAnnotations()
+    if (annotations != stored) return true
+    return annotations.isEmpty() && hasImageAnnotationsMetadata()
+}
+
 internal fun UIMessagePart.Image.withImageAnnotations(annotations: List<ImageAnnotation>): UIMessagePart.Image {
     val fields = metadata.orEmpty() - IMAGE_ANNOTATIONS
     val updated = if (annotations.isEmpty()) fields else fields + (
