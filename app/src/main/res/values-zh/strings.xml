@@ -526,6 +526,14 @@
   <string name="reasoning_custom">自定义推理预算</string>
   <string name="reasoning_heavy">高</string>
   <string name="reasoning_heavy_desc">模型将使用大量推理来回答问题。</string>
+  <string name="reasoning_level_none">关闭</string>
+  <string name="reasoning_level_minimal">极简</string>
+  <string name="reasoning_level_low">低</string>
+  <string name="reasoning_level_medium">中</string>
+  <string name="reasoning_level_high">高</string>
+  <string name="reasoning_level_xhigh">很高</string>
+  <string name="reasoning_level_max">最高</string>
+  <string name="reasoning_level_ultra">极限</string>
   <string name="reasoning_light">低</string>
   <string name="reasoning_light_desc">模型将使用少量推理来回答问题。</string>
   <string name="reasoning_medium">中等</string>
