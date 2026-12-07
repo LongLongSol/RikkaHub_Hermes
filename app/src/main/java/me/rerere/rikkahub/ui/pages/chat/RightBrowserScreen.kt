@@ -188,6 +188,7 @@ internal fun RightBrowserScreen(
     var selectedDiff by remember(conversation.id) { mutableStateOf<ConversationDiffEntry?>(null) }
     var selectedDeliverable by remember(conversation.id) { mutableStateOf<ConversationDeliverable?>(null) }
     val sideQuestionsById = remember(sideQuestions) { sideQuestions.associateBy { it.conversationId } }
+    val sideQuestionsByServerId = remember(sideQuestions) { sideQuestions.associateBy { it.serverSessionId } }
     val activeTab = state.activeTab
 
     fun deleteSideQuestion(entry: HermesSideQuestion) {
@@ -252,6 +253,7 @@ internal fun RightBrowserScreen(
         ) {
             RightBrowserTabBar(
                 state = state,
+                sideQuestionsByServerId = sideQuestionsByServerId,
                 sideQuestionsById = sideQuestionsById,
                 onSelectTab = { tabId -> onStateChange { it.selectTab(tabId) } },
                 onCloseTab = { tabId -> onStateChange { it.closeTab(tabId) } },
@@ -386,6 +388,7 @@ internal fun RightBrowserScreen(
 @Composable
 private fun RightBrowserTabBar(
     state: RightBrowserState,
+    sideQuestionsByServerId: Map<String, HermesSideQuestion>,
     sideQuestionsById: Map<String, HermesSideQuestion>,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
@@ -414,7 +417,11 @@ private fun RightBrowserTabBar(
                 key(tab.id) {
                     RightBrowserTabChip(
                         tab = tab,
-                        title = tab.displayTitle(sideQuestionsById),
+                        title = tab.resolveTabLabel(
+                            sideQuestionsByServerId = sideQuestionsByServerId,
+                            destinationLabel = tab.destination.displayTitle(),
+                            sideQuestionsByConversationId = sideQuestionsById,
+                        ),
                         active = tab.id == state.activeTab.id,
                         onClick = { onSelectTab(tab.id) },
                         onClose = { onCloseTab(tab.id) },
@@ -461,11 +468,17 @@ private fun RightBrowserTabBar(
                 ) {
                     state.tabs.forEach { tab ->
                         val active = tab.id == state.activeTab.id
-                        val title = tab.displayTitle(sideQuestionsById)
+                        val title = tab.resolveTabLabel(
+                            sideQuestionsByServerId = sideQuestionsByServerId,
+                            destinationLabel = tab.destination.displayTitle(),
+                            sideQuestionsByConversationId = sideQuestionsById,
+                        )
                         DropdownMenuItem(
                             text = {
                                 Text(
                                     text = title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                     color = if (active) {
                                         MaterialTheme.colorScheme.primary
@@ -560,18 +573,17 @@ private fun RightBrowserTabChip(
     onClick: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val isSideQuestion = tab.destination == RightBrowserDestination.SIDE_QUESTION
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    LaunchedEffect(isSideQuestion, active) {
-        if (isSideQuestion && active) bringIntoViewRequester.bringIntoView()
+    LaunchedEffect(active) {
+        if (active) bringIntoViewRequester.bringIntoView()
     }
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = CircleShape,
         color = if (active) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
+            MaterialTheme.colorScheme.surfaceContainerHigh
         },
         contentColor = if (active) {
             MaterialTheme.colorScheme.onSecondaryContainer
@@ -579,29 +591,26 @@ private fun RightBrowserTabChip(
             MaterialTheme.colorScheme.onSurfaceVariant
         },
         modifier = Modifier
-            .height(34.dp)
             .bringIntoViewRequester(bringIntoViewRequester)
             .semantics { contentDescription = "标签：$title" },
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Icon(
                 imageVector = tab.destination.icon(),
-                contentDescription = if (isSideQuestion) null else title,
+                contentDescription = null,
                 modifier = Modifier.size(16.dp),
             )
-            if (isSideQuestion) {
-                Text(
-                    text = title,
-                    modifier = Modifier.widthIn(max = 112.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = title,
+                modifier = Modifier.widthIn(max = 140.dp),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Box(
                 modifier = Modifier
                     .size(20.dp)

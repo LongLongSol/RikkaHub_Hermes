@@ -76,6 +76,28 @@ internal data class RightBrowserTab(
     val sideQuestion: HermesSideQuestion? = null,
 )
 
+internal fun RightBrowserTab.resolveSideQuestion(
+    sideQuestionsByServerId: Map<String, HermesSideQuestion>,
+    sideQuestionsByConversationId: Map<String, HermesSideQuestion> = emptyMap(),
+): HermesSideQuestion? {
+    val snapshot = sideQuestion ?: return null
+    return sideQuestionsByServerId[snapshot.serverSessionId]
+        ?: sideQuestionsByConversationId[snapshot.conversationId]
+        ?: snapshot
+}
+
+internal fun RightBrowserTab.resolveTabLabel(
+    sideQuestionsByServerId: Map<String, HermesSideQuestion>,
+    destinationLabel: String = destination.title,
+    sideQuestionsByConversationId: Map<String, HermesSideQuestion> = emptyMap(),
+): String {
+    val latest = resolveSideQuestion(
+        sideQuestionsByServerId = sideQuestionsByServerId,
+        sideQuestionsByConversationId = sideQuestionsByConversationId,
+    ) ?: return destinationLabel
+    return latest.title.trim().ifEmpty { latest.label }
+}
+
 internal data class RightBrowserBackResult(
     val state: RightBrowserState,
     val shouldExitRightScreen: Boolean,
