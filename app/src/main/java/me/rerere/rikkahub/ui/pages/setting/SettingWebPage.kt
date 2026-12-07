@@ -13,12 +13,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,6 +54,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionLocalNetwork
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionNotification
@@ -127,6 +126,18 @@ fun SettingWebPage() {
         toaster.show(copiedText)
     }
 
+    LoadingOverlayEffect(
+        source = "setting_web",
+        visible = serverState.isLoading && !serverState.isRunning,
+        message = stringResource(
+            if (settings.webServerEnabled) {
+                R.string.loading_web_server_starting
+            } else {
+                R.string.loading_web_server_stopping
+            },
+        ),
+    )
+
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
@@ -158,17 +169,10 @@ fun SettingWebPage() {
                     }
                 },
                 icon = {
-                    if (serverState.isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 3.dp,
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (serverState.isRunning) HugeIcons.Stop else HugeIcons.Play,
-                            contentDescription = null,
-                        )
-                    }
+                    Icon(
+                        imageVector = if (serverState.isRunning) HugeIcons.Stop else HugeIcons.Play,
+                        contentDescription = null,
+                    )
                 },
                 text = {
                     Text(

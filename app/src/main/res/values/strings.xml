@@ -2154,4 +2154,10 @@
   <string name="loading_older_messages">Loading earlier messages…</string>
   <string name="loading_recent_messages">Loading recent messages…</string>
   <string name="loading_opening_conversation">Opening conversation…</string>
+  <string name="loading_stats">Loading usage stats…</string>
+  <string name="loading_opening_file">Opening file…</string>
+  <string name="loading_testing_search">Testing search service…</string>
+  <string name="loading_mcp_servers">Syncing MCP servers…</string>
+  <string name="loading_web_server_starting">Starting web server…</string>
+  <string name="loading_web_server_stopping">Stopping web server…</string>
 </resources>
