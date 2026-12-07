@@ -90,6 +90,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.utils.writeClipboardText
 import me.rerere.ui.components.DotLoading
+import java.util.Locale
 
 // 与顶部 TopAppBar 内 48dp 汉堡胶囊及输入栏视觉等高（整条 52dp = 40dp 胶囊 + 上下各 6dp）
 private val STATUS_BAR_MIN_HEIGHT = 52.dp
@@ -674,6 +675,7 @@ private fun StatusBackgroundTasksPanelContent(
 
 private val SUBAGENT_BADGE_AGY_BG = Color(0xFF2563EB)
 private val SUBAGENT_BADGE_CODEX_BG = Color(0xFF059669)
+private val SUBAGENT_BADGE_CLAUDE_BG = Color(0xFFC2410C)
 private val SUBAGENT_BADGE_HERMES_BG = Color(0xFFDC2626)
 private val SUBAGENT_BADGE_UNKNOWN_BG = Color(0xFF6B7280)
 private val SUBAGENT_ROW_HEIGHT = 42.dp
@@ -683,8 +685,6 @@ private val SUBAGENT_BADGE_WIDTH = 64.dp
 private const val SUBAGENT_MODEL_MAX_CHARS = 18
 private const val SUBAGENT_UNKNOWN_BADGE_MAX_CHARS = 12
 
-private val SHELL_ENV_ASSIGNMENT = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*")
-private val SHELL_COMMAND_SEPARATORS = setOf("&&", "||", ";", "|")
 private val SHELL_OUTPUT_REDIRECTIONS = setOf(">", ">>", "1>", "1>>", "2>", "2>>", "&>")
 private val SHELL_FD_REDIRECTIONS = setOf("2>&1", "1>&2", ">&2", ">&1")
 private val AGENT_CLI_SUBCOMMANDS = setOf("exec", "run", "chat", "ask", "agent")
@@ -752,6 +752,8 @@ internal data class SubagentBadgeSpec(
 internal data class ParsedExternalAgentCommand(
     val badge: SubagentBadgeSpec,
     val modelAndEffort: String?,
+    val model: String? = null,
+    val effort: String? = null,
 )
 
 private val HERMES_SUBAGENT_BADGE = SubagentBadgeSpec(
@@ -1270,14 +1272,14 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
     val tokens = unwrapExecutableTokens(tokenizeShellCommand(command))
     val executableToken = tokens.firstOrNull()
     val badge = resolveExternalAgentBadge(executableToken)
-    val executableLower = executableToken?.substringAfterLast('/')?.lowercase().orEmpty()
+    val executableLower = shellCommandBasename(executableToken)?.lowercase(Locale.ROOT).orEmpty()
     val args = tokens.drop(1)
 
     var model: String? = null
     var effort: String? = null
 
     var index = 0
-    if (args.size > 1 && args[0].lowercase() in AGENT_CLI_SUBCOMMANDS) {
+    if (args.size > 1 && executableLower != "agyt" && args[0].lowercase(Locale.ROOT) in AGENT_CLI_SUBCOMMANDS) {
         index = 1
     }
 
@@ -1298,6 +1300,26 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
         }
         if (token.startsWith("-")) {
             when {
+                executableLower == "agyt" && token == "-m" -> {
+                    val next = args.getOrNull(index + 1)
+                    if (next != null && !next.startsWith("-")) {
+                        effort = next
+                        index += 2
+                    } else {
+                        index++
+                    }
+                }
+
+                executableLower == "agyt" && token.startsWith("-m=") -> {
+                    effort = token.substringAfter('=').takeIf { it.isNotBlank() } ?: effort
+                    index++
+                }
+
+                executableLower == "agyt" && token.startsWith("-m") && token.length > 2 -> {
+                    effort = token.removePrefix("-m").takeIf { it.isNotBlank() } ?: effort
+                    index++
+                }
+
                 token == "--model" || token == "-m" -> {
                     val next = args.getOrNull(index + 1)
                     if (next != null && !next.startsWith("-")) {
@@ -1394,13 +1416,15 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
     return ParsedExternalAgentCommand(
         badge = badge,
         modelAndEffort = formatSubagentModelAndEffort(model, effort),
+        model = model,
+        effort = effort,
     )
 }
 
 private fun parseConfigOverride(entry: String): Pair<String?, String?> {
     val eqIndex = entry.indexOf('=')
     if (eqIndex <= 0) return null to null
-    val key = entry.substring(0, eqIndex).trim().lowercase()
+    val key = entry.substring(0, eqIndex).trim().lowercase(Locale.ROOT)
     val value = entry.substring(eqIndex + 1).trim().trim('"', '\'').takeIf { it.isNotBlank() }
         ?: return null to null
     return when (key) {
@@ -1411,140 +1435,21 @@ private fun parseConfigOverride(entry: String): Pair<String?, String?> {
 }
 
 private fun resolveExternalAgentBadge(executableToken: String?): SubagentBadgeSpec {
-    val rawName = executableToken
-        ?.trim()
-        ?.substringAfterLast('/')
-        ?.takeIf { it.isNotBlank() }
+    val rawName = shellCommandBasename(executableToken)
         ?: return SubagentBadgeSpec(label = "?", background = SUBAGENT_BADGE_UNKNOWN_BG)
-    return when (rawName.lowercase()) {
-        "agy", "antigravity" -> SubagentBadgeSpec(label = "agy", background = SUBAGENT_BADGE_AGY_BG)
+    return when (rawName.lowercase(Locale.ROOT)) {
+        "agy", "agyt", "antigravity", "gemini" -> SubagentBadgeSpec(
+            label = "agy",
+            background = SUBAGENT_BADGE_AGY_BG,
+        )
         "codex" -> SubagentBadgeSpec(label = "codex", background = SUBAGENT_BADGE_CODEX_BG)
-        "hermes" -> SubagentBadgeSpec(label = "hermes", background = SUBAGENT_BADGE_HERMES_BG)
+        "claude" -> SubagentBadgeSpec(label = "claude", background = SUBAGENT_BADGE_CLAUDE_BG)
+        "hermes", "hermes-agent" -> SubagentBadgeSpec(label = "hermes", background = SUBAGENT_BADGE_HERMES_BG)
         else -> SubagentBadgeSpec(
             label = truncateSingleLine(rawName, SUBAGENT_UNKNOWN_BADGE_MAX_CHARS),
             background = SUBAGENT_BADGE_UNKNOWN_BG,
         )
     }
-}
-
-private fun tokenizeShellCommand(raw: String): List<String> {
-    val result = mutableListOf<String>()
-    val current = StringBuilder()
-    var quote: Char? = null
-    var i = 0
-
-    fun flush() {
-        if (current.isNotEmpty()) {
-            result.add(current.toString())
-            current.setLength(0)
-        }
-    }
-
-    while (i < raw.length) {
-        val ch = raw[i]
-        when {
-            quote != null -> {
-                if (ch == quote) {
-                    quote = null
-                } else if (quote == '"' && ch == '\\' && i + 1 < raw.length) {
-                    val next = raw[i + 1]
-                    if (next == '"' || next == '\\') {
-                        current.append(next)
-                        i++
-                    } else {
-                        current.append(ch)
-                    }
-                } else {
-                    current.append(ch)
-                }
-            }
-
-            ch == '\'' || ch == '"' -> {
-                quote = ch
-            }
-
-            ch == '\\' && i + 1 < raw.length -> {
-                current.append(raw[i + 1])
-                i++
-            }
-
-            ch.isWhitespace() -> {
-                flush()
-            }
-
-            ch == '&' && i + 1 < raw.length && raw[i + 1] == '&' -> {
-                flush()
-                result.add("&&")
-                i++
-            }
-
-            ch == '|' && i + 1 < raw.length && raw[i + 1] == '|' -> {
-                flush()
-                result.add("||")
-                i++
-            }
-
-            ch == ';' || ch == '|' -> {
-                flush()
-                result.add(ch.toString())
-            }
-
-            else -> {
-                current.append(ch)
-            }
-        }
-        i++
-    }
-    flush()
-    return result
-}
-
-private fun unwrapExecutableTokens(tokens: List<String>): List<String> {
-    var index = 0
-    while (index < tokens.size) {
-        val token = tokens[index]
-        when {
-            token == "cd" -> {
-                val sepIdx = (index + 1 until tokens.size).firstOrNull {
-                    tokens[it] == "&&" || tokens[it] == ";"
-                }
-                if (sepIdx != null) {
-                    index = sepIdx + 1
-                } else {
-                    break
-                }
-            }
-
-            token == "exec" -> {
-                index++
-            }
-
-            token == "env" -> {
-                index++
-                while (index < tokens.size) {
-                    val next = tokens[index]
-                    if (next == "-u" && index + 1 < tokens.size) {
-                        index += 2
-                    } else if (next.startsWith("-") || SHELL_ENV_ASSIGNMENT.matches(next)) {
-                        index++
-                    } else {
-                        break
-                    }
-                }
-            }
-
-            SHELL_ENV_ASSIGNMENT.matches(token) -> {
-                index++
-            }
-
-            else -> {
-                break
-            }
-        }
-    }
-    val remaining = tokens.subList(index, tokens.size)
-    val stopAt = remaining.indexOfFirst { it in SHELL_COMMAND_SEPARATORS }
-    return if (stopAt >= 0) remaining.subList(0, stopAt) else remaining
 }
 
 private fun normalizeSingleLine(raw: String): String = raw
