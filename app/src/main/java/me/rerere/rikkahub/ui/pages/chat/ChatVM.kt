@@ -74,6 +74,7 @@ import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTaskUi
 import me.rerere.rikkahub.ui.components.ai.ExternalAgentProcess
 import me.rerere.rikkahub.ui.components.ai.appendImageAnnotations
+import me.rerere.rikkahub.ui.components.ai.isExternalAgentCommand
 import me.rerere.rikkahub.ui.components.ai.toBackgroundTaskUi
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
@@ -90,12 +91,6 @@ import kotlin.uuid.Uuid
 private const val TAG = "ChatVM"
 private const val DRAFT_SAVE_DEBOUNCE_MS = 300L
 private const val AGENT_LOOKUP_RETRY_MS = 30_000L
-
-// Match the executable, optionally after `exec` or one-or-more leading `cd <dir> &&` hops.
-// Names in arguments don't identify the process; `cd /tmp && sleep 30` must stay background.
-private val EXTERNAL_AGENT_COMMAND = Regex(
-    """^\s*(?:(?:cd[ \t]+[^\s&;|]+[ \t]*&&[ \t]*)+)?(?:exec[ \t]+)?(?:[-\w./~+]+/)?(?:codex|agy|antigravity|claude)(?=[ \t\r\n]|$)""",
-)
 
 internal data class HermesChatProcesses(
     val backgroundTasks: List<BackgroundTaskUi> = emptyList(),
@@ -383,7 +378,7 @@ class ChatVM(
                 .map { processes -> processes.filter { it.status == HermesProcessStatus.RUNNING } }
                 .distinctUntilChanged()
             val agentUptimes: Flow<Map<String, Pair<Long, Long>?>> = runningProcesses.map { processes ->
-                processes.filter { EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command) }
+                processes.filter { isExternalAgentCommand(it.command) }
                     .associate { it.session_id to it.status }
             }.distinctUntilChanged().transformLatest { candidates ->
                 if (candidates.isEmpty()) {
@@ -418,7 +413,7 @@ class ChatVM(
             combine(runningProcesses, agentUptimes) { processes, uptimes ->
                 val uniqueProcesses = processes.distinctBy { it.session_id }
                 val agents = uniqueProcesses.filter {
-                    it.session_id in uptimes && EXTERNAL_AGENT_COMMAND.containsMatchIn(it.command)
+                    it.session_id in uptimes && isExternalAgentCommand(it.command)
                 }
                 val agentIds = agents.mapTo(HashSet()) { it.session_id }
                 HermesChatProcesses(
