@@ -73,6 +73,7 @@ import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTaskUi
 import me.rerere.rikkahub.ui.components.ai.ExternalAgentProcess
+import me.rerere.rikkahub.ui.components.ai.appendImageAnnotations
 import me.rerere.rikkahub.ui.components.ai.toBackgroundTaskUi
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
@@ -548,7 +549,7 @@ class ChatVM(
         if (content.isEmptyInputMessage()) return
         analytics.logEvent("ai_send_message", null)
 
-        chatService.sendMessage(_conversationId, content, answer)
+        chatService.sendMessage(_conversationId, content.appendImageAnnotations(), answer)
     }
 
     fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {

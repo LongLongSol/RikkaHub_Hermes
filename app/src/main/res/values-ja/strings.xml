@@ -1946,4 +1946,8 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="assistant_page_local_tools_phone_use_restart_service">ユーザー補助設定で「RikkaHub Phone Use」をオフにしてからオンに戻してください</string>
   <string name="setting_display_page_auto_preview_html_svg_title">HTML の自動レンダリングを有効にする</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">応答の生成中に HTML コードブロックを自動でプレビューします。</string>
+  <string name="image_preview_annotate">注釈</string>
+  <string name="image_preview_draw">描画</string>
+  <string name="image_preview_annotation_text">注釈の内容</string>
+  <string name="image_preview_save_failed">画像の添付ファイルを保存できませんでした</string>
 </resources>
