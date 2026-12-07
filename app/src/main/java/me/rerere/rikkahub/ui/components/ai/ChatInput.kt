@@ -1,10 +1,10 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -19,7 +19,8 @@ import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,18 +32,19 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,18 +66,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -84,13 +83,16 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -101,12 +103,18 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import dev.chrisbanes.haze.HazeState
+import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRStatus
 import me.rerere.hugeicons.HugeIcons
@@ -159,7 +167,7 @@ fun ChatInput(
     onFinishEditQueuedMessage: (Uuid, List<UIMessagePart>?) -> Unit = { _, _ -> },
     onResumeMessageQueue: () -> Unit = {},
     onStartVoiceMode: (() -> Unit)? = null,
-    allowKeyboardRestore: Boolean = true,
+    @Suppress("UNUSED_PARAMETER") allowKeyboardRestore: Boolean = true,
     voiceState: VoiceSessionState = VoiceSessionState(),
     onStopVoiceMode: () -> Unit = {},
     hermesDictationEnabled: Boolean = false,
@@ -212,51 +220,22 @@ fun ChatInput(
     }
     val composerBlocked = sendBlocked || palette?.busy == true
 
-    val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
-    val imeTarget = WindowInsets.imeAnimationTarget
     val navigationBars = WindowInsets.navigationBars
-    val focusRequester = remember { FocusRequester() }
-    var keyboardHeight by remember { mutableIntStateOf(0) }
-    var drawerHeight by remember { mutableIntStateOf(0) }
-    var drawerPlaced by remember { mutableStateOf(false) }
-    var restoreKeyboard by remember { mutableStateOf(false) }
-
-    LaunchedEffect(imeInsets, imeTarget, navigationBars, density) {
-        snapshotFlow {
-            val ime = imeInsets.getBottom(density)
-            val target = imeTarget.getBottom(density)
-            val nav = navigationBars.getBottom(density)
-            ime.takeIf { ime > nav && ime == target } ?: 0
-        }.collect { height ->
-            if (height > 0) keyboardHeight = height
-        }
-    }
+    val toggleGuard = remember { AttachmentToggleGuard() }
+    val currentDrawerOpen by rememberUpdatedState(attachmentDrawerOpen)
+    var inputAnchorBounds by remember { mutableStateOf<IntRect?>(null) }
 
     fun toggleDrawer() {
-        if (attachmentDrawerOpen) {
-            onAttachmentDrawerOpenChange(false)
-        } else {
-            val ime = imeInsets.getBottom(density)
-            val nav = navigationBars.getBottom(density)
-            val target = imeTarget.getBottom(density)
-            val keyboardVisible = ime > nav || target > nav
-            restoreKeyboard = restoreKeyboard || keyboardVisible
-            drawerHeight = if (keyboardVisible) {
-                if (target > nav) keyboardHeight = target
-                maxOf(ime, target, drawerHeight)
-            } else {
-                drawerHeight.takeIf { it > 0 } ?: keyboardHeight.takeIf { it > nav }
-                    ?: with(density) { 280.dp.roundToPx() }
-            }
-            drawerPlaced = false
-            onAttachmentDrawerOpenChange(true)
+        if (toggleGuard.suppressNextToggle) {
+            toggleGuard.suppressNextToggle = false
+            if (attachmentDrawerOpen) onAttachmentDrawerOpenChange(false)
+            return
         }
+        onAttachmentDrawerOpenChange(!attachmentDrawerOpen)
     }
 
-    fun dismissDrawerWithoutKeyboard() {
-        restoreKeyboard = false
-        drawerHeight = 0
+    fun dismissDrawer() {
         if (attachmentDrawerOpen) onAttachmentDrawerOpenChange(false)
     }
 
@@ -264,38 +243,13 @@ fun ChatInput(
         onAttachmentDrawerOpenChange(false)
     }
 
-    LaunchedEffect(attachmentDrawerOpen, drawerPlaced) {
-        if (attachmentDrawerOpen && drawerPlaced) {
-            // 等底部占位完成布局，再让系统开始隐藏键盘。
-            focusManager.clearFocus(force = true)
-            keyboardController?.hide()
-        }
-    }
-
-    LaunchedEffect(attachmentDrawerOpen, allowKeyboardRestore, drawerHeight) {
-        if (attachmentDrawerOpen || drawerHeight == 0) return@LaunchedEffect
-        if (restoreKeyboard && allowKeyboardRestore && keyboardController != null) {
-            focusRequester.requestFocus()
-            keyboardController.show()
-            // 系统键盘接管同一块空间。硬件键盘等场景没有软键盘回调。
-            withTimeoutOrNull(1_000L) {
-                snapshotFlow {
-                    val ime = imeInsets.getBottom(density)
-                    ime > navigationBars.getBottom(density) && ime == imeTarget.getBottom(density)
-                }.first { it }
-            }
-        }
-        drawerHeight = 0
-        restoreKeyboard = false
-    }
-
+    // 输入栏底部 inset 仅跟随系统键盘与导航栏，不随加号弹层变化，保证输入框位置零跳动。
     val bottomInsets = imeInsets.union(navigationBars)
-        .union(WindowInsets(bottom = drawerHeight))
         .only(WindowInsetsSides.Bottom)
 
     val containerShape = RoundedCornerShape(28.dp)
     fun finishInput() {
-        dismissDrawerWithoutKeyboard()
+        dismissDrawer()
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
@@ -369,32 +323,45 @@ fun ChatInput(
             onDrawBehind { drawRect(brush) }
         },
     ) {
-        Box(Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(bottomInsets)
-                    .padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                MessageQueuePanel(
-                    state = messageQueue,
-                    onRemove = onRemoveQueuedMessage,
-                    onBeginEdit = onBeginEditQueuedMessage,
-                    onFinishEdit = onFinishEditQueuedMessage,
-                    onResume = onResumeMessageQueue,
-                )
-                aboveInput()
-                if (!suppressPalette) {
-                    if (palette != null) {
-                        HermesComposerPaletteRows(palette)
-                    } else if (hasHermesTrigger) {
-                        HermesComposerPaletteStatus(R.string.chat_input_hermes_palette_unavailable)
-                    }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(bottomInsets)
+                .padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MessageQueuePanel(
+                state = messageQueue,
+                onRemove = onRemoveQueuedMessage,
+                onBeginEdit = onBeginEditQueuedMessage,
+                onFinishEdit = onFinishEditQueuedMessage,
+                onResume = onResumeMessageQueue,
+            )
+            aboveInput()
+            if (!suppressPalette) {
+                if (palette != null) {
+                    HermesComposerPaletteRows(palette)
+                } else if (hasHermesTrigger) {
+                    HermesComposerPaletteStatus(R.string.chat_input_hermes_palette_unavailable)
                 }
+            }
+            Box(modifier = Modifier.fillMaxWidth()) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onGloballyPositioned { coordinates ->
+                            if (!coordinates.isAttached) return@onGloballyPositioned
+                            val rect = coordinates.boundsInWindow()
+                            val next = IntRect(
+                                left = rect.left.roundToInt(),
+                                top = rect.top.roundToInt(),
+                                right = rect.right.roundToInt(),
+                                bottom = rect.bottom.roundToInt(),
+                            )
+                            if (inputAnchorBounds != next) {
+                                inputAnchorBounds = next
+                            }
+                        }
                         .clip(containerShape)
                         .chatInputHaze(
                             hazeState = hazeState,
@@ -430,14 +397,9 @@ fun ChatInput(
                         ComposerField(
                             state = state,
                             modifier = Modifier
-                                .focusRequester(focusRequester)
                                 .onFocusChanged { focus ->
                                     hermesFieldFocused = focus.isFocused
                                     palette?.onFocusChanged(focus.isFocused)
-                                    if (focus.isFocused && attachmentDrawerOpen) {
-                                        restoreKeyboard = true
-                                        onAttachmentDrawerOpenChange(false)
-                                    }
                                 }
                                 .then(
                                     if (palette != null && !suppressPalette) {
@@ -451,6 +413,22 @@ fun ChatInput(
                                 IconToggleButton(
                                     checked = attachmentDrawerOpen,
                                     onCheckedChange = { toggleDrawer() },
+                                    modifier = Modifier
+                                        .focusProperties { canFocus = false }
+                                        .pointerInput(toggleGuard) {
+                                            awaitEachGesture {
+                                                awaitFirstDown(
+                                                    requireUnconsumed = false,
+                                                    pass = PointerEventPass.Initial,
+                                                )
+                                                val dismissedJustNow =
+                                                    SystemClock.uptimeMillis() -
+                                                        toggleGuard.lastOutsideDismissUptimeMs <=
+                                                        OUTSIDE_DISMISS_TOGGLE_GUARD_MS
+                                                toggleGuard.suppressNextToggle =
+                                                    currentDrawerOpen || dismissedJustNow
+                                            }
+                                        },
                                 ) {
                                     Icon(
                                         imageVector = HugeIcons.Add01,
@@ -528,43 +506,173 @@ fun ChatInput(
                         }
                     }
                 }
-            }
 
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .windowInsetsBottomHeight(bottomInsets)
-                    .clipToBounds(),
-            ) {
                 if (attachmentDrawerOpen) {
-                    val reveal = remember { MutableTransitionState(false).apply { targetState = true } }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .onGloballyPositioned { drawerPlaced = true },
-                    ) {
-                        AnimatedVisibility(
-                            visibleState = reveal,
-                            enter = expandVertically(expandFrom = Alignment.Top),
+                    AttachmentSheetPopup(
+                        inputAnchorBounds = inputAnchorBounds,
+                        onDismissRequest = {
+                            toggleGuard.lastOutsideDismissUptimeMs = SystemClock.uptimeMillis()
+                            onAttachmentDrawerOpenChange(false)
+                        },
+                        content = {
+                            attachmentDrawer(::dismissDrawer)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private const val OUTSIDE_DISMISS_TOGGLE_GUARD_MS = 100L
+
+private class AttachmentToggleGuard {
+    var lastOutsideDismissUptimeMs: Long = 0L
+    var suppressNextToggle: Boolean = false
+}
+
+@Composable
+private fun AttachmentSheetPopup(
+    inputAnchorBounds: IntRect?,
+    onDismissRequest: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current
+    val windowHeightPx = LocalWindowInfo.current.containerSize.height
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density)
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+
+    val gapPx = with(density) { 6.dp.roundToPx() }
+    val safeTopPx = statusBarTopPx + gapPx
+
+    // 仅当软键盘已展开且未处于收起动画中，才把键盘可用高度（扣除导航栏）视为向下覆盖区域。
+    // 无软键盘或使用外接/硬件键盘时 imeBottomPx <= navBottomPx，统一向上弹出。
+    val imeVisible = imeBottomPx > navBottomPx && imeTargetBottomPx > navBottomPx
+    val effectiveImeBottomPx = if (imeVisible) minOf(imeBottomPx, imeTargetBottomPx) else 0
+    val keyboardUsablePx = (effectiveImeBottomPx - navBottomPx).coerceAtLeast(0)
+
+    val availableBelowPx = if (imeVisible) {
+        val belowAnchorPx = if (inputAnchorBounds != null && windowHeightPx > 0) {
+            (windowHeightPx - navBottomPx - (inputAnchorBounds.bottom + gapPx)).coerceAtLeast(0)
+        } else {
+            keyboardUsablePx
+        }
+        minOf(keyboardUsablePx, belowAnchorPx)
+    } else {
+        0
+    }
+
+    val availableAbovePx = if (inputAnchorBounds != null) {
+        (inputAnchorBounds.top - gapPx - safeTopPx).coerceAtLeast(0)
+    } else if (windowHeightPx > 0) {
+        (windowHeightPx - maxOf(effectiveImeBottomPx, navBottomPx) - safeTopPx - with(density) { 72.dp.roundToPx() })
+            .coerceAtLeast(0)
+    } else {
+        0
+    }
+
+    // 矮屏横屏下可能出现 availableBelowPx > availableAbovePx：
+    // 若内容放不进键盘区域而改走向上弹，锁存为按 availableAbovePx 限高，避免收缩后反向抖动。
+    var forceUpwardClamp by remember(availableAbovePx, availableBelowPx) {
+        mutableStateOf(false)
+    }
+
+    val measureMaxHeightPx = when {
+        forceUpwardClamp || !imeVisible || availableBelowPx <= 0 -> availableAbovePx
+        else -> maxOf(availableAbovePx, availableBelowPx)
+    }
+
+    val positionProvider = remember(
+        imeVisible,
+        availableBelowPx,
+        availableAbovePx,
+        safeTopPx,
+        gapPx,
+        forceUpwardClamp,
+    ) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val expandDown = !forceUpwardClamp &&
+                    imeVisible &&
+                    availableBelowPx > 0 &&
+                    popupContentSize.height > 0 &&
+                    popupContentSize.height < availableBelowPx
+
+                val x = anchorBounds.left.coerceIn(
+                    0,
+                    (windowSize.width - popupContentSize.width).coerceAtLeast(0),
+                )
+                val y = if (expandDown) {
+                    anchorBounds.bottom + gapPx
+                } else {
+                    (anchorBounds.top - gapPx - popupContentSize.height).coerceAtLeast(safeTopPx)
+                }
+                return IntOffset(x, y)
+            }
+        }
+    }
+
+    val popupWidthModifier = if (inputAnchorBounds != null && inputAnchorBounds.width > 0) {
+        Modifier.width(with(density) { inputAnchorBounds.width.toDp() })
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp)
+    }
+    val popupMaxHeightModifier = if (windowHeightPx > 0 || measureMaxHeightPx > 0) {
+        Modifier.heightIn(max = with(density) { measureMaxHeightPx.coerceAtLeast(1).toDp() })
+    } else {
+        Modifier
+    }
+
+    val reveal = remember { MutableTransitionState(false).apply { targetState = true } }
+    val shape = RoundedCornerShape(24.dp)
+
+    // 不夺焦 Popup（FLAG_NOT_FOCUSABLE）保证输入法不收起；clippingEnabled = false 允许向下覆盖键盘区域。
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(
+            focusable = false,
+            dismissOnBackPress = false,
+            dismissOnClickOutside = true,
+            clippingEnabled = false,
+        ),
+    ) {
+        AnimatedVisibility(
+            visibleState = reveal,
+            enter = fadeIn(),
+        ) {
+            Surface(
+                modifier = popupWidthModifier
+                    .then(popupMaxHeightModifier)
+                    .onGloballyPositioned { coordinates ->
+                        val measuredHeight = coordinates.size.height
+                        if (
+                            !forceUpwardClamp &&
+                            imeVisible &&
+                            availableBelowPx > availableAbovePx &&
+                            availableAbovePx > 0 &&
+                            measuredHeight >= availableBelowPx
                         ) {
-                            Surface(
-                                modifier = Modifier.fillMaxSize(),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .navigationBarsPadding()
-                                        .pointerInput(onAttachmentDrawerOpenChange) {
-                                            detectTapGestures { onAttachmentDrawerOpenChange(false) }
-                                        }
-                                        .padding(top = 8.dp),
-                                ) {
-                                    attachmentDrawer(::dismissDrawerWithoutKeyboard)
-                                }
-                            }
+                            forceUpwardClamp = true
                         }
-                    }
+                    },
+                shape = shape,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 2.dp,
+                shadowElevation = 6.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            ) {
+                Box(modifier = Modifier.padding(top = 8.dp)) {
+                    content()
                 }
             }
         }
