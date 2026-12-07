@@ -20,9 +20,11 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalPointerSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -94,8 +96,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
@@ -116,6 +121,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -692,38 +698,59 @@ private val RightBrowserMinWidth = 260.dp
 private val RightBrowserDividerWidth = 12.dp
 private val RightBrowserDividerOverlapRight = 8.dp
 private val RightBrowserDividerTouchWidth = RightBrowserDividerWidth + RightBrowserDividerOverlapRight
-private val RightBrowserSwipeEdgeWidth = 32.dp
 private val RightBrowserBackExclusionHeight = 160.dp
+// Match Material3 ModalNavigationDrawer's release velocity in dp/s.
+private val DrawerSwipeFlingVelocity = 400.dp
 private const val RightBrowserMaxWidthFraction = 0.6f
 private const val RightBrowserFullscreenThresholdFraction = 0.75f
 private const val RightBrowserSlideMillis = 250
 
-private fun Modifier.openRightBrowserOnEdgeSwipe(
-    systemGestureInset: Int,
+private fun Modifier.openRightBrowserOnDrawerSwipe(
+    panelWidth: Dp,
+    sharesOpeningDirectionWithLeftDrawer: Boolean,
     onOpen: () -> Unit,
-): Modifier = pointerInput(systemGestureInset) {
-    val edgeWidth = systemGestureInset + RightBrowserSwipeEdgeWidth.toPx()
-    val touchSlop = viewConfiguration.touchSlop
+): Modifier = pointerInput(panelWidth, sharesOpeningDirectionWithLeftDrawer) {
+    val panelWidthPx = panelWidth.toPx()
+    val distanceThreshold = AnchoredDraggableDefaults.PositionalThreshold(panelWidthPx)
+    val velocityThreshold = DrawerSwipeFlingVelocity.toPx()
     awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        if (down.position.x < size.width - edgeWidth) return@awaitEachGesture
-
-        // Claim inward edge swipes before chat content can start its own drag.
-        while (true) {
-            val change = awaitPointerEvent(PointerEventPass.Initial).changes.singleOrNull()
-                ?: return@awaitEachGesture
-            if (change.id != down.id || !change.pressed || change.isConsumed) return@awaitEachGesture
-
-            val delta = change.position - down.position
-            val horizontal = abs(delta.x)
-            val vertical = abs(delta.y)
-            if (maxOf(horizontal, vertical) < touchSlop) continue
-            if (-delta.x > vertical) {
-                change.consume()
-                onOpen()
-            }
+        val down = awaitFirstDown(requireUnconsumed = false)
+        // In RTL, Material's start drawer also opens leftward. Give each drawer half the surface.
+        if (sharesOpeningDirectionWithLeftDrawer && down.position.x < size.width / 2f) {
             return@awaitEachGesture
         }
+
+        // Main pass gives code blocks, pagers and the chat list first refusal.
+        var rejected = false
+        var distance = 0f
+        val start = awaitHorizontalPointerSlopOrCancellation(down.id, down.type) { change, overSlop ->
+            val delta = change.position - down.position
+            rejected = rejected || change.id != down.id || currentEvent.changes.size != 1 ||
+                -delta.x <= abs(delta.y)
+            if (!rejected) {
+                distance = (-overSlop).coerceIn(0f, panelWidthPx)
+                change.consume()
+            }
+        } ?: return@awaitEachGesture
+
+        val tracker = VelocityTracker()
+        tracker.addPointerInputChange(down)
+        tracker.addPointerInputChange(start)
+        while (true) {
+            val change = awaitPointerEvent().changes.singleOrNull() ?: return@awaitEachGesture
+            if (change.id != down.id || change.isConsumed) return@awaitEachGesture
+            tracker.addPointerInputChange(change)
+            if (change.changedToUpIgnoreConsumed()) break
+            distance = (distance - change.positionChange().x).coerceIn(0f, panelWidthPx)
+            change.consume()
+        }
+
+        val velocity = -tracker.calculateVelocity().x
+        val shouldOpen = when {
+            abs(velocity) >= velocityThreshold -> velocity > 0f
+            else -> distance >= distanceThreshold
+        }
+        if (shouldOpen) onOpen()
     }
 }
 
@@ -886,25 +913,19 @@ private fun ChatPageContent(
     }
 
     val rightBrowserTransition = updateTransition(rightBrowserPresentation, label = "RightBrowser")
+    val canSwipeOpenRightBrowser = setting.enableRightBrowserSwipe && !rightBrowserOpen &&
+        drawerState.isClosed && drawerState.targetValue == DrawerValue.Closed
+    val density = LocalDensity.current
+    val systemGestureInset = WindowInsets.systemGestures.getRight(density, layoutDirection)
     val swipeModifier = when {
-        setting.enableRightBrowserSwipe && !rightBrowserOpen &&
-            drawerState.isClosed && drawerState.targetValue == DrawerValue.Closed -> {
-            val density = LocalDensity.current
-            val systemGestureInset = WindowInsets.systemGestures.getRight(density, layoutDirection)
+        canSwipeOpenRightBrowser && systemGestureInset > 0 -> {
             val exclusionHeight = with(density) { RightBrowserBackExclusionHeight.toPx() }
             // Android limits edge exclusions. Keep Back available above and below the middle strip.
-            val exclusion = if (systemGestureInset > 0) {
-                Modifier.systemGestureExclusion { coordinates ->
-                    val width = coordinates.size.width.toFloat()
-                    val height = coordinates.size.height.toFloat()
-                    val top = ((height - exclusionHeight) / 2).coerceAtLeast(0f)
-                    Rect((width - systemGestureInset).coerceAtLeast(0f), top, width, height - top)
-                }
-            } else {
-                Modifier
-            }
-            exclusion.openRightBrowserOnEdgeSwipe(systemGestureInset) {
-                changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+            Modifier.systemGestureExclusion { coordinates ->
+                val width = coordinates.size.width.toFloat()
+                val height = coordinates.size.height.toFloat()
+                val top = ((height - exclusionHeight) / 2).coerceAtLeast(0f)
+                Rect((width - systemGestureInset).coerceAtLeast(0f), top, width, height - top)
             }
         }
 
@@ -965,11 +986,23 @@ private fun ChatPageContent(
                     drawerVm.collapseInlineSearch()
                 }
             }
+            val openRightBrowserSwipe = if (canSwipeOpenRightBrowser && dockedPanelWidth > 0.dp) {
+                Modifier.openRightBrowserOnDrawerSwipe(
+                    panelWidth = dockedPanelWidth,
+                    sharesOpeningDirectionWithLeftDrawer =
+                        !bigScreen && setting.enableLeftDrawerSwipe && layoutDirection == LayoutDirection.Rtl,
+                ) {
+                    changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+                }
+            } else {
+                Modifier
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .absolutePadding(right = centerRightInset)
                     .clipToBounds()
+                    .then(openRightBrowserSwipe)
                     .then(if (centerObscured) Modifier.clearAndSetSemantics {} else Modifier),
             ) {
                 AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
