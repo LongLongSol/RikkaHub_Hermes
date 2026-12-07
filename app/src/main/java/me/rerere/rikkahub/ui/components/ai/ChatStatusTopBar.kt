@@ -679,8 +679,8 @@ private val SUBAGENT_BADGE_UNKNOWN_BG = Color(0xFF6B7280)
 private val SUBAGENT_ROW_HEIGHT = 42.dp
 private val SUBAGENT_ROW_CORNER_RADIUS = 12.dp
 private val SUBAGENT_BADGE_CORNER_RADIUS = 4.dp
+private val SUBAGENT_BADGE_WIDTH = 64.dp
 private const val SUBAGENT_MODEL_MAX_CHARS = 18
-private const val SUBAGENT_SUMMARY_MAX_CHARS = 20
 private const val SUBAGENT_UNKNOWN_BADGE_MAX_CHARS = 12
 
 private val SHELL_ENV_ASSIGNMENT = Regex("^[A-Za-z_][A-Za-z0-9_]*=.*")
@@ -752,11 +752,10 @@ internal data class SubagentBadgeSpec(
 internal data class ParsedExternalAgentCommand(
     val badge: SubagentBadgeSpec,
     val modelAndEffort: String?,
-    val summary: String?,
 )
 
 private val HERMES_SUBAGENT_BADGE = SubagentBadgeSpec(
-    label = "Hermes",
+    label = "hermes",
     background = SUBAGENT_BADGE_HERMES_BG,
 )
 
@@ -860,7 +859,6 @@ private fun ServerSubagentStripRow(
 ) {
     val info = item.info
     val modelText = remember(info.model) { formatSubagentModelAndEffort(info.model, null) }
-    val summaryText = remember(info.goal) { formatServerSubagentGoalSummary(info.goal) }
     val baseDurationSeconds = info.durationSeconds
         ?.takeIf { it.isFinite() && it >= 0.0 }
         ?.toLong()
@@ -875,7 +873,6 @@ private fun ServerSubagentStripRow(
     SubagentExpandableStrip(
         badge = HERMES_SUBAGENT_BADGE,
         modelAndEffort = modelText,
-        summary = summaryText,
         durationText = formatSubagentDuration(elapsedSeconds),
         expanded = expanded,
         onToggleExpand = onToggleExpand,
@@ -931,7 +928,6 @@ private fun ExternalAgentStripRow(
     SubagentExpandableStrip(
         badge = parsed.badge,
         modelAndEffort = parsed.modelAndEffort,
-        summary = parsed.summary,
         durationText = formatSubagentDuration(elapsedSeconds),
         expanded = expanded,
         onToggleExpand = onToggleExpand,
@@ -1038,7 +1034,6 @@ private fun ExternalAgentStripRow(
 private fun SubagentExpandableStrip(
     badge: SubagentBadgeSpec,
     modelAndEffort: String?,
-    summary: String?,
     durationText: String,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
@@ -1067,19 +1062,23 @@ private fun SubagentExpandableStrip(
                     shape = RoundedCornerShape(SUBAGENT_BADGE_CORNER_RADIUS),
                     color = badge.background,
                     contentColor = badge.contentColor,
+                    modifier = Modifier.width(SUBAGENT_BADGE_WIDTH),
                 ) {
                     Text(
                         text = badge.label,
                         style = MaterialTheme.typography.labelSmall,
+                        textAlign = TextAlign.Center,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
                     )
                 }
-                Row(
+                Box(
                     modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
                     if (!modelAndEffort.isNullOrBlank()) {
                         Text(
@@ -1089,16 +1088,6 @@ private fun SubagentExpandableStrip(
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (!summary.isNullOrBlank()) {
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
@@ -1277,12 +1266,6 @@ internal fun formatSubagentModelAndEffort(
     }
 }
 
-internal fun formatServerSubagentGoalSummary(goal: String): String? {
-    val cleaned = normalizeSingleLine(goal)
-    if (cleaned.isEmpty()) return null
-    return truncateSingleLine(cleaned, SUBAGENT_SUMMARY_MAX_CHARS)
-}
-
 internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentCommand {
     val tokens = unwrapExecutableTokens(tokenizeShellCommand(command))
     val executableToken = tokens.firstOrNull()
@@ -1292,47 +1275,28 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
 
     var model: String? = null
     var effort: String? = null
-    val explicitPrompts = mutableListOf<String>()
-    val positionalArgs = mutableListOf<String>()
-    val fallbackPaths = mutableListOf<String>()
 
     var index = 0
     if (args.size > 1 && args[0].lowercase() in AGENT_CLI_SUBCOMMANDS) {
         index = 1
     }
 
-    var afterDoubleDash = false
     while (index < args.size) {
         val token = args[index]
-        if (token in SHELL_COMMAND_SEPARATORS) break
+        if (token in SHELL_COMMAND_SEPARATORS || token == "--") break
         if (token in SHELL_FD_REDIRECTIONS) {
             index++
             continue
         }
-        if (token in SHELL_OUTPUT_REDIRECTIONS) {
+        if (token in SHELL_OUTPUT_REDIRECTIONS || token == "<") {
             index += 2
             continue
         }
-        if (token.startsWith(">") || token.startsWith("1>") || token.startsWith("2>") || token.startsWith("&>")) {
+        if (token.startsWith(">") || token.startsWith("1>") || token.startsWith("2>") || token.startsWith("&>") || token.startsWith("<")) {
             index++
             continue
         }
-        if (token == "<") {
-            args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(fallbackPaths::add)
-            index += 2
-            continue
-        }
-        if (token.startsWith("<") && token.length > 1) {
-            token.substring(1).takeIf { it.isNotBlank() }?.let(fallbackPaths::add)
-            index++
-            continue
-        }
-        if (!afterDoubleDash && token == "--") {
-            afterDoubleDash = true
-            index++
-            continue
-        }
-        if (!afterDoubleDash && token.startsWith("-")) {
+        if (token.startsWith("-")) {
             when {
                 token == "--model" || token == "-m" -> {
                     val next = args.getOrNull(index + 1)
@@ -1402,34 +1366,10 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
                     index++
                 }
 
-                token == "--prompt" || token == "--task" || token == "--message" -> {
+                token == "--prompt" || token == "--task" || token == "--message" ||
+                    token == "--prompt-file" || token == "--task-file" || token == "-f" || token == "--file" -> {
                     val next = args.getOrNull(index + 1)
-                    if (next != null && !next.startsWith("-")) {
-                        explicitPrompts.add(next)
-                        index += 2
-                    } else {
-                        index++
-                    }
-                }
-
-                token.startsWith("--prompt=") || token.startsWith("--task=") || token.startsWith("--message=") -> {
-                    token.substringAfter('=').takeIf { it.isNotBlank() }?.let(explicitPrompts::add)
-                    index++
-                }
-
-                token == "--prompt-file" || token == "--task-file" || token == "-f" || token == "--file" -> {
-                    val next = args.getOrNull(index + 1)
-                    if (next != null && !next.startsWith("-")) {
-                        fallbackPaths.add(next)
-                        index += 2
-                    } else {
-                        index++
-                    }
-                }
-
-                token.startsWith("--prompt-file=") || token.startsWith("--task-file=") || token.startsWith("--file=") -> {
-                    token.substringAfter('=').takeIf { it.isNotBlank() }?.let(fallbackPaths::add)
-                    index++
+                    index += if (next != null && !next.startsWith("-")) 2 else 1
                 }
 
                 token == "-" -> {
@@ -1448,22 +1388,12 @@ internal fun parseExternalAgentCommand(command: String): ParsedExternalAgentComm
             continue
         }
 
-        val cleaned = normalizeSingleLine(token)
-        if (cleaned.isNotEmpty() && cleaned != "-") {
-            positionalArgs.add(cleaned)
-        }
         index++
     }
-
-    val rawSummary = explicitPrompts.firstNotNullOfOrNull { normalizeSingleLine(it).takeIf(String::isNotEmpty) }
-        ?: positionalArgs.firstOrNull { !isLikelyPathToken(it) }
-        ?: positionalArgs.firstNotNullOfOrNull(::extractFilenameFromToken)
-        ?: fallbackPaths.firstNotNullOfOrNull(::extractFilenameFromToken)
 
     return ParsedExternalAgentCommand(
         badge = badge,
         modelAndEffort = formatSubagentModelAndEffort(model, effort),
-        summary = rawSummary?.let { truncateSingleLine(it, SUBAGENT_SUMMARY_MAX_CHARS) },
     )
 }
 
@@ -1487,9 +1417,9 @@ private fun resolveExternalAgentBadge(executableToken: String?): SubagentBadgeSp
         ?.takeIf { it.isNotBlank() }
         ?: return SubagentBadgeSpec(label = "?", background = SUBAGENT_BADGE_UNKNOWN_BG)
     return when (rawName.lowercase()) {
-        "agy", "antigravity" -> SubagentBadgeSpec(label = "Agy", background = SUBAGENT_BADGE_AGY_BG)
-        "codex" -> SubagentBadgeSpec(label = "CodeX", background = SUBAGENT_BADGE_CODEX_BG)
-        "hermes" -> SubagentBadgeSpec(label = "Hermes", background = SUBAGENT_BADGE_HERMES_BG)
+        "agy", "antigravity" -> SubagentBadgeSpec(label = "agy", background = SUBAGENT_BADGE_AGY_BG)
+        "codex" -> SubagentBadgeSpec(label = "codex", background = SUBAGENT_BADGE_CODEX_BG)
+        "hermes" -> SubagentBadgeSpec(label = "hermes", background = SUBAGENT_BADGE_HERMES_BG)
         else -> SubagentBadgeSpec(
             label = truncateSingleLine(rawName, SUBAGENT_UNKNOWN_BADGE_MAX_CHARS),
             background = SUBAGENT_BADGE_UNKNOWN_BG,
@@ -1615,19 +1545,6 @@ private fun unwrapExecutableTokens(tokens: List<String>): List<String> {
     val remaining = tokens.subList(index, tokens.size)
     val stopAt = remaining.indexOfFirst { it in SHELL_COMMAND_SEPARATORS }
     return if (stopAt >= 0) remaining.subList(0, stopAt) else remaining
-}
-
-private fun isLikelyPathToken(token: String): Boolean {
-    val t = token.trim()
-    if (t.isEmpty() || t.any { it.isWhitespace() }) return false
-    return t.startsWith("/") || t.startsWith("./") || t.startsWith("../") || t.startsWith("~/") || '/' in t
-}
-
-private fun extractFilenameFromToken(token: String): String? {
-    val trimmed = normalizeSingleLine(token).trimEnd('/')
-    if (trimmed.isEmpty()) return null
-    val name = trimmed.substringAfterLast('/')
-    return name.takeIf { it.isNotBlank() }
 }
 
 private fun normalizeSingleLine(raw: String): String = raw
