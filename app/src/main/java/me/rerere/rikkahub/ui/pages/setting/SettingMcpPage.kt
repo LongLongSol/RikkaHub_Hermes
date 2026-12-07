@@ -24,7 +24,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -40,6 +39,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +76,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -134,13 +135,41 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
         val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         val state = rememberPullToRefreshState()
-        val loading = status.values.any { it == McpStatus.Connecting || it is McpStatus.Reconnecting }
+        val enabledConfigs = remember(mcpConfigs) {
+            mcpConfigs.filter { it.commonOptions.enable && it.commonOptions.name.isNotBlank() }
+        }
+        val activeStatuses = enabledConfigs.mapNotNull { status[it.id] }
+        val isConnecting = activeStatuses.any { it == McpStatus.Connecting }
+        val hasSettledServer = activeStatuses.any {
+            it == McpStatus.Connected ||
+                it is McpStatus.Error ||
+                it == McpStatus.NeedsAuthorization ||
+                it == McpStatus.Authorizing
+        }
+        var hasSettledOnce by remember { mutableStateOf(hasSettledServer) }
+        LaunchedEffect(hasSettledServer) {
+            if (hasSettledServer) hasSettledOnce = true
+        }
+        val showOverlay = !hasSettledOnce && !hasSettledServer && isConnecting
+        var manualRefreshing by remember { mutableStateOf(false) }
+
+        LoadingOverlayEffect(
+            source = "setting_mcp",
+            visible = showOverlay,
+            message = stringResource(R.string.loading_mcp_servers),
+        )
+
         val layoutDirection = LocalLayoutDirection.current
         PullToRefreshBox(
-            isRefreshing = loading,
+            isRefreshing = manualRefreshing && !showOverlay,
             onRefresh = {
                 scope.launch {
-                    mcpManager.syncAll()
+                    manualRefreshing = true
+                    try {
+                        mcpManager.syncAll()
+                    } finally {
+                        manualRefreshing = false
+                    }
                 }
             },
             state = state,
@@ -265,21 +294,12 @@ private fun McpServerItem(
         ) {
             when (status) {
                 McpStatus.Idle -> Icon(HugeIcons.MessageBlocked, null)
-                McpStatus.Connecting -> CircularProgressIndicator(
-                    modifier = Modifier.size(
-                        24.dp
-                    )
-                )
-
-                McpStatus.Connected -> Icon(HugeIcons.McpServer, null)
-                is McpStatus.Reconnecting -> CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp)
-                )
-                is McpStatus.Error -> Icon(HugeIcons.AlertCircle, null)
+                McpStatus.Connecting,
+                McpStatus.Connected,
+                is McpStatus.Reconnecting,
+                McpStatus.Authorizing -> Icon(HugeIcons.McpServer, null)
+                is McpStatus.Error,
                 McpStatus.NeedsAuthorization -> Icon(HugeIcons.AlertCircle, null)
-                McpStatus.Authorizing -> CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp)
-                )
             }
 
             Column(

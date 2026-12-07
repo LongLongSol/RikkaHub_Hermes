@@ -2155,4 +2155,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="loading_older_messages">正在加载更早消息…</string>
   <string name="loading_recent_messages">正在加载最近消息…</string>
   <string name="loading_opening_conversation">正在打开对话…</string>
+  <string name="loading_stats">正在加载用量统计…</string>
+  <string name="loading_opening_file">正在打开文件…</string>
+  <string name="loading_testing_search">正在测试搜索服务…</string>
+  <string name="loading_mcp_servers">正在同步 MCP 服务…</string>
+  <string name="loading_web_server_starting">正在启动网页服务…</string>
+  <string name="loading_web_server_stopping">正在停止网页服务…</string>
 </resources>
