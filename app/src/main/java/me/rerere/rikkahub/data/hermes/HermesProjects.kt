@@ -113,6 +113,14 @@ data class HermesProjectSessionsFetchResult(
     val errorMessage: String? = null,
 )
 
+data class HermesProjectCreateResult(
+    val project: HermesProjectGroup? = null,
+    val unsupported: Boolean = false,
+    val errorMessage: String? = null,
+) {
+    val success: Boolean get() = project != null && errorMessage == null
+}
+
 fun HermesProjectsTree.toCache(): HermesProjectsTreeCache = HermesProjectsTreeCache(
     projects = projects.map { project ->
         HermesProjectCacheItem(
@@ -385,6 +393,42 @@ class HermesProjectsStore(
         }
     }
 
+    suspend fun createProject(
+        provider: ProviderSetting.Hermes,
+        name: String,
+        profileName: String? = null,
+    ): HermesProjectCreateResult {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) {
+            return HermesProjectCreateResult(errorMessage = "项目名称不能为空")
+        }
+        return try {
+            val created = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
+                rpc.createProject(name = trimmedName, profile = profileName)
+            }
+            val key = cacheKeyFor(provider, profileName)
+            treeMemoryCache.remove(key)
+            evictProjectSessionsForKey(key)
+            HermesProjectCreateResult(project = created)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HermesRpcException) {
+            if (e.isMethodNotFound()) {
+                Log.i(TAG, "Hermes gateway does not expose projects.create")
+                HermesProjectCreateResult(
+                    unsupported = true,
+                    errorMessage = "当前 Hermes 网关版本暂不支持新建项目",
+                )
+            } else {
+                Log.w(TAG, "Hermes projects.create RPC failed for ${provider.id}", e)
+                HermesProjectCreateResult(errorMessage = formatProjectError(e))
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to create Hermes project for ${provider.id}", e)
+            HermesProjectCreateResult(errorMessage = formatProjectError(e))
+        }
+    }
+
     fun getCachedProjectSessions(
         provider: ProviderSetting.Hermes,
         projectId: String,
@@ -468,6 +512,22 @@ internal class HermesProjectsRpc(
             },
         )
         return parseProjectSessions(result)
+    }
+
+    suspend fun createProject(
+        name: String,
+        profile: String? = null,
+    ): HermesProjectGroup {
+        val trimmedName = name.trim()
+        require(trimmedName.isNotEmpty()) { "项目名称不能为空" }
+        val result = call(
+            method = "projects.create",
+            params = buildJsonObject {
+                put("name", trimmedName)
+                profile?.trim()?.takeIf { it.isNotEmpty() }?.let { put("profile", it) }
+            },
+        )
+        return parseCreatedProject(result, fallbackName = trimmedName)
     }
 
     private suspend fun call(method: String, params: JsonObject): JsonObject = callMutex.withLock {
@@ -683,6 +743,23 @@ internal class HermesProjectsRpc(
                 .mapNotNull(::parseProjectSession)
                 .distinctBy { it.id }
                 .sortedByDescending { maxOf(it.lastActive, it.startedAt) }
+        }
+
+        internal fun parseCreatedProject(
+            result: JsonObject,
+            fallbackName: String,
+        ): HermesProjectGroup {
+            val projectObj = result["project"] as? JsonObject
+                ?: throw IOException("Hermes projects.create 响应缺少 project")
+            val id = projectObj.text("id")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw IOException("Hermes projects.create 响应缺少 project.id")
+            val name = projectObj.text("name")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: projectObj.text("label")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: fallbackName
+            return HermesProjectGroup(
+                id = id,
+                name = name,
+            )
         }
 
         internal fun parseProjectSession(row: JsonObject): HermesProjectSession? {

@@ -68,6 +68,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
+import me.rerere.rikkahub.data.hermes.HermesProjectCreateResult
 import me.rerere.rikkahub.data.hermes.HermesProjectGroup
 import me.rerere.rikkahub.data.hermes.HermesProjectSession
 import me.rerere.rikkahub.data.hermes.HermesProjectsStore
@@ -405,6 +406,41 @@ class ChatDrawerVM(
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
             syncHermesProjectsForAssistant(assistantId, force = force)
+        }
+    }
+
+    suspend fun createHermesProject(name: String): HermesProjectCreateResult {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            return HermesProjectCreateResult(
+                errorMessage = context.getString(R.string.chat_page_hermes_project_name_empty),
+            )
+        }
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getCurrentAssistant()
+        val target = settings.resolveHermesTarget(assistant)
+            ?: return HermesProjectCreateResult(
+                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unavailable),
+            )
+        if (!hermesSessionHub.hasCredentials(target.provider)) {
+            return HermesProjectCreateResult(
+                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unavailable),
+            )
+        }
+        val result = hermesProjectsStore.createProject(
+            provider = target.provider,
+            name = trimmed,
+            profileName = target.profileName,
+        )
+        if (result.success) {
+            syncHermesProjectsForAssistant(assistant.id, force = true)
+        }
+        return if (result.unsupported) {
+            result.copy(
+                errorMessage = context.getString(R.string.chat_page_hermes_project_create_unsupported),
+            )
+        } else {
+            result
         }
     }
 
