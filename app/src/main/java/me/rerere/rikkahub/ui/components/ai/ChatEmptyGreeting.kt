@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import android.annotation.SuppressLint
+import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutLinearInEasing
@@ -17,10 +19,14 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.core.content.res.ResourcesCompat
 import me.rerere.rikkahub.R
 import java.time.LocalTime
 import kotlin.uuid.Uuid
@@ -30,6 +36,26 @@ private const val GREETING_EXIT_DURATION_MS = 220
 private const val GREETING_VERTICAL_BIAS = -0.16f
 private const val GREETING_TEXT_ALPHA = 0.72f
 private val GREETING_EXIT_SLIDE_DP = 16.dp
+private const val GREETING_OPTIONAL_FONT_NAME = "yati"
+
+/**
+ * 优先加载可选字体资源 `res/font/yati.ttf`（对应 `R.font.yati`）；
+ * 后续只需将 `yati.ttf` 放入 `app/src/main/res/font/` 即可生效，无需修改代码。
+ * 资源不存在或加载失败时回退到 [FontFamily.Serif]。
+ */
+@SuppressLint("DiscouragedApi")
+private fun resolveGreetingFontFamily(context: Context): FontFamily = runCatching {
+    val fontResId = context.resources.getIdentifier(
+        GREETING_OPTIONAL_FONT_NAME,
+        "font",
+        context.packageName,
+    )
+    if (fontResId != 0 && ResourcesCompat.getFont(context, fontResId) != null) {
+        FontFamily(Font(resId = fontResId))
+    } else {
+        FontFamily.Serif
+    }
+}.getOrDefault(FontFamily.Serif)
 
 private enum class GreetingPeriod {
     MORNING,
@@ -93,6 +119,10 @@ fun ChatEmptyGreeting(
             hourOfDay = LocalTime.now().hour,
         )
     }
+    val context = LocalContext.current
+    val greetingFontFamily = remember(context) {
+        resolveGreetingFontFamily(context)
+    }
     val exitSlidePx = with(LocalDensity.current) { GREETING_EXIT_SLIDE_DP.roundToPx() }
 
     Box(
@@ -125,6 +155,7 @@ fun ChatEmptyGreeting(
                 Text(
                     text = stringResource(greetingRes),
                     style = MaterialTheme.typography.titleLarge,
+                    fontFamily = greetingFontFamily,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = GREETING_TEXT_ALPHA),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 32.dp),
