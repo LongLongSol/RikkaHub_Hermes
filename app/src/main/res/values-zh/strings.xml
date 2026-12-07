@@ -2061,4 +2061,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_hermes_project_view_all">查看全部 %1$d 个会话</string>
   <string name="chat_page_hermes_project_open_failed">无法打开该项目会话。</string>
   <string name="chat_page_hermes_projects_write_unsupported">项目分组以 Hermes 网关为准，客户端暂不支持修改。</string>
+  <string name="chat_page_hermes_projects_load_failed">无法同步 Hermes 项目列表</string>
+  <string name="chat_page_hermes_project_empty">该项目暂无对话</string>
+  <string name="chat_page_conversations_loading">正在加载对话…</string>
 </resources>
