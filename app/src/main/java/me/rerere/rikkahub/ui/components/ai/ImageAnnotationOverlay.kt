@@ -41,6 +41,7 @@ internal val AnnotationPinSize = 28.dp
 internal fun ImageAnnotationOverlay(
     imageSize: Size,
     annotations: List<ImageAnnotation>,
+    draftPosition: Offset?,
     draggedIndex: Int?,
     draggedPosition: Offset?,
     onPlace: ((Offset) -> Unit)?,
@@ -137,6 +138,30 @@ internal fun ImageAnnotationOverlay(
                 ) {
                     Text(
                         text = (index + 1).toString(),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+            }
+            // Pin for the annotation being typed: no stored text yet, so it is
+            // drawn from a raw normalized position instead of an ImageAnnotation.
+            draftPosition?.let { draft ->
+                Box(
+                    modifier = Modifier
+                        .absoluteOffset {
+                            IntOffset(
+                                (origin.x + draft.x * width - pinRadius).roundToInt(),
+                                (origin.y + draft.y * height - pinRadius).roundToInt(),
+                            )
+                        }
+                        .size(AnnotationPinSize)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = (annotations.size + 1).toString(),
                         color = MaterialTheme.colorScheme.onPrimary,
                         style = MaterialTheme.typography.labelSmall,
                         maxLines = 1,

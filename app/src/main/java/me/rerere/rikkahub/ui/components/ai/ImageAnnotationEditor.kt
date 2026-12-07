@@ -159,16 +159,12 @@ internal fun ImageAnnotationEditor(
             val pageNotes = notes(page)
             val edit = activeEdit?.takeIf { it.page == page }
             val draft = edit?.takeIf { it.index == pageNotes.size }
-            val pins = if (draft == null) pageNotes else pageNotes + ImageAnnotation(
-                x = draft.position.x,
-                y = draft.position.y,
-                text = "",
-            )
             val drag = dragging?.takeIf { it.page == page }
             val editable = currentPage && canDraw && !preparingDrawing
             ImageAnnotationOverlay(
                 imageSize = imageSize,
-                annotations = pins,
+                annotations = pageNotes,
+                draftPosition = draft?.position,
                 draggedIndex = drag?.index,
                 draggedPosition = drag?.position,
                 onPlace = if (editable && annotating && activeEdit == null) { position ->
