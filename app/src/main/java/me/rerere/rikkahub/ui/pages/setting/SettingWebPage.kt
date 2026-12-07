@@ -54,7 +54,9 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonCardGroupPlaceholder
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionLocalNetwork
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionNotification
@@ -126,18 +128,6 @@ fun SettingWebPage() {
         toaster.show(copiedText)
     }
 
-    LoadingOverlayEffect(
-        source = "setting_web",
-        visible = serverState.isLoading && !serverState.isRunning,
-        message = stringResource(
-            if (settings.webServerEnabled) {
-                R.string.loading_web_server_starting
-            } else {
-                R.string.loading_web_server_stopping
-            },
-        ),
-    )
-
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
@@ -193,11 +183,25 @@ fun SettingWebPage() {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        LazyColumn(
+        RegionLoading(
+            visible = serverState.isLoading && !serverState.isRunning,
+            region = LoadingCoordinator.REGION_SETTING_WEB,
+            source = "setting_web",
+            containerColor = CustomColors.topBarColors.containerColor,
+            skeleton = {
+                SkeletonCardGroupPlaceholder(
+                    rows = 4,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = innerPadding + PaddingValues(16.dp),
+                )
+            },
             modifier = Modifier.fillMaxSize(),
-            contentPadding = innerPadding + PaddingValues(8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = innerPadding + PaddingValues(8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
             item {
                 CardGroup(
                     modifier = Modifier
@@ -374,6 +378,7 @@ fun SettingWebPage() {
                     }
                 }
             }
+        }
         }
     }
 }

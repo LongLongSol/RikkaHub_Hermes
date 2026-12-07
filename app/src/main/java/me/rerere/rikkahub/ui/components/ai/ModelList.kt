@@ -109,8 +109,10 @@ import me.rerere.rikkahub.data.model.withHermesSelection
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.RegionLoadingEffect
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
@@ -1435,18 +1437,21 @@ fun HermesModelPickerSheet(
         }
     }
 
-    GlobalLoadingOverlay(priority = 10)
-    LoadingOverlayEffect(
+    val optionsLoading = loadState.loading && (loadState.options == null || refreshCount > 0)
+    RegionLoadingEffect(
+        region = LoadingCoordinator.REGION_MODEL_PANEL,
         source = "hermes_model_options",
-        visible = loadState.loading && (loadState.options == null || refreshCount > 0),
+        visible = optionsLoading,
         message = stringResource(R.string.loading_models),
     )
-    LoadingOverlayEffect(
+    RegionLoadingEffect(
+        region = LoadingCoordinator.REGION_MODEL_PANEL,
         source = "hermes_model_apply",
         visible = applyingModel,
         message = stringResource(R.string.loading_switching_model),
     )
-    LoadingOverlayEffect(
+    RegionLoadingEffect(
+        region = LoadingCoordinator.REGION_MODEL_PANEL,
         source = "hermes_effort_apply",
         visible = applyingEffort,
         message = stringResource(R.string.loading_switching_reasoning),
@@ -1716,103 +1721,120 @@ fun HermesModelPickerSheet(
             }
         }
 
-        if (loadState.options != null && enabledProviders.isEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-            ) {
-                Text(
-                    text = stringResource(R.string.hermes_model_picker_none_selected),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        RegionLoading(
+            visible = optionsLoading || applyingModel || applyingEffort,
+            region = LoadingCoordinator.REGION_MODEL_PANEL,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            skeleton = {
+                SkeletonListPlaceholder(
+                    items = 6,
+                    itemHeight = 62.dp,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                    verticalSpacing = 8.dp,
+                    itemContainerColor = MaterialTheme.colorScheme.surface,
                 )
-                Button(
-                    onClick = {
-                        onDismiss()
-                        navController.navigate(
-                            Screen.SettingProviderDetail(hermesTarget.provider.id.toString()),
-                        )
-                    },
+            },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (loadState.options != null && enabledProviders.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                 ) {
-                    Text(stringResource(R.string.hermes_model_go_provider_settings))
-                }
-            }
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-            ) {
-                if (favoriteEntries.isNotEmpty()) {
-                    stickyHeader(key = "hermes-fav-header") {
-                        Text(
-                            text = stringResource(R.string.model_list_favorite),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-
-                    items(
-                        items = favoriteEntries,
-                        key = { (row, modelId) -> "hermes-fav:${row.slug}:$modelId" },
-                    ) { (row, modelId) ->
-                        HermesModelOptionCard(
-                            row = row,
-                            modelId = modelId,
-                            selected = row.matchesProvider(activeProvider) && modelId == activeModel,
-                            favorited = true,
-                            enabled = !applyingModel,
-                            onSelect = { applyModel(row.slug, modelId) },
-                            onToggleFavorite = { toggleFavorite(row, modelId) },
-                        )
+                    Text(
+                        text = stringResource(R.string.hermes_model_picker_none_selected),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            navController.navigate(
+                                Screen.SettingProviderDetail(hermesTarget.provider.id.toString()),
+                            )
+                        },
+                    ) {
+                        Text(stringResource(R.string.hermes_model_go_provider_settings))
                     }
                 }
-
-                filteredProviders.forEach { (row, models) ->
-                    stickyHeader(key = "hermes-header:${row.slug}") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (favoriteEntries.isNotEmpty()) {
+                        stickyHeader(key = "hermes-fav-header") {
                             Text(
-                                text = row.name,
+                                text = stringResource(R.string.model_list_favorite),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
                             )
-                            Text(
-                                text = row.slug,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        }
+
+                        items(
+                            items = favoriteEntries,
+                            key = { (row, modelId) -> "hermes-fav:${row.slug}:$modelId" },
+                        ) { (row, modelId) ->
+                            HermesModelOptionCard(
+                                row = row,
+                                modelId = modelId,
+                                selected = row.matchesProvider(activeProvider) && modelId == activeModel,
+                                favorited = true,
+                                enabled = !applyingModel,
+                                onSelect = { applyModel(row.slug, modelId) },
+                                onToggleFavorite = { toggleFavorite(row, modelId) },
                             )
                         }
                     }
 
-                    items(
-                        items = models,
-                        key = { modelId -> "hermes-item:${row.slug}:$modelId" },
-                    ) { modelId ->
-                        HermesModelOptionCard(
-                            row = row,
-                            modelId = modelId,
-                            selected = row.matchesProvider(activeProvider) && modelId == activeModel,
-                            favorited = isHermesModelFavorited(favoriteKeys, row, modelId),
-                            enabled = !applyingModel,
-                            onSelect = { applyModel(row.slug, modelId) },
-                            onToggleFavorite = { toggleFavorite(row, modelId) },
-                        )
+                    filteredProviders.forEach { (row, models) ->
+                        stickyHeader(key = "hermes-header:${row.slug}") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = row.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = row.slug,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        items(
+                            items = models,
+                            key = { modelId -> "hermes-item:${row.slug}:$modelId" },
+                        ) { modelId ->
+                            HermesModelOptionCard(
+                                row = row,
+                                modelId = modelId,
+                                selected = row.matchesProvider(activeProvider) && modelId == activeModel,
+                                favorited = isHermesModelFavorited(favoriteKeys, row, modelId),
+                                enabled = !applyingModel,
+                                onSelect = { applyModel(row.slug, modelId) },
+                                onToggleFavorite = { toggleFavorite(row, modelId) },
+                            )
+                        }
                     }
                 }
             }

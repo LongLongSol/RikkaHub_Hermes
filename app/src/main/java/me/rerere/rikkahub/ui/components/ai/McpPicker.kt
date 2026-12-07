@@ -50,8 +50,9 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.ui.components.ToggleSurface
@@ -119,12 +120,6 @@ fun McpPickerButton(
             onDismissRequest = { showMcpPicker = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
         ) {
-            GlobalLoadingOverlay(priority = 10)
-            LoadingOverlayEffect(
-                source = "mcp_picker_sheet",
-                visible = loading,
-                message = stringResource(id = R.string.mcp_picker_syncing),
-            )
             Column(
                 modifier = Modifier.Companion
                     .fillMaxWidth()
@@ -139,16 +134,33 @@ fun McpPickerButton(
                         fontWeight = FontWeight.Bold
                     )
                 )
-                McpPicker(
-                    assistant = assistant,
-                    servers = servers,
-                    onUpdateAssistant = {
-                        onUpdateAssistant(it)
+                RegionLoading(
+                    visible = loading,
+                    region = LoadingCoordinator.REGION_MCP_LIST,
+                    source = "mcp_picker_sheet",
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    skeleton = {
+                        SkeletonListPlaceholder(
+                            items = 4,
+                            itemHeight = 64.dp,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(0.dp),
+                            verticalSpacing = ListItemDefaults.SegmentedGap,
+                        )
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                )
+                        .weight(1f),
+                ) {
+                    McpPicker(
+                        assistant = assistant,
+                        servers = servers,
+                        onUpdateAssistant = {
+                            onUpdateAssistant(it)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }
@@ -205,13 +217,6 @@ internal fun McpPickerPage(
     val status by mcpManager.syncingStatus.collectAsStateWithLifecycle()
     val loading = status.values.any { it == McpStatus.Connecting }
 
-    GlobalLoadingOverlay(priority = 10)
-    LoadingOverlayEffect(
-        source = "mcp_picker_page",
-        visible = loading,
-        message = stringResource(id = R.string.mcp_picker_syncing),
-    )
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -226,15 +231,32 @@ internal fun McpPickerPage(
                 }
             },
         )
-        McpPicker(
-            assistant = assistant,
-            servers = servers,
-            onUpdateAssistant = onUpdateAssistant,
+        RegionLoading(
+            visible = loading,
+            region = LoadingCoordinator.REGION_MCP_LIST,
+            source = "mcp_picker_page",
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            skeleton = {
+                SkeletonListPlaceholder(
+                    items = 4,
+                    itemHeight = 64.dp,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                    verticalSpacing = ListItemDefaults.SegmentedGap,
+                )
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            contentPadding = PaddingValues(bottom = 16.dp),
-        )
+        ) {
+            McpPicker(
+                assistant = assistant,
+                servers = servers,
+                onUpdateAssistant = onUpdateAssistant,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 16.dp),
+            )
+        }
     }
 }
 

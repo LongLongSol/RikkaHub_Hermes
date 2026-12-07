@@ -64,7 +64,9 @@ import me.rerere.rikkahub.data.db.dao.SourceUsage
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
+import me.rerere.rikkahub.ui.components.ui.SkeletonStatsPlaceholder
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -89,12 +91,6 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    LoadingOverlayEffect(
-        source = "stats_page",
-        visible = stats.isLoading,
-        message = stringResource(R.string.loading_stats),
-    )
-
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
@@ -107,64 +103,72 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
         },
         containerColor = CustomColors.topBarColors.containerColor,
     ) { padding ->
-        if (stats.isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = padding + PaddingValues(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item {
-                    HeatmapCard(
-                        requestsPerDay = stats.requestsPerDay,
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                    )
-                }
-                item {
-                    StatsGrid(
-                        stats = stats,
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                    )
-                }
-                item {
-                    UsageHeader(
-                        range = range,
-                        onRangeChange = vm::setRange,
-                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 16.dp),
-                    )
-                }
-                usage?.let { usage ->
-                    if (usage.totals.promptTokens + usage.totals.completionTokens == 0L) {
-                        item {
-                            EmptyUsageCard(modifier = Modifier.padding(horizontal = 8.dp))
-                        }
-                    } else {
-                        item {
-                            UsageTotalsGrid(usage = usage, modifier = Modifier.padding(horizontal = 8.dp))
-                        }
-                        item {
-                            UsageTrendCard(usage = usage, modifier = Modifier.padding(horizontal = 8.dp))
-                        }
-                        item {
-                            RankingCard(
-                                title = stringResource(R.string.stats_page_by_model),
-                                items = usage.models.map { model ->
-                                    (model.name ?: stringResource(R.string.stats_page_unknown_model)) to model.totalTokens
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp),
-                            )
-                        }
-                        item {
-                            RankingCard(
-                                title = stringResource(R.string.stats_page_by_source),
-                                items = usage.sources.map { source -> sourceLabel(source) to source.totalTokens },
-                                modifier = Modifier.padding(horizontal = 8.dp),
-                            )
+        RegionLoading(
+            visible = stats.isLoading,
+            region = LoadingCoordinator.REGION_STATS_PAGE,
+            source = "stats_page",
+            containerColor = CustomColors.topBarColors.containerColor,
+            skeleton = {
+                SkeletonStatsPlaceholder(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = padding + PaddingValues(16.dp),
+                )
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (!stats.isLoading) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = padding + PaddingValues(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item {
+                        HeatmapCard(
+                            requestsPerDay = stats.requestsPerDay,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+                    }
+                    item {
+                        StatsGrid(
+                            stats = stats,
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+                    }
+                    item {
+                        UsageHeader(
+                            range = range,
+                            onRangeChange = vm::setRange,
+                            modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 16.dp),
+                        )
+                    }
+                    usage?.let { usage ->
+                        if (usage.totals.promptTokens + usage.totals.completionTokens == 0L) {
+                            item {
+                                EmptyUsageCard(modifier = Modifier.padding(horizontal = 8.dp))
+                            }
+                        } else {
+                            item {
+                                UsageTotalsGrid(usage = usage, modifier = Modifier.padding(horizontal = 8.dp))
+                            }
+                            item {
+                                UsageTrendCard(usage = usage, modifier = Modifier.padding(horizontal = 8.dp))
+                            }
+                            item {
+                                RankingCard(
+                                    title = stringResource(R.string.stats_page_by_model),
+                                    items = usage.models.map { model ->
+                                        (model.name ?: stringResource(R.string.stats_page_unknown_model)) to model.totalTokens
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                )
+                            }
+                            item {
+                                RankingCard(
+                                    title = stringResource(R.string.stats_page_by_source),
+                                    items = usage.sources.map { source -> sourceLabel(source) to source.totalTokens },
+                                    modifier = Modifier.padding(horizontal = 8.dp),
+                                )
+                            }
                         }
                     }
                 }

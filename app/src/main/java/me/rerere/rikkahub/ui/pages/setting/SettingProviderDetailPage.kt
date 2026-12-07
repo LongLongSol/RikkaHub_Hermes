@@ -136,14 +136,15 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.ConnectedMultiChoiceButtons
-import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
+import me.rerere.rikkahub.ui.components.ui.RegionLoading
 import me.rerere.rikkahub.ui.components.ui.ShareSheet
 import me.rerere.rikkahub.ui.components.ui.SiliconFlowPowerByIcon
+import me.rerere.rikkahub.ui.components.ui.SkeletonListPlaceholder
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.components.ui.cardGroupItemShape
@@ -573,11 +574,7 @@ private fun HermesProviderModelPage(
         }
     }
 
-    LoadingOverlayEffect(
-        source = "setting_provider_hermes_models",
-        visible = catalog.loading && (catalog.result == null || refreshCount > 0),
-        message = stringResource(R.string.loading_models),
-    )
+    val showCatalogSkeleton = catalog.loading && (catalog.result == null || refreshCount > 0)
 
     val enabledModels = remember(settings, provider.id) {
         settings.hermesEnabledModelsForProvider(provider.id)
@@ -732,22 +729,38 @@ private fun HermesProviderModelPage(
             }
         }
 
-        if (!catalog.loading && catalog.error == null && filteredRows.isEmpty()) {
-            ExtensionEmptyState(
-                message = stringResource(R.string.setting_provider_page_no_models),
-                description = stringResource(R.string.hermes_model_server_empty_hint),
-                icon = HugeIcons.Package01,
-            )
-        } else {
-            val currentServerModel = catalog.result?.model.orEmpty()
-            val currentServerProvider = catalog.result?.provider.orEmpty()
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+        RegionLoading(
+            visible = showCatalogSkeleton,
+            region = LoadingCoordinator.REGION_SETTING_PROVIDER,
+            source = "setting_provider_hermes_models",
+            containerColor = CustomColors.topBarColors.containerColor,
+            skeleton = {
+                SkeletonListPlaceholder(
+                    items = 6,
+                    itemHeight = 64.dp,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 32.dp),
+                    verticalSpacing = 8.dp,
+                )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            if (!catalog.loading && catalog.error == null && filteredRows.isEmpty()) {
+                ExtensionEmptyState(
+                    message = stringResource(R.string.setting_provider_page_no_models),
+                    description = stringResource(R.string.hermes_model_server_empty_hint),
+                    icon = HugeIcons.Package01,
+                )
+            } else {
+                val currentServerModel = catalog.result?.model.orEmpty()
+                val currentServerProvider = catalog.result?.provider.orEmpty()
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, top = 4.dp, end = 16.dp, bottom = 32.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 filteredRows.forEach { (row, models) ->
                     val rowKeys = models.map { hermesModelKey(row.slug, it) }
                     val rowCheckedCount = rowKeys.count { it in effectiveEnabled }
@@ -871,6 +884,7 @@ private fun HermesProviderModelPage(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1386,12 +1400,6 @@ private fun ModelPicker(
             onDismissRequest = { showModal = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
         ) {
-            GlobalLoadingOverlay(priority = 10)
-            LoadingOverlayEffect(
-                source = "setting_provider_remote_models",
-                visible = remoteModels.loading,
-                message = stringResource(R.string.loading_models),
-            )
             var filterText by remember { mutableStateOf("") }
             val filteredModels = remoteModels.models.filterByKeywords(filterText)
             Column(
@@ -1464,13 +1472,29 @@ private fun ModelPicker(
                     }
                 }
 
-                LazyColumn(
+                RegionLoading(
+                    visible = remoteModels.loading,
+                    region = LoadingCoordinator.REGION_SETTING_PROVIDER_REMOTE_MODELS,
+                    source = "setting_provider_remote_models",
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    skeleton = {
+                        SkeletonListPlaceholder(
+                            items = 7,
+                            itemHeight = 60.dp,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(8.dp),
+                            verticalSpacing = ListItemDefaults.SegmentedGap,
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
-                    contentPadding = PaddingValues(8.dp),
                 ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                        contentPadding = PaddingValues(8.dp),
+                    ) {
                     itemsIndexed(filteredModels) { index, it ->
                         Surface(
                             shape = cardGroupItemShape(index, filteredModels.size),
@@ -1537,6 +1561,7 @@ private fun ModelPicker(
                             }
                         }
                     }
+                }
                 }
                 OutlinedTextField(
                     value = filterText,

@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -76,7 +77,7 @@ import me.rerere.rikkahub.data.model.withConversation
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
-import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
+import me.rerere.rikkahub.ui.components.ui.SkeletonChatMessagesPlaceholder
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.utils.plus
@@ -84,6 +85,7 @@ import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
 private const val HermesOlderHeaderKey = "HermesOlderHistoryHeader"
+private const val HermesInitialSkeletonKey = "HermesInitialMessageSkeleton"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
@@ -325,16 +327,11 @@ private fun ChatListNormal(
         hadOlderHeaderBeforePrepend = showOlderHistoryHeader
     }
 
-    LoadingOverlayEffect(
-        source = "hermes_history_older",
-        visible = isHermes && hermesHistoryState.isLoadingOlder,
-        message = stringResource(R.string.loading_older_messages),
-    )
-    LoadingOverlayEffect(
-        source = "hermes_history_initial",
-        visible = isHermes && hermesHistoryState.initialLoading && conversation.messageNodes.isEmpty(),
-        message = stringResource(R.string.loading_recent_messages),
-    )
+    val showInitialMessageSkeleton = isHermes && hermesHistoryState.initialLoading && conversation.messageNodes.isEmpty()
+    val showTopRefreshBar = isHermes && (
+        (hermesHistoryState.initialLoading && conversation.messageNodes.isNotEmpty()) ||
+            hermesHistoryState.isLoadingOlder
+        )
 
     Box(
         modifier = Modifier
@@ -442,6 +439,15 @@ private fun ChatListNormal(
                 }
             }
 
+            if (showInitialMessageSkeleton) {
+                item(key = HermesInitialSkeletonKey) {
+                    SkeletonChatMessagesPlaceholder(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                    )
+                }
+            }
+
             itemsIndexed(
                 items = conversation.messageNodes,
                 key = { index, item -> item.id },
@@ -540,7 +546,7 @@ private fun ChatListNormal(
             }
 
             // 还没有消息时没有地方放加载行，单独占一项
-            if (loading && conversation.messageNodes.isEmpty()) {
+            if (loading && conversation.messageNodes.isEmpty() && !showInitialMessageSkeleton) {
                 item(LoadingIndicatorKey) {
                     ChatLoadingIndicator(processingStatus = processingStatus)
                 }
@@ -562,6 +568,17 @@ private fun ChatListNormal(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            if (showTopRefreshBar) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .align(Alignment.TopCenter),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
+                    trackColor = Color.Transparent,
+                )
+            }
+
             // 错误消息卡片
             ErrorCardsDisplay(
                 errors = errors,
