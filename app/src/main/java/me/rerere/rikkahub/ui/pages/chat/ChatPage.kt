@@ -28,6 +28,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -73,6 +74,8 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -88,10 +91,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -186,6 +193,7 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 private const val SideQuestionTabLimitMessage = "最多同时打开 ${MaxSideQuestionTabs} 个侧问标签，请先关闭一个"
@@ -235,6 +243,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val windowAdaptiveInfo = currentWindowDpSize()
+    val isBigScreen =
+        windowAdaptiveInfo.width > windowAdaptiveInfo.height && windowAdaptiveInfo.width >= 1100.dp
+    val useCenterSearch = isBigScreen || LocalConfiguration.current.smallestScreenWidthDp >= 600
 
     // Handle back press when drawer is open
     BackHandler(enabled = drawerState.isOpen) {
@@ -246,16 +258,16 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     // Clear input focus so popup transitions cannot reopen the keyboard; refresh Hermes drawer sessions on open.
     LaunchedEffect(drawerState.isOpen) {
         if (drawerState.isOpen) {
-            if (drawerVm.inlineSearchState.value.expanded) drawerVm.collapseInlineSearch()
+            if (useCenterSearch && drawerVm.inlineSearchState.value.expanded) drawerVm.collapseInlineSearch()
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
             drawerVm.refreshHermes()
         }
     }
 
-    val windowAdaptiveInfo = currentWindowDpSize()
-    val isBigScreen =
-        windowAdaptiveInfo.width > windowAdaptiveInfo.height && windowAdaptiveInfo.width >= 1100.dp
+    val searchAnchors = remember { ChatSearchAnchors() }
+    val searchState = drawerVm.inlineSearchState.collectAsStateWithLifecycle()
+    val searchExpanded by remember(searchState) { derivedStateOf { searchState.value.expanded } }
 
     var rightBrowserPresentation by rememberSaveable {
         mutableStateOf(
@@ -265,6 +277,28 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     var rightBrowserWidthFraction by rememberSaveable { mutableStateOf<Float?>(null) }
     var leftDrawerWidthDp by rememberSaveable { mutableStateOf(LeftDrawerDefaultWidth.value) }
     var leftDrawerVisible by rememberSaveable { mutableStateOf(true) }
+
+    val searchAvailable = rightBrowserPresentation != RightBrowserPresentation.FULLSCREEN &&
+        (isBigScreen || rightBrowserPresentation == RightBrowserPresentation.CLOSED)
+    fun openSearch() {
+        if (!searchAvailable || (!useCenterSearch && !drawerState.isOpen)) return
+        focusManager.clearFocus(force = true)
+        softwareKeyboardController?.hide()
+        if (useCenterSearch && (drawerState.isOpen || drawerState.targetValue == DrawerValue.Open)) {
+            scope.launch {
+                drawerState.close()
+                drawerVm.expandInlineSearch()
+            }
+        } else {
+            drawerVm.expandInlineSearch()
+        }
+    }
+
+    LaunchedEffect(drawerState.targetValue, useCenterSearch) {
+        if (!useCenterSearch && drawerState.targetValue == DrawerValue.Closed && drawerVm.inlineSearchState.value.expanded) {
+            drawerVm.collapseInlineSearch()
+        }
+    }
 
     // 进入大屏（永久抽屉）模式时重置抽屉状态为关闭，
     // 避免从横屏旋转回竖屏后，模态抽屉残留为打开状态且无法关闭（#1304）
@@ -326,13 +360,32 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
     }
 
+    val searchHost = Modifier
+        .fillMaxSize()
+        .onGloballyPositioned { searchAnchors.overlayOrigin = it.positionInRoot() }
+    val searchOverlay: @Composable BoxScope.() -> Unit = {
+        // Keep the center overlay measured while the modal drawer closes on compact tablets.
+        if (searchAvailable && (useCenterSearch || drawerState.isOpen)) {
+            ChatSearchOverlay(
+                anchors = searchAnchors,
+                searchState = searchState,
+                useCenterSearch = useCenterSearch,
+                drawerVm = drawerVm,
+                onOpenResult = { conversationId, nodeId ->
+                    if (!useCenterSearch) scope.launch { drawerState.close() }
+                    navigateToChatPage(navController, chatId = conversationId, nodeId = nodeId)
+                },
+            )
+        }
+    }
+
     when {
         isBigScreen -> {
             val density = LocalDensity.current
             val leftDrawerWidth = leftDrawerWidthDp.dp.coerceIn(LeftDrawerMinWidth, LeftDrawerMaxWidth)
             val leftResizeLabel = stringResource(R.string.left_drawer_resize_panel)
 
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = searchHost) {
                 PermanentNavigationDrawer(
                     drawerContent = {
                         if (leftDrawerVisible) {
@@ -343,6 +396,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                                 settings = setting,
                                 drawerWidth = leftDrawerWidth,
                                 permanent = true,
+                                onOpenSearch = ::openSearch,
                                 onEditTitle = { target ->
                                     titleEditState.open(
                                         TitleEditTarget(
@@ -371,6 +425,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         currentChatModel = currentChatModel,
                         bigScreen = true,
                         drawerVm = drawerVm,
+                        searchAnchors = searchAnchors,
+                        showCenterSearch = useCenterSearch,
+                        searchActive = searchExpanded,
+                        onOpenSearch = ::openSearch,
                         onToggleLeftDrawer = { leftDrawerVisible = !leftDrawerVisible },
                         rightBrowserPresentation = rightBrowserPresentation,
                         onRightBrowserPresentationChange = { rightBrowserPresentation = it },
@@ -423,62 +481,70 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         }
                     }
                 }
+                searchOverlay()
             }
         }
 
         else -> {
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                // An open drawer still uses Material's drag and scrim to dismiss.
-                gesturesEnabled = (setting.enableLeftDrawerSwipe || drawerState.isOpen) &&
-                    rightBrowserPresentation == RightBrowserPresentation.CLOSED,
-                drawerContent = {
-                    ChatDrawerContent(
-                        navController = navController,
-                        current = conversation,
-                        vm = vm,
-                        settings = setting,
-                        onCloseDrawer = { scope.launch { drawerState.close() } },
-                        onEditTitle = { target ->
-                            titleEditState.open(
-                                TitleEditTarget(
-                                    conversationId = target.id,
-                                    title = target.title,
+            Box(modifier = searchHost) {
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    // An open drawer still uses Material's drag and scrim to dismiss.
+                    gesturesEnabled = (setting.enableLeftDrawerSwipe || drawerState.isOpen) &&
+                        rightBrowserPresentation == RightBrowserPresentation.CLOSED,
+                    drawerContent = {
+                        ChatDrawerContent(
+                            navController = navController,
+                            current = conversation,
+                            vm = vm,
+                            settings = setting,
+                            avatarAnchor = Modifier.reportRootBounds { searchAnchors.avatar = it },
+                            searchActive = !useCenterSearch && searchExpanded,
+                            onOpenSearch = ::openSearch,
+                            onCloseDrawer = { scope.launch { drawerState.close() } },
+                            onEditTitle = { target ->
+                                titleEditState.open(
+                                    TitleEditTarget(
+                                        conversationId = target.id,
+                                        title = target.title,
+                                    )
                                 )
-                            )
-                        },
-                        onExport = { target -> exportConversation(target) },
+                            },
+                            onExport = { target -> exportConversation(target) },
+                        )
+                    }
+                ) {
+                    ChatPageContent(
+                        onStartVoiceMode = startVoiceMode,
+                        inputState = inputState,
+                        loadingJob = loadingJob,
+                        processingStatus = processingStatus,
+                        setting = setting,
+                        conversation = conversation,
+                        drawerState = drawerState,
+                        navController = navController,
+                        vm = vm,
+                        chatListState = chatListState,
+                        assistant = assistant,
+                        currentChatModel = currentChatModel,
+                        bigScreen = false,
+                        drawerVm = drawerVm,
+                        searchAnchors = searchAnchors,
+                        showCenterSearch = useCenterSearch,
+                        searchActive = searchExpanded,
+                        onOpenSearch = ::openSearch,
+                        onToggleLeftDrawer = { scope.launch { drawerState.open() } },
+                        rightBrowserPresentation = rightBrowserPresentation,
+                        onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                        rightBrowserWidthFraction = rightBrowserWidthFraction,
+                        onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
+                        errors = errors,
+                        sideQuestionRoute = sideQuestionRoute,
+                        onDismissError = { vm.dismissError(it) },
+                        onClearAllErrors = { vm.clearAllErrors() },
                     )
                 }
-            ) {
-                ChatPageContent(
-                    onStartVoiceMode = startVoiceMode,
-                    inputState = inputState,
-                    loadingJob = loadingJob,
-                    processingStatus = processingStatus,
-                    setting = setting,
-                    conversation = conversation,
-                    drawerState = drawerState,
-                    navController = navController,
-                    vm = vm,
-                    chatListState = chatListState,
-                    assistant = assistant,
-                    currentChatModel = currentChatModel,
-                    bigScreen = false,
-                    drawerVm = drawerVm,
-                    onToggleLeftDrawer = { scope.launch { drawerState.open() } },
-                    rightBrowserPresentation = rightBrowserPresentation,
-                    onRightBrowserPresentationChange = { rightBrowserPresentation = it },
-                    rightBrowserWidthFraction = rightBrowserWidthFraction,
-                    onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
-                    errors = errors,
-                    sideQuestionRoute = sideQuestionRoute,
-                    onDismissError = { vm.dismissError(it) },
-                    onClearAllErrors = { vm.clearAllErrors() },
-                )
-            }
-            BackHandler(drawerState.isOpen) {
-                scope.launch { drawerState.close() }
+                searchOverlay()
             }
         }
     }
@@ -531,6 +597,89 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 private val ChatTopBarHeight = 64.dp
 private val ChatTopBarHorizontalPadding = 8.dp
 private val ChatTopBarMinWidth = ChatTopBarButtonSize * 3 + ChatTopBarHorizontalPadding * 2
+
+private class ChatSearchAnchors {
+    var overlayOrigin by mutableStateOf<Offset?>(null)
+    var avatar by mutableStateOf<Rect?>(null)
+    var hamburger by mutableStateOf<Rect?>(null)
+    var tray by mutableStateOf<Rect?>(null)
+}
+
+private fun Modifier.reportRootBounds(onBounds: (Rect) -> Unit): Modifier = onGloballyPositioned { coordinates ->
+    // The modal drawer scrim and sheet may cover an icon without moving its layout bounds.
+    val position = coordinates.positionInRoot()
+    onBounds(Rect(position.x, position.y, position.x + coordinates.size.width, position.y + coordinates.size.height))
+}
+
+@Composable
+private fun BoxScope.ChatSearchOverlay(
+    anchors: ChatSearchAnchors,
+    searchState: State<InlineSearchState>,
+    useCenterSearch: Boolean,
+    drawerVm: ChatDrawerVM,
+    onOpenResult: (Uuid, Uuid?) -> Unit,
+) {
+    val state by searchState
+    val origin = anchors.overlayOrigin ?: return
+    val leading = (if (useCenterSearch) anchors.hamburger else anchors.avatar) ?: return
+    val tray = anchors.tray ?: return
+    val leadingOnLeft = leading.center.x < tray.center.x
+    val leftEdge = if (leadingOnLeft) leading.right else tray.right
+    val rightEdge = if (leadingOnLeft) tray.left else leading.left
+    val left = (leftEdge - origin.x).roundToInt()
+    val right = (rightEdge - origin.x).roundToInt()
+    if (right <= left) return
+
+    val density = LocalDensity.current
+    val buttonSize = with(density) { ChatTopBarButtonSize.roundToPx() }
+    val top = (tray.center.y - origin.y - buttonSize / 2f).roundToInt()
+    var closeIconProgress by remember { mutableStateOf(0f) }
+
+    Box(
+        modifier = Modifier
+            .align(AbsoluteAlignment.TopLeft)
+            .absoluteOffset { IntOffset(left, top) }
+            .width(with(density) { (right - left).toDp() }),
+    ) {
+        ChatSearchInline(
+            state = state,
+            bigScreen = useCenterSearch,
+            onCollapse = drawerVm::collapseInlineSearch,
+            onQueryChange = { query ->
+                if (drawerVm.inlineSearchState.value.expanded) drawerVm.onInlineSearchQueryChange(query)
+            },
+            onSelectResult = { item ->
+                drawerVm.collapseInlineSearch()
+                drawerVm.openInlineSearchResult(item, onOpenResult)
+            },
+            onSearchImmediate = drawerVm::searchInlineImmediately,
+        ) { _, _, iconProgress ->
+            // The tray-sized hit target is a sibling of the bar so it stays outside the input's bounds.
+            SideEffect { closeIconProgress = iconProgress }
+        }
+    }
+    if (closeIconProgress > 0f) {
+        val closeReady = state.expanded && closeIconProgress == 1f
+        val trayButtonLeft = (tray.center.x - origin.x - buttonSize / 2f).roundToInt()
+        IconButton(
+            onClick = drawerVm::collapseInlineSearch,
+            enabled = closeReady,
+            modifier = Modifier
+                .align(AbsoluteAlignment.TopLeft)
+                .absoluteOffset { IntOffset(trayButtonLeft, top) }
+                .size(ChatTopBarButtonSize)
+                .alpha(closeIconProgress)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
+        ) {
+            Icon(
+                imageVector = HugeIcons.Search01,
+                contentDescription = if (closeReady) stringResource(R.string.chat_page_search_close) else null,
+                modifier = Modifier.size(ChatTopBarIconSize),
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
 
 private val LeftDrawerDefaultWidth = 300.dp
 private val LeftDrawerMinWidth = 240.dp
@@ -587,6 +736,10 @@ private fun ChatPageContent(
     setting: Settings,
     bigScreen: Boolean,
     drawerVm: ChatDrawerVM,
+    searchAnchors: ChatSearchAnchors,
+    showCenterSearch: Boolean,
+    searchActive: Boolean,
+    onOpenSearch: () -> Unit,
     onToggleLeftDrawer: () -> Unit,
     rightBrowserPresentation: RightBrowserPresentation,
     onRightBrowserPresentationChange: (RightBrowserPresentation) -> Unit,
@@ -830,12 +983,11 @@ private fun ChatPageContent(
                         hermesTarget = hermesTarget,
                         hermesSessionMetrics = hermesSessionMetrics,
                         conversation = conversation,
-                        bigScreen = bigScreen,
-                        drawerVm = drawerVm,
+                        showSearchButton = showCenterSearch,
+                        searchActive = searchActive,
+                        searchAnchors = searchAnchors,
+                        onOpenSearch = onOpenSearch,
                         onToggleLeftDrawer = onToggleLeftDrawer,
-                        onOpenSearchResult = { conversationId, nodeId ->
-                            navigateToChatPage(navController, chatId = conversationId, nodeId = nodeId)
-                        },
                         hazeState = hazeState,
                         showCapsuleBackground = listScrolledUnderTopBar,
                         onShowOverview = {
@@ -1387,10 +1539,11 @@ private fun TopBar(
     hermesTarget: HermesTarget?,
     hermesSessionMetrics: HermesSessionMetrics?,
     conversation: Conversation,
-    bigScreen: Boolean,
-    drawerVm: ChatDrawerVM,
+    showSearchButton: Boolean,
+    searchActive: Boolean,
+    searchAnchors: ChatSearchAnchors,
+    onOpenSearch: () -> Unit,
     onToggleLeftDrawer: () -> Unit,
-    onOpenSearchResult: (Uuid, Uuid?) -> Unit,
     hazeState: HazeState,
     showCapsuleBackground: Boolean,
     onShowOverview: () -> Unit,
@@ -1428,7 +1581,6 @@ private fun TopBar(
         }
     }
 
-    val searchState by drawerVm.inlineSearchState.collectAsStateWithLifecycle()
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1437,100 +1589,80 @@ private fun TopBar(
             .padding(horizontal = ChatTopBarHorizontalPadding),
         contentAlignment = Alignment.Center,
     ) {
-        ChatSearchInline(
-            state = searchState,
-            bigScreen = bigScreen,
-            onCollapse = drawerVm::collapseInlineSearch,
-            onQueryChange = { query ->
-                if (drawerVm.inlineSearchState.value.expanded) drawerVm.onInlineSearchQueryChange(query)
-            },
-            onSelectResult = { item ->
-                drawerVm.collapseInlineSearch()
-                drawerVm.openInlineSearchResult(item, onOpenSearchResult)
-            },
-            onSearchImmediate = drawerVm::searchInlineImmediately,
-        ) { idle, wingsProgress, iconProgress ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ChatTopBarCapsule(
+                hazeState = hazeState,
+                displaySetting = settings.displaySetting,
+                showBackground = showCapsuleBackground,
             ) {
+                IconButton(
+                    onClick = onToggleLeftDrawer,
+                    modifier = Modifier.size(ChatTopBarButtonSize),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Menu03,
+                        contentDescription = stringResource(R.string.chat_page_drawer_all_chats),
+                        modifier = Modifier.size(ChatTopBarIconSize)
+                            .reportRootBounds { searchAnchors.hamburger = it },
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+
+            Surface(
+                onClick = {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    showPicker = true
+                },
+                enabled = !searchActive,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(ChatTopBarButtonSize)
+                    .alpha(if (showSearchButton && searchActive) 0f else 1f)
+                    .then(if (showSearchButton && searchActive) Modifier.clearAndSetSemantics {} else Modifier),
+                shape = MaterialTheme.shapes.medium,
+                color = Color.Transparent,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        style = MaterialTheme.typography.titleMediumEmphasized.copy(
+                            fontSize = 18.sp,
+                            lineHeight = 24.sp,
+                        ),
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = HugeIcons.ArrowDown01,
+                        contentDescription = stringResource(R.string.model_list_select_model),
+                        modifier = Modifier.size(ChatTopBarIconSize),
+                    )
+                }
+            }
+
+            Box(contentAlignment = Alignment.CenterEnd) {
                 ChatTopBarCapsule(
                     hazeState = hazeState,
                     displaySetting = settings.displaySetting,
                     showBackground = showCapsuleBackground,
-                    modifier = Modifier
-                        .alpha(1f - wingsProgress)
-                        .then(if (idle) Modifier else Modifier.clearAndSetSemantics {}),
                 ) {
-                    IconButton(
-                        onClick = onToggleLeftDrawer,
-                        enabled = idle,
-                        modifier = Modifier.size(ChatTopBarButtonSize),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Menu03,
-                            contentDescription = stringResource(R.string.chat_page_drawer_all_chats),
-                            modifier = Modifier.size(ChatTopBarIconSize),
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
-
-                Surface(
-                    onClick = {
-                        focusManager.clearFocus(force = true)
-                        keyboardController?.hide()
-                        showPicker = true
-                    },
-                    enabled = idle,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(ChatTopBarButtonSize)
-                        .alpha(1f - (wingsProgress * 2f).coerceAtMost(1f))
-                        .then(if (idle) Modifier else Modifier.clearAndSetSemantics {}),
-                    shape = MaterialTheme.shapes.medium,
-                    color = Color.Transparent,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
-                            modifier = Modifier.weight(1f, fill = false),
-                            maxLines = 1,
-                            style = MaterialTheme.typography.titleMediumEmphasized.copy(
-                                fontSize = 18.sp,
-                                lineHeight = 24.sp,
-                            ),
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = HugeIcons.ArrowDown01,
-                            contentDescription = stringResource(R.string.model_list_select_model),
-                            modifier = Modifier.size(ChatTopBarIconSize),
-                        )
-                    }
-                }
-
-                Box(contentAlignment = Alignment.CenterEnd) {
-                    ChatTopBarCapsule(
-                        hazeState = hazeState,
-                        displaySetting = settings.displaySetting,
-                        showBackground = showCapsuleBackground,
-                        modifier = Modifier
-                            .alpha(1f - wingsProgress)
-                            .then(if (idle) Modifier else Modifier.clearAndSetSemantics {}),
-                    ) {
+                    if (showSearchButton) {
                         IconButton(
-                            onClick = {
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                                drawerVm.expandInlineSearch()
-                            },
-                            enabled = idle,
-                            modifier = Modifier.size(ChatTopBarButtonSize),
+                            onClick = onOpenSearch,
+                            enabled = !searchActive,
+                            modifier = Modifier.size(ChatTopBarButtonSize)
+                                .alpha(if (searchActive) 0f else 1f)
+                                .then(if (searchActive) Modifier.clearAndSetSemantics {} else Modifier),
                         ) {
                             Icon(
                                 imageVector = HugeIcons.Search01,
@@ -1539,20 +1671,18 @@ private fun TopBar(
                                 tint = MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        Spacer(Modifier.size(ChatTopBarButtonSize))
                     }
-                    ChatPageMenu(
-                        enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
-                        idle = idle,
-                        searchOpen = searchState.expanded && iconProgress == 1f,
-                        searchIconProgress = iconProgress,
-                        onCloseSearch = drawerVm::collapseInlineSearch,
-                        onShowOverview = onShowOverview,
-                        onToggleRightBrowser = onToggleRightBrowser,
-                        onExport = onExport,
-                        onDelete = onDelete,
-                    )
+                    Spacer(Modifier.size(ChatTopBarButtonSize))
                 }
+                ChatPageMenu(
+                    enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
+                    searchActive = searchActive,
+                    trayAnchor = Modifier.reportRootBounds { searchAnchors.tray = it },
+                    onShowOverview = onShowOverview,
+                    onToggleRightBrowser = onToggleRightBrowser,
+                    onExport = onExport,
+                    onDelete = onDelete,
+                )
             }
         }
     }
@@ -1585,10 +1715,8 @@ private fun TopBar(
 @Composable
 private fun ChatPageMenu(
     enabled: Boolean,
-    idle: Boolean,
-    searchOpen: Boolean,
-    searchIconProgress: Float,
-    onCloseSearch: () -> Unit,
+    searchActive: Boolean,
+    trayAnchor: Modifier,
     onShowOverview: () -> Unit,
     onToggleRightBrowser: () -> Unit,
     onExport: () -> Unit,
@@ -1629,24 +1757,19 @@ private fun ChatPageMenu(
                 .size(ChatTopBarButtonSize)
                 .clip(CircleShape)
                 .combinedClickable(
-                    enabled = idle || searchOpen,
+                    enabled = !searchActive,
                     role = Role.Button,
-                    onClick = if (searchOpen) onCloseSearch else onToggleRightBrowser,
-                    onLongClickLabel = if (idle) stringResource(R.string.more_options) else null,
-                    onLongClick = if (idle) ({ expanded = true }) else null,
+                    onClick = onToggleRightBrowser,
+                    onLongClickLabel = stringResource(R.string.more_options),
+                    onLongClick = { expanded = true },
                 )
-                .then(if (idle || searchOpen) Modifier else Modifier.clearAndSetSemantics {}),
+                .then(if (searchActive) Modifier.clearAndSetSemantics {} else Modifier),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = RightBrowserPanelIcon,
-                contentDescription = if (idle) stringResource(R.string.right_browser_open_panel) else null,
-                modifier = Modifier.size(ChatTopBarIconSize).alpha(1f - searchIconProgress),
-            )
-            Icon(
-                imageVector = HugeIcons.Search01,
-                contentDescription = if (searchOpen) stringResource(R.string.chat_page_search_close) else null,
-                modifier = Modifier.size(ChatTopBarIconSize).alpha(searchIconProgress),
+                contentDescription = stringResource(R.string.right_browser_open_panel),
+                modifier = Modifier.size(ChatTopBarIconSize).then(trayAnchor),
             )
         }
         DropdownMenuPopup(

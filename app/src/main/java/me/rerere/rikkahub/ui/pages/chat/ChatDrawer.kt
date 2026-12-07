@@ -61,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
@@ -70,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -100,6 +102,7 @@ import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.BuildConfig
@@ -130,7 +133,6 @@ import me.rerere.ui.toast.ToastType
 import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.useEditState
-import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.components.Tooltip
@@ -155,6 +157,9 @@ fun ChatDrawerContent(
     current: Conversation,
     drawerWidth: Dp = 300.dp,
     permanent: Boolean = false,
+    avatarAnchor: Modifier = Modifier,
+    searchActive: Boolean = false,
+    onOpenSearch: (() -> Unit)? = null,
     onCloseDrawer: () -> Unit = {},
     onEditTitle: (Conversation) -> Unit = {},
     onExport: (Conversation) -> Unit = {},
@@ -553,11 +558,14 @@ fun ChatDrawerContent(
                             )
                         }
                     },
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(36.dp).then(avatarAnchor),
                 )
 
                 Column(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(if (searchActive) 0f else 1f)
+                        .then(if (searchActive) Modifier.clearAndSetSemantics {} else Modifier),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Row(
@@ -572,7 +580,7 @@ fun ChatDrawerContent(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .weight(1f, fill = false)
-                                .clickable {
+                                .clickable(enabled = !searchActive) {
                                     nicknameEditState.open(settings.displaySetting.userNickname)
                                 },
                         )
@@ -581,7 +589,7 @@ fun ChatDrawerContent(
                             imageVector = HugeIcons.PencilEdit01,
                             contentDescription = "Edit",
                             modifier = Modifier
-                                .onClick {
+                                .clickable(enabled = !searchActive) {
                                     nicknameEditState.open(settings.displaySetting.userNickname)
                                 }
                                 .size(14.dp),
@@ -594,10 +602,24 @@ fun ChatDrawerContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(
+                                enabled = !searchActive,
                                 onClickLabel = stringResource(R.string.chat_page_edit_greeting),
                                 onClick = { openGreetingDialog() },
                             ),
                     )
+                }
+                if (onOpenSearch != null) {
+                    IconButton(
+                        onClick = onOpenSearch,
+                        enabled = !searchActive,
+                        modifier = Modifier.size(ChatTopBarButtonSize).alpha(if (searchActive) 0f else 1f),
+                    ) {
+                        Icon(
+                            HugeIcons.Search01,
+                            stringResource(R.string.chat_page_search_chats),
+                            modifier = Modifier.size(ChatTopBarIconSize),
+                        )
+                    }
                 }
             }
 
@@ -703,6 +725,8 @@ fun ChatDrawerContent(
                             }
                         }
                     }
+                },
+                projects = {
                     if (useHermesProjects) {
                         item(key = "projects_header") {
                             DrawerCategoryTitle(R.string.chat_page_hermes_projects_title) {
@@ -738,6 +762,9 @@ fun ChatDrawerContent(
                             sessionRow = remoteRow,
                         )
                     } else {
+                        item(key = "projects_header") {
+                            DrawerCategoryTitle(R.string.chat_page_hermes_projects_title)
+                        }
                         item(key = "project_switcher") {
                             ProjectSwitcher(
                                 folders = folders,
@@ -1047,7 +1074,11 @@ fun ChatDrawerContent(
 
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.Settings03, stringResource(R.string.settings))
+                        Icon(
+                            HugeIcons.Settings03,
+                            stringResource(R.string.settings),
+                            modifier = Modifier.size(ChatTopBarIconSize),
+                        )
                     },
                     label = { Text(stringResource(R.string.settings)) },
                     onClick = {
@@ -1523,16 +1554,18 @@ private fun DrawerEntry(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .padding(end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
+            Box(Modifier.size(ChatTopBarButtonSize), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(ChatTopBarIconSize),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodyMedium,
@@ -1556,11 +1589,13 @@ private fun MemoryDreamingEntry(onClick: () -> Unit) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .padding(end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ContainedLoadingIndicator(modifier = Modifier.size(18.dp))
+            Box(Modifier.size(ChatTopBarButtonSize), contentAlignment = Alignment.Center) {
+                ContainedLoadingIndicator(modifier = Modifier.size(ChatTopBarIconSize))
+            }
             Text(
                 text = stringResource(R.string.memory_dreaming),
                 style = MaterialTheme.typography.bodyMedium,
@@ -1590,9 +1625,8 @@ private fun DrawerAction(
             }
         ) {
             Box(
-                modifier = Modifier
-                    .padding(10.dp)
-                    .size(20.dp),
+                modifier = Modifier.size(ChatTopBarButtonSize),
+                contentAlignment = Alignment.Center,
             ) {
                 icon()
             }
@@ -1820,7 +1854,6 @@ private fun HermesProjectHeader(
                     Icon(
                         HugeIcons.MoreVertical,
                         stringResource(R.string.chat_page_drawer_project_menu),
-                        modifier = Modifier.rotate(90f),
                     )
                 }
             }
@@ -2243,7 +2276,7 @@ private fun ProjectSwitcher(
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
-                    text = "项目 · $currentLabel",
+                    text = currentLabel,
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

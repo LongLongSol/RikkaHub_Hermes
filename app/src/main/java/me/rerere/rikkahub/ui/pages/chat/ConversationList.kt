@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -61,12 +62,17 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.theme.extendColors
 
+private val ConversationMenuSize = 28.dp
+private val ConversationRowVerticalPadding = 4.dp
+private val ConversationRowHeight = ConversationMenuSize + ConversationRowVerticalPadding * 2
+
 @Composable
 internal fun ColumnScope.ConversationList(
     conversations: LazyPagingItems<Conversation>,
     listState: LazyListState,
     modifier: Modifier = Modifier,
     header: LazyListScope.() -> Unit,
+    projects: LazyListScope.() -> Unit,
     footer: (LazyListScope.() -> Unit)? = null,
     pinned: List<Conversation>,
     onNewChat: (() -> Unit)?,
@@ -76,6 +82,7 @@ internal fun ColumnScope.ConversationList(
     LazyColumn(
         state = listState,
         modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         header()
         if (pinned.isNotEmpty()) {
@@ -86,6 +93,7 @@ internal fun ColumnScope.ConversationList(
                 row(pinned[index], Modifier.animateItem())
             }
         }
+        projects()
         item(key = "all_conversations_header") {
             if (onNewChat == null) {
                 DrawerCategoryTitle(R.string.chat_page_drawer_all_chats)
@@ -118,20 +126,16 @@ internal fun DrawerCategoryTitle(
     @StringRes label: Int,
     action: (@Composable () -> Unit)? = null,
 ) {
-    Box(Modifier.fillMaxWidth()) {
+    Box(Modifier.fillMaxWidth().heightIn(min = ConversationRowHeight)) {
         Text(
             text = stringResource(label),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(
-                start = 12.dp,
-                top = 12.dp,
-                end = if (action != null) 32.dp else 0.dp,
-                bottom = 4.dp,
-            ),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 12.dp, end = if (action != null) 32.dp else 0.dp, bottom = 4.dp),
         )
         if (action != null) {
-            // Let the title set the item height whether or not there is an action.
             Box(Modifier.matchParentSize(), contentAlignment = Alignment.CenterEnd) {
                 action()
             }
@@ -187,7 +191,13 @@ internal fun ConversationItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                .heightIn(min = ConversationRowHeight)
+                .padding(
+                    start = 12.dp,
+                    end = 4.dp,
+                    top = ConversationRowVerticalPadding,
+                    bottom = ConversationRowVerticalPadding,
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -234,7 +244,7 @@ internal fun ConversationItem(
             Box {
                 IconButton(
                     onClick = openMenu,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(ConversationMenuSize),
                 ) {
                     Icon(
                         imageVector = HugeIcons.MoreVertical,
