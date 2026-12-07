@@ -2184,12 +2184,14 @@ class ChatDrawerVM(
             return
         }
         if (trimmed == previousTrimmed && query == current.query) return
+        val queryChanged = trimmed != previousTrimmed
         _inlineSearchState.value = current.copy(
             query = query,
-            loading = trimmed != previousTrimmed || current.loading,
+            results = if (queryChanged) emptyList() else current.results,
+            loading = queryChanged || current.loading,
             failed = false,
         )
-        if (trimmed == previousTrimmed) return
+        if (!queryChanged) return
         inlineSearchJob?.cancel()
         inlineSearchJob = viewModelScope.launch {
             delay(INLINE_SEARCH_DEBOUNCE_MS)

@@ -76,7 +76,6 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -145,7 +144,6 @@ import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.PencilEdit01
-import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -437,7 +435,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         searchAnchors = searchAnchors,
                         showCenterSearch = useCenterSearch,
                         searchActive = searchExpanded,
-                        onOpenSearch = ::openSearch,
                         onToggleLeftDrawer = { leftDrawerVisible = !leftDrawerVisible },
                         rightBrowserPresentation = rightBrowserPresentation,
                         onRightBrowserPresentationChange = { rightBrowserPresentation = it },
@@ -541,7 +538,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         searchAnchors = searchAnchors,
                         showCenterSearch = useCenterSearch,
                         searchActive = searchExpanded,
-                        onOpenSearch = ::openSearch,
                         onToggleLeftDrawer = { scope.launch { drawerState.open() } },
                         rightBrowserPresentation = rightBrowserPresentation,
                         onRightBrowserPresentationChange = { rightBrowserPresentation = it },
@@ -642,7 +638,6 @@ private fun BoxScope.ChatSearchOverlay(
     val density = LocalDensity.current
     val buttonSize = with(density) { ChatTopBarButtonSize.roundToPx() }
     val top = (tray.center.y - origin.y - buttonSize / 2f).roundToInt()
-    var closeIconProgress by remember { mutableStateOf(0f) }
 
     Box(
         modifier = Modifier
@@ -652,7 +647,6 @@ private fun BoxScope.ChatSearchOverlay(
     ) {
         ChatSearchInline(
             state = state,
-            bigScreen = useCenterSearch,
             onCollapse = drawerVm::collapseInlineSearch,
             onQueryChange = { query ->
                 if (drawerVm.inlineSearchState.value.expanded) drawerVm.onInlineSearchQueryChange(query)
@@ -662,31 +656,7 @@ private fun BoxScope.ChatSearchOverlay(
                 drawerVm.openInlineSearchResult(item, onOpenResult)
             },
             onSearchImmediate = drawerVm::searchInlineImmediately,
-        ) { _, _, iconProgress ->
-            // The tray-sized hit target is a sibling of the bar so it stays outside the input's bounds.
-            SideEffect { closeIconProgress = iconProgress }
-        }
-    }
-    if (closeIconProgress > 0f) {
-        val closeReady = state.expanded && closeIconProgress == 1f
-        val trayButtonLeft = (tray.center.x - origin.x - buttonSize / 2f).roundToInt()
-        IconButton(
-            onClick = drawerVm::collapseInlineSearch,
-            enabled = closeReady,
-            modifier = Modifier
-                .align(AbsoluteAlignment.TopLeft)
-                .absoluteOffset { IntOffset(trayButtonLeft, top) }
-                .size(ChatTopBarButtonSize)
-                .alpha(closeIconProgress)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape),
-        ) {
-            Icon(
-                imageVector = HugeIcons.Search01,
-                contentDescription = if (closeReady) stringResource(R.string.chat_page_search_close) else null,
-                modifier = Modifier.size(ChatTopBarIconSize),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-        }
+        )
     }
 }
 
@@ -769,7 +739,6 @@ private fun ChatPageContent(
     searchAnchors: ChatSearchAnchors,
     showCenterSearch: Boolean,
     searchActive: Boolean,
-    onOpenSearch: () -> Unit,
     onToggleLeftDrawer: () -> Unit,
     rightBrowserPresentation: RightBrowserPresentation,
     onRightBrowserPresentationChange: (RightBrowserPresentation) -> Unit,
@@ -1019,10 +988,8 @@ private fun ChatPageContent(
                         hermesTarget = hermesTarget,
                         hermesSessionMetrics = hermesSessionMetrics,
                         conversation = conversation,
-                        showSearchButton = showCenterSearch,
-                        searchActive = searchActive,
+                        centerSearchActive = showCenterSearch && searchActive,
                         searchAnchors = searchAnchors,
-                        onOpenSearch = onOpenSearch,
                         onToggleLeftDrawer = onToggleLeftDrawer,
                         hazeState = hazeState,
                         showCapsuleBackground = listScrolledUnderTopBar,
@@ -1575,10 +1542,8 @@ private fun TopBar(
     hermesTarget: HermesTarget?,
     hermesSessionMetrics: HermesSessionMetrics?,
     conversation: Conversation,
-    showSearchButton: Boolean,
-    searchActive: Boolean,
+    centerSearchActive: Boolean,
     searchAnchors: ChatSearchAnchors,
-    onOpenSearch: () -> Unit,
     onToggleLeftDrawer: () -> Unit,
     hazeState: HazeState,
     showCapsuleBackground: Boolean,
@@ -1633,6 +1598,7 @@ private fun TopBar(
                 hazeState = hazeState,
                 displaySetting = settings.displaySetting,
                 showBackground = showCapsuleBackground,
+                modifier = Modifier.reportRootBounds { searchAnchors.hamburger = it },
             ) {
                 IconButton(
                     onClick = onToggleLeftDrawer,
@@ -1641,8 +1607,7 @@ private fun TopBar(
                     Icon(
                         imageVector = HugeIcons.Menu03,
                         contentDescription = stringResource(R.string.chat_page_drawer_all_chats),
-                        modifier = Modifier.size(ChatTopBarIconSize)
-                            .reportRootBounds { searchAnchors.hamburger = it },
+                        modifier = Modifier.size(ChatTopBarIconSize),
                         tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
@@ -1654,12 +1619,12 @@ private fun TopBar(
                     keyboardController?.hide()
                     showPicker = true
                 },
-                enabled = !searchActive,
+                enabled = !centerSearchActive,
                 modifier = Modifier
                     .weight(1f)
                     .height(ChatTopBarButtonSize)
-                    .alpha(if (showSearchButton && searchActive) 0f else 1f)
-                    .then(if (showSearchButton && searchActive) Modifier.clearAndSetSemantics {} else Modifier),
+                    .alpha(if (centerSearchActive) 0f else 1f)
+                    .then(if (centerSearchActive) Modifier.clearAndSetSemantics {} else Modifier),
                 shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
             ) {
@@ -1686,34 +1651,15 @@ private fun TopBar(
                 }
             }
 
-            Box(contentAlignment = Alignment.CenterEnd) {
-                ChatTopBarCapsule(
-                    hazeState = hazeState,
-                    displaySetting = settings.displaySetting,
-                    showBackground = showCapsuleBackground,
-                ) {
-                    if (showSearchButton) {
-                        IconButton(
-                            onClick = onOpenSearch,
-                            enabled = !searchActive,
-                            modifier = Modifier.size(ChatTopBarButtonSize)
-                                .alpha(if (searchActive) 0f else 1f)
-                                .then(if (searchActive) Modifier.clearAndSetSemantics {} else Modifier),
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Search01,
-                                contentDescription = stringResource(R.string.chat_page_search_chats),
-                                modifier = Modifier.size(ChatTopBarIconSize),
-                                tint = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.size(ChatTopBarButtonSize))
-                }
+            ChatTopBarCapsule(
+                hazeState = hazeState,
+                displaySetting = settings.displaySetting,
+                showBackground = showCapsuleBackground,
+                modifier = Modifier.reportRootBounds { searchAnchors.tray = it },
+            ) {
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
-                    searchActive = searchActive,
-                    trayAnchor = Modifier.reportRootBounds { searchAnchors.tray = it },
+                    searchActive = centerSearchActive,
                     onShowOverview = onShowOverview,
                     onToggleRightBrowser = onToggleRightBrowser,
                     onExport = onExport,
@@ -1752,7 +1698,6 @@ private fun TopBar(
 private fun ChatPageMenu(
     enabled: Boolean,
     searchActive: Boolean,
-    trayAnchor: Modifier,
     onShowOverview: () -> Unit,
     onToggleRightBrowser: () -> Unit,
     onExport: () -> Unit,
@@ -1805,7 +1750,7 @@ private fun ChatPageMenu(
             Icon(
                 imageVector = RightBrowserPanelIcon,
                 contentDescription = stringResource(R.string.right_browser_open_panel),
-                modifier = Modifier.size(ChatTopBarIconSize).then(trayAnchor),
+                modifier = Modifier.size(ChatTopBarIconSize),
             )
         }
         DropdownMenuPopup(
