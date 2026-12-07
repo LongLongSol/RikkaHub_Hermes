@@ -1,10 +1,5 @@
 package me.rerere.rikkahub.ui.components.ai
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,11 +14,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -983,30 +978,22 @@ fun ModelAbilityTag(model: Model) {
 
 @Composable
 private fun ModelPickerPanel(
-    panelVisible: Boolean,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    AnimatedVisibility(
-        visible = panelVisible,
-        enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
-        exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(),
+    Surface(
+        modifier = Modifier
+            .padding(bottom = 8.dp)
+            .fillMaxSize(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Surface(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .wrapContentHeight()
-                .padding(bottom = 8.dp),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                content = content,
-            )
-        }
+                .fillMaxSize()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            content = content,
+        )
     }
 }
 
@@ -1085,7 +1072,6 @@ fun ChatModelTwoTierSheet(
     val settingsStore: SettingsStore = koinInject()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     var searchKeywords by remember { mutableStateOf("") }
-    var panelVisible by remember { mutableStateOf(false) }
 
     val providers = state.filteredProviders
     val currentModel = state.currentModel
@@ -1145,7 +1131,7 @@ fun ChatModelTwoTierSheet(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
             modifier = Modifier
-                .weight(1f, fill = false)
+                .weight(1f)
                 .fillMaxWidth(),
         ) {
             if (providers.isEmpty()) {
@@ -1250,8 +1236,8 @@ fun ChatModelTwoTierSheet(
         sliderEnabled = currentModel?.abilities?.contains(ModelAbility.REASONING) == true,
         onDismissRequest = onDismiss,
         title = title,
-        onHeroClick = { panelVisible = !panelVisible },
-        panelSlot = { ModelPickerPanel(panelVisible, modelPanelContent) },
+        onHeroClick = null,
+        panelSlot = { ModelPickerPanel(modelPanelContent) },
         onUpdateReasoningLevel = onUpdateReasoningLevel,
     )
 }
@@ -1298,7 +1284,6 @@ fun HermesModelPickerSheet(
 
     var refreshCount by remember { mutableIntStateOf(0) }
     var searchKeywords by remember { mutableStateOf("") }
-    var panelVisible by remember { mutableStateOf(false) }
     var applyingModel by remember { mutableStateOf(false) }
     var applyingEffort by remember { mutableStateOf(false) }
     var localEffortOverride by remember(conversationId) { mutableStateOf<String?>(null) }
@@ -1708,7 +1693,7 @@ fun HermesModelPickerSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                 modifier = Modifier
-                    .weight(1f, fill = false)
+                    .weight(1f)
                     .fillMaxWidth(),
             ) {
                 if (favoriteEntries.isNotEmpty()) {
@@ -1785,13 +1770,13 @@ fun HermesModelPickerSheet(
     ReasoningPicker(
         reasoningLevels = effortChoices,
         reasoningLevel = activeEffort?.takeIf { it in effortChoices } ?: "medium",
-        levelLabel = { hermesEffortLabel(it) },
+        levelLabel = { reasoningEffortLabel(it) },
         heroLevel = ::hermesEffortHeroLevel,
         sliderEnabled = reasoningSupported && !applyingEffort && !applyingModel,
         onDismissRequest = onDismiss,
         title = activeModel.takeIf { it.isNotBlank() } ?: title,
-        onHeroClick = { panelVisible = !panelVisible },
-        panelSlot = { ModelPickerPanel(panelVisible, modelPanelContent) },
+        onHeroClick = null,
+        panelSlot = { ModelPickerPanel(modelPanelContent) },
         onUpdateReasoningLevel = ::applyEffort,
     )
 
@@ -1911,12 +1896,6 @@ private fun HermesModelOptionCard(
             )
         }
     }
-}
-
-@Composable
-private fun hermesEffortLabel(level: String): String = when (level) {
-    "none" -> stringResource(R.string.hermes_reasoning_effort_none)
-    else -> level
 }
 
 private fun hermesEffortHeroLevel(effort: String): ReasoningLevel = when (effort) {
