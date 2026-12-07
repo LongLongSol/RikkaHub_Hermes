@@ -36,26 +36,24 @@ private const val GREETING_EXIT_DURATION_MS = 220
 private const val GREETING_VERTICAL_BIAS = -0.16f
 private const val GREETING_TEXT_ALPHA = 0.72f
 private val GREETING_EXIT_SLIDE_DP = 16.dp
-private const val GREETING_OPTIONAL_FONT_NAME = "yati"
+private val GREETING_FONT_CANDIDATES = listOf("yati", "greeting_kai")
 
 /**
- * 优先加载可选字体资源 `res/font/yati.ttf`（对应 `R.font.yati`）；
- * 后续只需将 `yati.ttf` 放入 `app/src/main/res/font/` 即可生效，无需修改代码。
- * 资源不存在或加载失败时回退到 [FontFamily.Serif]。
+ * 按顺序尝试字体资源：
+ * 1. `res/font/yati.ttf` —— 用户自备的方正姚体（有授权时丢进来即可生效，无需改代码）
+ * 2. `res/font/greeting_kai.ttf` —— 随包分发的霞鹜文楷子集（OFL 1.1，家族名 LS Greeting Kai）
+ * 都取不到时回退 [FontFamily.Serif]。
  */
 @SuppressLint("DiscouragedApi")
-private fun resolveGreetingFontFamily(context: Context): FontFamily = runCatching {
-    val fontResId = context.resources.getIdentifier(
-        GREETING_OPTIONAL_FONT_NAME,
-        "font",
-        context.packageName,
-    )
-    if (fontResId != 0 && ResourcesCompat.getFont(context, fontResId) != null) {
-        FontFamily(Font(resId = fontResId))
-    } else {
-        FontFamily.Serif
+private fun resolveGreetingFontFamily(context: Context): FontFamily {
+    for (name in GREETING_FONT_CANDIDATES) {
+        val fontResId = context.resources.getIdentifier(name, "font", context.packageName)
+        if (fontResId != 0 && ResourcesCompat.getFont(context, fontResId) != null) {
+            return FontFamily(Font(resId = fontResId))
+        }
     }
-}.getOrDefault(FontFamily.Serif)
+    return FontFamily.Serif
+}
 
 private enum class GreetingPeriod {
     MORNING,
