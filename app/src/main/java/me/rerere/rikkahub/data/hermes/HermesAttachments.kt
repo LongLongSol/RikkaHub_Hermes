@@ -21,9 +21,12 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.utils.ImageUtils
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.ConnectException
+import java.net.SocketTimeoutException
 
 private const val MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 private const val MAX_HEIF_IMAGE_SIZE = 4096
@@ -302,12 +305,53 @@ private fun InputStream.readAttachmentInto(output: ByteArrayOutputStream, label:
     return output.toByteArray()
 }
 
-fun Exception.hermesAttachmentMessage(): String = when ((this as? HermesRpcException)?.code) {
-    4015L -> "附件内容或文件名缺失，请重新选择。"
-    4016L -> "此图片格式不受支持，请选择 PNG、JPEG、GIF、WebP 或 BMP。"
-    4017L -> "图片内容为空或无法解码，请重新选择。"
-    4018L -> "图片超过 25 MB，请选择更小的图片。"
-    5027L -> "Hermes 无法保存图片，请稍后重试。"
-    5028L -> "Hermes 无法保存附件或转换 PDF。请检查文件后重试。"
-    else -> message ?: "无法发送附件，请重试。"
+fun Exception.hermesAttachmentMessage(hasImage: Boolean = true): String {
+    val rpcCode = (this as? HermesRpcException)?.code
+    if (rpcCode != null) {
+        return when (rpcCode) {
+            4015L -> "附件内容或文件名缺失，请重新选择。"
+            4016L -> "此图片格式不受支持，请选择 PNG、JPEG、GIF、WebP 或 BMP。"
+            4017L -> "图片内容为空或无法解码，请重新选择。"
+            4018L -> "图片超过 25 MB，请选择更小的图片。"
+            5027L -> "Hermes 无法保存图片，请稍后重试。"
+            5028L -> "Hermes 无法保存附件或转换 PDF。请检查文件后重试。"
+            else -> message?.takeIf { it.isNotBlank() } ?: if (hasImage) "图片上传失败，可重试" else "文件上传失败，可重试"
+        }
+    }
+    val rawMessage = message?.trim().orEmpty()
+    val lower = rawMessage.lowercase()
+    if (hasCause<SocketTimeoutException>() ||
+        "timeout" in lower ||
+        "timed out" in lower ||
+        "超时" in rawMessage ||
+        "未收到发送确认" in rawMessage
+    ) {
+        if (rawMessage.startsWith("图片上传超时") || rawMessage.startsWith("文件上传超时") || rawMessage.startsWith("附件上传超时")) {
+            return rawMessage
+        }
+        return if (hasImage) "图片上传超时，可重试" else "文件上传超时，可重试"
+    }
+    if (hasCause<EOFException>() ||
+        hasCause<ConnectException>() ||
+        "连接已断开" in rawMessage ||
+        "连接被关闭" in rawMessage ||
+        rawMessage.startsWith("发送失败：")
+    ) {
+        return if (hasImage) "图片上传中断，连接已断开，可重试" else "文件上传中断，连接已断开，可重试"
+    }
+    if (rawMessage.isNotEmpty() && rawMessage != "发送失败") {
+        return rawMessage
+    }
+    return if (hasImage) "图片上传失败，可重试" else "无法发送附件，请重试。"
+}
+
+private inline fun <reified T : Throwable> Throwable.hasCause(): Boolean {
+    var cursor: Throwable? = this
+    var depth = 0
+    while (cursor != null && depth < 10) {
+        if (cursor is T) return true
+        cursor = cursor.cause
+        depth++
+    }
+    return false
 }
