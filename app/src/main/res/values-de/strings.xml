@@ -682,8 +682,6 @@
   <string name="setting_display_page_paste_long_text_as_file_desc">Wenn eingefügter Text den Schwellenwert überschreitet, wird er automatisch als Dateianhang gespeichert</string>
   <string name="setting_display_page_paste_long_text_as_file_title">Langtext als Datei einfügen</string>
   <string name="setting_display_page_paste_long_text_threshold_title">Schwellenwert für Textlänge</string>
-  <string name="setting_display_page_send_on_enter_desc">Enter drückt Senden statt eine neue Zeile einzufügen</string>
-  <string name="setting_display_page_send_on_enter_title">Senden mit Enter</string>
   <string name="setting_display_page_show_assistant_bubble_desc">Ob für Assistenten-Nachrichten ein Sprechblasen-Hintergrund angezeigt wird</string>
   <string name="setting_display_page_show_assistant_bubble_title">Sprechblase für Assistenten-Nachricht anzeigen</string>
   <string name="setting_display_page_show_datetime_in_message_desc">Datum und Uhrzeit unter jeder Nachricht anzeigen</string>

@@ -795,8 +795,6 @@
   <string name="setting_display_page_paste_long_text_as_file_desc">عندما يتجاوز النص المُلصق الحد المحدد، يتم حفظه تلقائيًا كمرفق ملف</string>
   <string name="setting_display_page_paste_long_text_as_file_title">لصق النص الطويل كملف</string>
   <string name="setting_display_page_paste_long_text_threshold_title">حد طول النص</string>
-  <string name="setting_display_page_send_on_enter_desc">اضغط على Enter لإرسال الرسالة بدلًا من إضافة سطر جديد</string>
-  <string name="setting_display_page_send_on_enter_title">الإرسال عند الضغط على Enter</string>
   <string name="setting_display_page_show_assistant_bubble_desc">ما إذا كان سيتم عرض خلفية فقاعة لرسائل المساعد</string>
   <string name="setting_display_page_show_assistant_bubble_title">إظهار فقاعة رسائل المساعد</string>
   <string name="setting_display_page_show_datetime_in_message_desc">عرض التاريخ والوقت أسفل كل رسالة</string>

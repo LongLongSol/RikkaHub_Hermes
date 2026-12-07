@@ -665,8 +665,6 @@
   <string name="setting_display_page_paste_long_text_as_file_desc">เมื่อข้อความที่วางเกินขีดจำกัด จะบันทึกเป็นไฟล์แนบโดยอัตโนมัติ</string>
   <string name="setting_display_page_paste_long_text_as_file_title">วางข้อความยาวเป็นไฟล์</string>
   <string name="setting_display_page_paste_long_text_threshold_title">ขีดจำกัดความยาวข้อความ</string>
-  <string name="setting_display_page_send_on_enter_desc">กด Enter เพื่อส่งข้อความแทนการขึ้นบรรทัดใหม่</string>
-  <string name="setting_display_page_send_on_enter_title">ส่งด้วย Enter</string>
   <string name="setting_display_page_show_assistant_bubble_desc">จะแสดงพื้นหลังฟองสนทนาสำหรับข้อความของผู้ช่วยหรือไม่</string>
   <string name="setting_display_page_show_assistant_bubble_title">แสดงฟองสนทนาข้อความผู้ช่วย</string>
   <string name="setting_display_page_show_datetime_in_message_desc">แสดงวันที่และเวลาใต้แต่ละข้อความ</string>

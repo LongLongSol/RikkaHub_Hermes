@@ -86,12 +86,6 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_title)) },
                     )
-                    switchItem(
-                        checked = displaySetting.sendOnEnter,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(sendOnEnter = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_send_on_enter_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_send_on_enter_title)) },
-                    )
                 }
             }
 
