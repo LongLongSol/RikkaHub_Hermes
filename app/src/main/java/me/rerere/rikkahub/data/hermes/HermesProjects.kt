@@ -46,6 +46,8 @@ import java.util.concurrent.TimeUnit
 
 private const val TAG = "HermesProjects"
 const val HERMES_PROJECTS_CACHE_TTL_MS = 60_000L
+/** 服务端 project_tree 里「未归入任何项目」的兜底桶 id。 */
+internal const val NO_PROJECT_BUCKET_ID = "__no_project__"
 private const val DEFAULT_PREVIEW_LIMIT = 5
 private const val DEFAULT_SESSION_LIMIT = 200
 private const val RPC_TIMEOUT_MS = 30_000L
@@ -537,7 +539,12 @@ internal class HermesProjectsRpc(
             val rawProjects = (result["projects"] as? JsonArray).orEmpty()
             val projects = rawProjects.filterIsInstance<JsonObject>().mapNotNull { row ->
                 val id = row.text("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-                val name = row.text("name")?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                // 服务端的 __no_project__ 是「未归入任何项目」的兜底桶（label = Home），
+                // 它属于普通的近期会话列表，不该在抽屉里长成一个项目分组。
+                if (id == NO_PROJECT_BUCKET_ID) return@mapNotNull null
+                val name = row.text("name")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: row.text("label")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: id
                 val repos = (row["repos"] as? JsonArray)?.mapNotNull(::extractElementLabel).orEmpty()
                 val lanes = (row["lanes"] as? JsonArray)?.mapNotNull(::extractElementLabel).orEmpty()
                 val previews = (row["preview_sessions"] as? JsonArray)
