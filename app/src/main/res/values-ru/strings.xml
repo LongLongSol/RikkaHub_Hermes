@@ -1946,4 +1946,8 @@
   <string name="assistant_page_local_tools_phone_use_restart_service">Выключите и снова включите «RikkaHub Phone Use» в настройках специальных возможностей</string>
   <string name="setting_display_page_auto_preview_html_svg_title">Включить автоматический предпросмотр HTML</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">Автоматически показывать блоки кода HTML во время генерации ответа.</string>
+  <string name="image_preview_annotate">Примечание</string>
+  <string name="image_preview_draw">Рисовать</string>
+  <string name="image_preview_annotation_text">Текст примечания</string>
+  <string name="image_preview_save_failed">Не удалось сохранить вложенное изображение</string>
 </resources>

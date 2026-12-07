@@ -1944,4 +1944,8 @@
   <string name="assistant_page_local_tools_phone_use_restart_service">Schalte „RikkaHub Phone Use“ in den Bedienungshilfeeinstellungen aus und wieder ein</string>
   <string name="setting_display_page_auto_preview_html_svg_title">HTML automatisch rendern</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">HTML-Codeblöcke während der Antwortgenerierung automatisch als Vorschau anzeigen.</string>
+  <string name="image_preview_annotate">Anmerken</string>
+  <string name="image_preview_draw">Zeichnen</string>
+  <string name="image_preview_annotation_text">Text der Anmerkung</string>
+  <string name="image_preview_save_failed">Bildanhang konnte nicht gespeichert werden</string>
 </resources>

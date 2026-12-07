@@ -1973,4 +1973,8 @@
   <string name="hermes_reasoning_effort_title">推理強度</string>
   <string name="hermes_reasoning_switch_failed">修改推理強度失敗</string>
   <string name="hermes_reasoning_unsupported">目前模型不支援調節</string>
+  <string name="image_preview_annotate">註記</string>
+  <string name="image_preview_draw">繪圖</string>
+  <string name="image_preview_annotation_text">註記內容</string>
+  <string name="image_preview_save_failed">無法儲存圖片附件</string>
 </resources>

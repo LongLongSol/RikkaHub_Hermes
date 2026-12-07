@@ -1944,4 +1944,8 @@
   <string name="assistant_page_local_tools_phone_use_restart_service">أوقف تشغيل «RikkaHub Phone Use» ثم أعد تشغيله في إعدادات تسهيل الاستخدام</string>
   <string name="setting_display_page_auto_preview_html_svg_title">تفعيل العرض التلقائي لـ HTML</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">عرض معاينة كتل كود HTML تلقائيًا أثناء إنشاء الرد.</string>
+  <string name="image_preview_annotate">تعليق</string>
+  <string name="image_preview_draw">رسم</string>
+  <string name="image_preview_annotation_text">نص التعليق</string>
+  <string name="image_preview_save_failed">تعذّر حفظ الصورة المرفقة</string>
 </resources>

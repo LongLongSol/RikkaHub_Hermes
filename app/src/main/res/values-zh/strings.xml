@@ -2046,4 +2046,8 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="right_browser_enter_fullscreen">进入全屏</string>
   <string name="right_browser_exit_fullscreen">退出全屏</string>
   <string name="right_browser_resize_panel">调整右屏宽度</string>
+  <string name="image_preview_annotate">批注</string>
+  <string name="image_preview_draw">画图</string>
+  <string name="image_preview_annotation_text">批注内容</string>
+  <string name="image_preview_save_failed">图片附件保存失败</string>
 </resources>

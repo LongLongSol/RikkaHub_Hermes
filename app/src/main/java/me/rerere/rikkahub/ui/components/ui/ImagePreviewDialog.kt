@@ -1,19 +1,29 @@
 package me.rerere.rikkahub.ui.components.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -21,8 +31,8 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import coil3.compose.rememberAsyncImagePainter
-import me.rerere.ui.toast.ToastType
 import com.jvziyaoyao.scale.image.pager.ImagePager
+import com.jvziyaoyao.scale.image.viewer.AnyComposable
 import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
@@ -30,14 +40,15 @@ import me.rerere.hugeicons.stroke.Download01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
 
 @Composable
 fun ImagePreviewDialog(
     images: List<String>,
     initialPage: Int = 0,
-    // 底部操作栏里额外的按钮，参数是当前页
-    actions: @Composable RowScope.(page: Int) -> Unit = {},
+    toolbar: (@Composable RowScope.(page: Int) -> Unit)? = null,
+    imageOverlay: (@Composable (page: Int, imageSize: Size) -> Unit)? = null,
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -59,18 +70,35 @@ fun ImagePreviewDialog(
                 pagerState = state,
                 imageLoader = { index ->
                     val painter = rememberAsyncImagePainter(images[index])
-                    return@ImagePager Pair(painter, painter.intrinsicSize)
+                    val imageSize = painter.intrinsicSize
+                    val model = if (imageOverlay == null) painter else AnyComposable {
+                        Box(Modifier.fillMaxSize()) {
+                            Image(painter, contentDescription = null, modifier = Modifier.fillMaxSize())
+                            imageOverlay(index, imageSize)
+                        }
+                    }
+                    Pair(model, imageSize)
                 },
             )
 
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .zIndex(1f)
-                    .padding(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            val toolbarModifier = Modifier.align(Alignment.BottomCenter).zIndex(1f).padding(8.dp)
+            if (toolbar != null) {
+                Surface(
+                    modifier = toolbarModifier.widthIn(max = 420.dp).fillMaxWidth(),
+                    shape = RoundedCornerShape(24.dp),
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(
+                            modifier = Modifier.height(48.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            toolbar(state.currentPage)
+                        }
+                    }
+                }
+            } else {
                 IconButton(
+                    modifier = toolbarModifier,
                     onClick = {
                         lifecycleOwner.lifecycleScope.launch {
                             // 保存完成前一直显示，结束后收起，避免和结果提示叠在一起
@@ -94,7 +122,6 @@ fun ImagePreviewDialog(
                 ) {
                     Icon(HugeIcons.Download01, null, tint = Color.White)
                 }
-                actions(state.currentPage)
             }
         }
     }

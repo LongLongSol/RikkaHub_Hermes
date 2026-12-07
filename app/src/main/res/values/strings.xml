@@ -2044,4 +2044,8 @@
   <string name="right_browser_enter_fullscreen">Enter full screen</string>
   <string name="right_browser_exit_fullscreen">Exit full screen</string>
   <string name="right_browser_resize_panel">Resize right panel</string>
+  <string name="image_preview_annotate">Annotate</string>
+  <string name="image_preview_draw">Draw</string>
+  <string name="image_preview_annotation_text">Annotation text</string>
+  <string name="image_preview_save_failed">Could not save the image attachment</string>
 </resources>

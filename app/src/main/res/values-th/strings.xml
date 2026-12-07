@@ -1944,4 +1944,8 @@
   <string name="setting_display_page_compact_preview_border_desc">แสดงตัวอย่าง SVG, HTML และ Mermaid โดยไม่มีกรอบการ์ดหรือแถบหัวเรื่อง และแสดงตาราง Markdown โดยไม่มีเส้นขอบด้านนอก</string>
   <string name="setting_display_page_auto_preview_html_svg_title">เปิดใช้การเรนเดอร์ HTML อัตโนมัติ</string>
   <string name="setting_display_page_auto_preview_html_svg_desc">แสดงตัวอย่างบล็อกโค้ด HTML โดยอัตโนมัติระหว่างสร้างคำตอบ</string>
+  <string name="image_preview_annotate">ใส่คำอธิบาย</string>
+  <string name="image_preview_draw">วาด</string>
+  <string name="image_preview_annotation_text">ข้อความคำอธิบาย</string>
+  <string name="image_preview_save_failed">บันทึกไฟล์ภาพแนบไม่สำเร็จ</string>
 </resources>
