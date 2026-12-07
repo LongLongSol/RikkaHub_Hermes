@@ -123,6 +123,8 @@ fun ChatDrawerContent(
     settings: Settings,
     current: Conversation,
     onCloseDrawer: () -> Unit = {},
+    onEditTitle: (Conversation) -> Unit = {},
+    onExport: (Conversation) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -455,9 +457,8 @@ fun ChatDrawerContent(
                 onClick = {
                     navigateToChatPage(navController, it.id)
                 },
-                onRegenerateTitle = {
-                    vm.generateTitle(it, true)
-                },
+                onEditTitle = onEditTitle,
+                onExport = onExport,
                 onDelete = {
                     scope.launch {
                         val deleted = vm.deleteConversationAndCheck(it)
