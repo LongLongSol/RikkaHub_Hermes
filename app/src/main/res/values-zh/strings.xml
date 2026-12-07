@@ -2067,4 +2067,13 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_hermes_projects_load_failed">无法同步 Hermes 项目列表</string>
   <string name="chat_page_hermes_project_empty">该项目暂无对话</string>
   <string name="chat_page_conversations_loading">正在加载对话…</string>
+  <string name="left_drawer_resize_panel">调整左屏宽度</string>
+  <string name="chat_page_hermes_projects_create">新建项目</string>
+  <string name="chat_page_hermes_project_name_placeholder">项目名称</string>
+  <string name="chat_page_hermes_project_name_empty">项目名称不能为空</string>
+  <string name="chat_page_hermes_project_create_confirm">创建</string>
+  <string name="chat_page_hermes_project_create_success">项目已创建</string>
+  <string name="chat_page_hermes_project_create_failed">新建项目失败</string>
+  <string name="chat_page_hermes_project_create_unavailable">未连接到 Hermes 网关</string>
+  <string name="chat_page_hermes_project_create_unsupported">当前 Hermes 网关版本暂不支持新建项目</string>
 </resources>

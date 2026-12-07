@@ -2065,4 +2065,13 @@
   <string name="chat_page_hermes_projects_load_failed">Could not sync projects from Hermes.</string>
   <string name="chat_page_hermes_project_empty">No conversations in this project</string>
   <string name="chat_page_conversations_loading">Loading conversations…</string>
+  <string name="left_drawer_resize_panel">Resize left panel</string>
+  <string name="chat_page_hermes_projects_create">New project</string>
+  <string name="chat_page_hermes_project_name_placeholder">Project name</string>
+  <string name="chat_page_hermes_project_name_empty">Project name cannot be empty.</string>
+  <string name="chat_page_hermes_project_create_confirm">Create</string>
+  <string name="chat_page_hermes_project_create_success">Project created</string>
+  <string name="chat_page_hermes_project_create_failed">Could not create project.</string>
+  <string name="chat_page_hermes_project_create_unavailable">Hermes gateway is not connected.</string>
+  <string name="chat_page_hermes_project_create_unsupported">This Hermes gateway version does not support creating projects.</string>
 </resources>

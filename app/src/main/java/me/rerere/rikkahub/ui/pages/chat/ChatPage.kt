@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -104,6 +105,8 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -253,6 +256,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         )
     }
     var rightBrowserWidthFraction by rememberSaveable { mutableStateOf<Float?>(null) }
+    var leftDrawerWidthDp by rememberSaveable { mutableStateOf(LeftDrawerDefaultWidth.value) }
 
     // 进入大屏（永久抽屉）模式时重置抽屉状态为关闭，
     // 避免从横屏旋转回竖屏后，模态抽屉残留为打开状态且无法关闭（#1304）
@@ -316,48 +320,95 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     when {
         isBigScreen -> {
-            PermanentNavigationDrawer(
-                drawerContent = {
-                    ChatDrawerContent(
-                        navController = navController,
-                        current = conversation,
-                        vm = vm,
-                        settings = setting,
-                        onEditTitle = { target ->
-                            titleEditState.open(
-                                TitleEditTarget(
-                                    conversationId = target.id,
-                                    title = target.title,
+            val density = LocalDensity.current
+            val leftDrawerWidth = leftDrawerWidthDp.dp.coerceIn(LeftDrawerMinWidth, LeftDrawerMaxWidth)
+            val leftResizeLabel = stringResource(R.string.left_drawer_resize_panel)
+            var draggingLeftDrawer by remember { mutableStateOf(false) }
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                PermanentNavigationDrawer(
+                    drawerContent = {
+                        ChatDrawerContent(
+                            navController = navController,
+                            current = conversation,
+                            vm = vm,
+                            settings = setting,
+                            drawerWidth = leftDrawerWidth,
+                            permanent = true,
+                            onEditTitle = { target ->
+                                titleEditState.open(
+                                    TitleEditTarget(
+                                        conversationId = target.id,
+                                        title = target.title,
+                                    )
                                 )
-                            )
-                        },
-                        onExport = { target -> exportConversation(target) },
+                            },
+                            onExport = { target -> exportConversation(target) },
+                        )
+                    }
+                ) {
+                    ChatPageContent(
+                        onStartVoiceMode = startVoiceMode,
+                        inputState = inputState,
+                        loadingJob = loadingJob,
+                        processingStatus = processingStatus,
+                        setting = setting,
+                        conversation = conversation,
+                        drawerState = drawerState,
+                        navController = navController,
+                        vm = vm,
+                        chatListState = chatListState,
+                        assistant = assistant,
+                        currentChatModel = currentChatModel,
+                        bigScreen = true,
+                        rightBrowserPresentation = rightBrowserPresentation,
+                        onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                        rightBrowserWidthFraction = rightBrowserWidthFraction,
+                        onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
+                        errors = errors,
+                        sideQuestionRoute = sideQuestionRoute,
+                        onDismissError = { vm.dismissError(it) },
+                        onClearAllErrors = { vm.clearAllErrors() },
                     )
                 }
-            ) {
-                ChatPageContent(
-                    onStartVoiceMode = startVoiceMode,
-                    inputState = inputState,
-                    loadingJob = loadingJob,
-                    processingStatus = processingStatus,
-                    setting = setting,
-                    conversation = conversation,
-                    drawerState = drawerState,
-                    navController = navController,
-                    vm = vm,
-                    chatListState = chatListState,
-                    assistant = assistant,
-                    currentChatModel = currentChatModel,
-                    bigScreen = true,
-                    rightBrowserPresentation = rightBrowserPresentation,
-                    onRightBrowserPresentationChange = { rightBrowserPresentation = it },
-                    rightBrowserWidthFraction = rightBrowserWidthFraction,
-                    onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
-                    errors = errors,
-                    sideQuestionRoute = sideQuestionRoute,
-                    onDismissError = { vm.dismissError(it) },
-                    onClearAllErrors = { vm.clearAllErrors() },
-                )
+
+                val leftDividerX = (leftDrawerWidth - LeftDrawerDividerOverlapLeft).coerceAtLeast(0.dp)
+                Box(
+                    modifier = Modifier
+                        .align(AbsoluteAlignment.CenterLeft)
+                        .absoluteOffset { IntOffset(x = with(density) { leftDividerX.roundToPx() }, y = 0) }
+                        .fillMaxHeight()
+                        .width(LeftDrawerDividerTouchWidth)
+                        .draggable(
+                            orientation = Orientation.Horizontal,
+                            state = rememberDraggableState { deltaPx ->
+                                val deltaDp = with(density) { deltaPx.toDp().value }
+                                leftDrawerWidthDp = (leftDrawerWidthDp + deltaDp)
+                                    .coerceIn(LeftDrawerMinWidth.value, LeftDrawerMaxWidth.value)
+                            },
+                            onDragStarted = { draggingLeftDrawer = true },
+                            onDragStopped = { draggingLeftDrawer = false },
+                        )
+                        .semantics {
+                            contentDescription = leftResizeLabel
+                            val range = LeftDrawerMinWidth.value..LeftDrawerMaxWidth.value
+                            progressBarRangeInfo = ProgressBarRangeInfo(leftDrawerWidth.value, range)
+                            setProgress { value ->
+                                leftDrawerWidthDp = value.coerceIn(range)
+                                true
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (draggingLeftDrawer) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 4.dp, height = 48.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)),
+                        )
+                    }
+                }
             }
         }
 
@@ -461,12 +512,21 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     )
 }
 
+private val LeftDrawerDefaultWidth = 300.dp
+private val LeftDrawerMinWidth = 240.dp
+private val LeftDrawerMaxWidth = 420.dp
+private val LeftDrawerDividerTouchWidth = 20.dp
+private val LeftDrawerDividerOverlapLeft = 8.dp
+
 private val RightBrowserDefaultWidth = 300.dp
 private val RightBrowserMinWidth = 260.dp
-private val RightBrowserDividerWidth = 8.dp
+private val RightBrowserDividerWidth = 12.dp
+private val RightBrowserDividerOverlapRight = 8.dp
+private val RightBrowserDividerTouchWidth = RightBrowserDividerWidth + RightBrowserDividerOverlapRight
 private val RightBrowserSwipeEdgeWidth = 32.dp
 private val RightBrowserBackExclusionHeight = 160.dp
 private const val RightBrowserMaxWidthFraction = 0.6f
+private const val RightBrowserFullscreenThresholdFraction = 0.75f
 private const val RightBrowserSlideMillis = 250
 
 private fun Modifier.openRightBrowserOnEdgeSwipe(
@@ -644,7 +704,7 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
-    BackHandler(!bigScreen && rightBrowserOpen) {
+    BackHandler((!bigScreen && rightBrowserOpen) || (bigScreen && rightBrowserFullscreen)) {
         onRightBrowserPresentationChange(
             if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
         )
@@ -694,19 +754,31 @@ private fun ChatPageContent(
                 .clipToBounds(),
         ) {
             val splitWidth = (maxWidth - RightBrowserDividerWidth).coerceAtLeast(0.dp)
-            val maxPanelWidth = splitWidth * RightBrowserMaxWidthFraction
+            val maxPanelWidth = (maxWidth * RightBrowserMaxWidthFraction).coerceAtMost(splitWidth)
             val minPanelWidth = RightBrowserMinWidth.coerceAtMost(maxPanelWidth)
+            val fullscreenThresholdWidth = maxWidth * RightBrowserFullscreenThresholdFraction
             fun splitPanelWidth(fraction: Float?) =
                 (fraction?.let { splitWidth * it } ?: RightBrowserDefaultWidth)
                     .coerceIn(minPanelWidth, maxPanelWidth)
 
-            val panelWidth = if (bigScreen) {
+            val dockedPanelWidth = if (bigScreen) {
                 splitPanelWidth(rightBrowserWidthFraction)
             } else {
                 RightBrowserDefaultWidth.coerceAtMost(maxWidth)
             }
             val showSplit = bigScreen && rightBrowserInPanel && splitWidth > 0.dp
-            val centerRightInset = if (showSplit) panelWidth + RightBrowserDividerWidth else 0.dp
+            var draggingRightWidth by remember { mutableStateOf<Dp?>(null) }
+            LaunchedEffect(showSplit) {
+                if (!showSplit) draggingRightWidth = null
+            }
+            val effectivePanelWidth = if (showSplit) draggingRightWidth ?: dockedPanelWidth else dockedPanelWidth
+            val reachedFullscreenThreshold =
+                draggingRightWidth != null && (draggingRightWidth ?: 0.dp) >= fullscreenThresholdWidth
+            val centerRightInset = if (showSplit) {
+                (effectivePanelWidth + RightBrowserDividerWidth).coerceAtMost(maxWidth)
+            } else {
+                0.dp
+            }
             val centerObscured = rightBrowserOpen && (!bigScreen || rightBrowserFullscreen)
             Box(
                 modifier = Modifier
@@ -1054,37 +1126,6 @@ private fun ChatPageContent(
                 )
             }
 
-            if (showSplit) {
-                val density = LocalDensity.current
-                val resizeLabel = stringResource(R.string.right_browser_resize_panel)
-                val fractionRange = (minPanelWidth / splitWidth)..RightBrowserMaxWidthFraction
-                Box(
-                    modifier = Modifier
-                        .align(AbsoluteAlignment.CenterRight)
-                        .absolutePadding(right = panelWidth)
-                        .fillMaxHeight()
-                        .width(RightBrowserDividerWidth)
-                        .draggable(
-                            orientation = Orientation.Horizontal,
-                            state = rememberDraggableState { delta ->
-                                onRightBrowserWidthFractionChange { fraction ->
-                                    val width = splitPanelWidth(fraction)
-                                    (width - with(density) { delta.toDp() })
-                                        .coerceIn(minPanelWidth, maxPanelWidth) / splitWidth
-                                }
-                            },
-                        )
-                        .semantics {
-                            contentDescription = resizeLabel
-                            progressBarRangeInfo = ProgressBarRangeInfo(panelWidth / splitWidth, fractionRange)
-                            setProgress { fraction ->
-                                onRightBrowserWidthFractionChange { fraction.coerceIn(fractionRange) }
-                                true
-                            }
-                        },
-                )
-            }
-
             rightBrowserTransition.AnimatedVisibility(
                 visible = { it != RightBrowserPresentation.CLOSED },
                 modifier = Modifier.align(AbsoluteAlignment.CenterRight),
@@ -1132,9 +1173,96 @@ private fun ChatPageContent(
                             if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.FULLSCREEN,
                         )
                     },
-                    onExitRightScreen = ::closeRightBrowser,
-                    modifier = Modifier.width(if (fullWidth) maxWidth else panelWidth),
+                    onExitRightScreen = {
+                        if (bigScreen && rightBrowserFullscreen) {
+                            onRightBrowserPresentationChange(RightBrowserPresentation.PANEL)
+                        } else {
+                            closeRightBrowser()
+                        }
+                    },
+                    modifier = Modifier.width(if (fullWidth) maxWidth else effectivePanelWidth),
                 )
+            }
+
+            if (showSplit) {
+                val density = LocalDensity.current
+                val resizeLabel = stringResource(R.string.right_browser_resize_panel)
+                val minFraction = (minPanelWidth / splitWidth).coerceIn(0f, 1f)
+                val maxFraction = (maxPanelWidth / splitWidth).coerceIn(minFraction, 1f)
+                val fractionRange = minFraction..maxFraction
+                val latestDockedPanelWidth by rememberUpdatedState(dockedPanelWidth)
+                val latestMinPanelWidth by rememberUpdatedState(minPanelWidth)
+                val latestMaxPanelWidth by rememberUpdatedState(maxPanelWidth)
+                val latestMaxWidth by rememberUpdatedState(maxWidth)
+                val latestSplitWidth by rememberUpdatedState(splitWidth)
+                val latestFullscreenThreshold by rememberUpdatedState(fullscreenThresholdWidth)
+                val latestFractionRange by rememberUpdatedState(fractionRange)
+                val latestOnWidthFractionChange by rememberUpdatedState(onRightBrowserWidthFractionChange)
+                val dividerLeftDp = (maxWidth - effectivePanelWidth - RightBrowserDividerWidth)
+                    .coerceIn(0.dp, (maxWidth - RightBrowserDividerTouchWidth).coerceAtLeast(0.dp))
+                Box(
+                    modifier = Modifier
+                        .align(AbsoluteAlignment.CenterLeft)
+                        .absoluteOffset { IntOffset(x = with(density) { dividerLeftDp.roundToPx() }, y = 0) }
+                        .fillMaxHeight()
+                        .width(RightBrowserDividerTouchWidth)
+                        .draggable(
+                            orientation = Orientation.Horizontal,
+                            state = rememberDraggableState { deltaPx ->
+                                val current = draggingRightWidth ?: latestDockedPanelWidth
+                                draggingRightWidth = (current - with(density) { deltaPx.toDp() })
+                                    .coerceIn(latestMinPanelWidth, latestMaxWidth)
+                            },
+                            onDragStarted = {
+                                draggingRightWidth = latestDockedPanelWidth
+                            },
+                            onDragStopped = {
+                                val finalWidth = draggingRightWidth
+                                draggingRightWidth = null
+                                if (finalWidth != null) {
+                                    if (finalWidth >= latestFullscreenThreshold) {
+                                        changeRightBrowserPresentation(RightBrowserPresentation.FULLSCREEN)
+                                    } else {
+                                        val settled = finalWidth.coerceIn(latestMinPanelWidth, latestMaxPanelWidth)
+                                        val targetSplit = latestSplitWidth
+                                        if (targetSplit > 0.dp) {
+                                            val targetRange = latestFractionRange
+                                            latestOnWidthFractionChange {
+                                                (settled / targetSplit).coerceIn(targetRange)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .semantics {
+                            contentDescription = resizeLabel
+                            progressBarRangeInfo = ProgressBarRangeInfo(
+                                (effectivePanelWidth / splitWidth).coerceIn(fractionRange),
+                                fractionRange,
+                            )
+                            setProgress { fraction ->
+                                onRightBrowserWidthFractionChange { fraction.coerceIn(fractionRange) }
+                                true
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (draggingRightWidth != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 4.dp, height = 48.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (reachedFullscreenThreshold) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+                                    },
+                                ),
+                        )
+                    }
+                }
             }
         }
 
