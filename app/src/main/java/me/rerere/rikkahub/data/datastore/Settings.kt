@@ -226,3 +226,33 @@ data class BackupReminderConfig(
     val intervalDays: Int = 7,
     val lastBackupTime: Long = 0L,
 )
+
+@Serializable
+data class HermesProjectSessionCache(
+    val id: String = "",
+    val title: String = "",
+    val preview: String = "",
+    val startedAt: Double = 0.0,
+    val lastActive: Double = 0.0,
+    val messageCount: Int = 0,
+    val source: String = "",
+    val pinned: Boolean = false,
+)
+
+@Serializable
+data class HermesProjectCacheItem(
+    val id: String = "",
+    val name: String = "",
+    val repos: List<String> = emptyList(),
+    val lanes: List<String> = emptyList(),
+    val sessionCount: Int = 0,
+    val previewSessions: List<HermesProjectSessionCache> = emptyList(),
+)
+
+@Serializable
+data class HermesProjectsTreeCache(
+    val projects: List<HermesProjectCacheItem> = emptyList(),
+    val activeId: String? = null,
+    val scopedSessionIds: List<String> = emptyList(),
+    val fetchedAtEpochMillis: Long = 0L,
+)

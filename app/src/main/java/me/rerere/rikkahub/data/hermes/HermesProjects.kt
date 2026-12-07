@@ -1,0 +1,607 @@
+package me.rerere.rikkahub.data.hermes
+
+import android.app.Application
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.ai.provider.providers.hermes.HermesRpcException
+import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
+import me.rerere.ai.provider.providers.hermes.parseHermesSessionSummary
+import me.rerere.common.http.await
+import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
+import me.rerere.rikkahub.data.datastore.HermesProjectCacheItem
+import me.rerere.rikkahub.data.datastore.HermesProjectSessionCache
+import me.rerere.rikkahub.data.datastore.HermesProjectsTreeCache
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.logging.HttpLoggingInterceptor
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "HermesProjects"
+const val HERMES_PROJECTS_CACHE_TTL_MS = 60_000L
+private const val DEFAULT_PREVIEW_LIMIT = 5
+private const val DEFAULT_SESSION_LIMIT = 200
+private const val RPC_TIMEOUT_MS = 30_000L
+
+data class HermesProjectSession(
+    val id: String,
+    val title: String,
+    val preview: String = "",
+    val startedAt: Double = 0.0,
+    val lastActive: Double = startedAt,
+    val messageCount: Int = 0,
+    val source: String = "",
+    val pinned: Boolean = false,
+) {
+    fun displayTitle(fallback: String): String =
+        title.trim()
+            .ifBlank { preview.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(48).orEmpty() }
+            .ifBlank { fallback }
+
+    fun toSessionSummary(): HermesSessionSummary = HermesSessionSummary(
+        id = id,
+        title = title,
+        preview = preview,
+        startedAt = startedAt,
+        messageCount = messageCount,
+        lastActive = lastActive,
+        source = source,
+        pinned = pinned,
+    )
+}
+
+data class HermesProjectGroup(
+    val id: String,
+    val name: String,
+    val repos: List<String> = emptyList(),
+    val lanes: List<String> = emptyList(),
+    val sessionCount: Int = 0,
+    val previewSessions: List<HermesProjectSession> = emptyList(),
+)
+
+data class HermesProjectsTree(
+    val projects: List<HermesProjectGroup> = emptyList(),
+    val activeId: String? = null,
+    val scopedSessionIds: Set<String> = emptySet(),
+    val fetchedAtEpochMillis: Long = 0L,
+)
+
+data class HermesProjectsFetchResult(
+    val tree: HermesProjectsTree?,
+    val fromCache: Boolean,
+    val isStale: Boolean,
+    val unsupported: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+data class HermesProjectSessionsFetchResult(
+    val sessions: List<HermesProjectSession>,
+    val fromCache: Boolean,
+    val isStale: Boolean,
+    val errorMessage: String? = null,
+)
+
+fun HermesProjectsTree.toCache(): HermesProjectsTreeCache = HermesProjectsTreeCache(
+    projects = projects.map { project ->
+        HermesProjectCacheItem(
+            id = project.id,
+            name = project.name,
+            repos = project.repos,
+            lanes = project.lanes,
+            sessionCount = project.sessionCount,
+            previewSessions = project.previewSessions.map { session ->
+                HermesProjectSessionCache(
+                    id = session.id,
+                    title = session.title,
+                    preview = session.preview,
+                    startedAt = session.startedAt,
+                    lastActive = session.lastActive,
+                    messageCount = session.messageCount,
+                    source = session.source,
+                    pinned = session.pinned,
+                )
+            },
+        )
+    },
+    activeId = activeId,
+    scopedSessionIds = scopedSessionIds.toList(),
+    fetchedAtEpochMillis = fetchedAtEpochMillis,
+)
+
+fun HermesProjectsTreeCache.toDomain(): HermesProjectsTree = HermesProjectsTree(
+    projects = projects.mapNotNull { item ->
+        val id = item.id.trim()
+        if (id.isEmpty()) return@mapNotNull null
+        HermesProjectGroup(
+            id = id,
+            name = item.name.trim().ifEmpty { id },
+            repos = item.repos,
+            lanes = item.lanes,
+            sessionCount = item.sessionCount.coerceAtLeast(0),
+            previewSessions = item.previewSessions.mapNotNull { session ->
+                val sessionId = session.id.trim()
+                if (sessionId.isEmpty()) return@mapNotNull null
+                HermesProjectSession(
+                    id = sessionId,
+                    title = session.title,
+                    preview = session.preview,
+                    startedAt = session.startedAt,
+                    lastActive = session.lastActive,
+                    messageCount = session.messageCount,
+                    source = session.source,
+                    pinned = session.pinned,
+                )
+            }.distinctBy { it.id },
+        )
+    }.distinctBy { it.id },
+    activeId = activeId?.trim()?.takeIf { it.isNotEmpty() },
+    scopedSessionIds = scopedSessionIds.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet(),
+    fetchedAtEpochMillis = fetchedAtEpochMillis,
+)
+
+/**
+ * Hermes 项目分组读同步与两级缓存（内存 + DataStore）：
+ * - 分组事实的唯一权威在 Hermes 网关（`projects.tree` 与 `projects.project_sessions`），
+ *   客户端仅做展示与缓存，不在本地另建会与服务端冲突的分组；
+ * - 60 秒内复用内存/DataStore 缓存，避免每次切会话或频繁展开抽屉重复拉取；
+ * - 网关不可达时保留缓存并标记 `isStale = true`，供 UI 标注可能是旧数据；
+ * - TODO: 写操作（`projects.create` / `projects.archive` / `projects.delete` / `projects.set_active`
+ *   及会话归属变更）本轮未实现；后续实现时必须先调网关 RPC，成功后再强制刷新 `projects.tree`。
+ */
+class HermesProjectsStore(
+    private val context: Application,
+    private val settingsStore: SettingsStore,
+    private val httpClient: OkHttpClient,
+    private val ttlMs: Long = HERMES_PROJECTS_CACHE_TTL_MS,
+) {
+    private data class CachedProjectSessions(
+        val sessions: List<HermesProjectSession>,
+        val fetchedAtEpochMillis: Long,
+    )
+
+    private val treeMemoryCache = ConcurrentHashMap<String, HermesProjectsTree>()
+    private val projectSessionsMemoryCache = ConcurrentHashMap<String, CachedProjectSessions>()
+    private val treeRefreshLocks = ConcurrentHashMap<String, Mutex>()
+    private val projectSessionsLocks = ConcurrentHashMap<String, Mutex>()
+
+    fun cacheKeyFor(provider: ProviderSetting.Hermes): String =
+        "${provider.id}|${provider.baseUrl.trimEnd('/')}"
+
+    /** 读取已有缓存（先内存后 DataStore），不触发网络请求。 */
+    suspend fun loadCachedTree(provider: ProviderSetting.Hermes): HermesProjectsTree? {
+        val key = cacheKeyFor(provider)
+        treeMemoryCache[key]?.let { return it }
+        val persisted = runCatching {
+            settingsStore.hermesProjectsCacheFlow.first()[key]
+        }.getOrNull() ?: return null
+        return persisted.toDomain().also { treeMemoryCache[key] = it }
+    }
+
+    /**
+     * 拉取或复用缓存的 `projects.tree`。
+     * 在 [ttlMs] 窗口内且 `force = false` 时直接复用缓存，不发 RPC。
+     */
+    suspend fun fetchOrRefreshTree(
+        provider: ProviderSetting.Hermes,
+        force: Boolean = false,
+        previewLimit: Int = DEFAULT_PREVIEW_LIMIT,
+        sessionLimit: Int = DEFAULT_SESSION_LIMIT,
+    ): HermesProjectsFetchResult {
+        val key = cacheKeyFor(provider)
+        if (!force) {
+            val memCached = treeMemoryCache[key]
+            if (memCached != null && isWithinTtl(memCached.fetchedAtEpochMillis)) {
+                return HermesProjectsFetchResult(
+                    tree = memCached,
+                    fromCache = true,
+                    isStale = false,
+                )
+            }
+        }
+
+        val mutex = treeRefreshLocks.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock {
+            val cached = loadCachedTree(provider)
+            if (!force && cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
+                return@withLock HermesProjectsFetchResult(
+                    tree = cached,
+                    fromCache = true,
+                    isStale = false,
+                )
+            }
+            try {
+                val fresh = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
+                    rpc.fetchTree(
+                        previewLimit = previewLimit,
+                        sessionLimit = sessionLimit,
+                    )
+                }
+                treeMemoryCache[key] = fresh
+                settingsStore.updateHermesProjectsCache(key, fresh.toCache())
+                HermesProjectsFetchResult(
+                    tree = fresh,
+                    fromCache = false,
+                    isStale = false,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesRpcException) {
+                if (e.isMethodNotFound()) {
+                    Log.i(TAG, "Hermes gateway does not expose projects.tree, skipping project groups")
+                    HermesProjectsFetchResult(
+                        tree = null,
+                        fromCache = false,
+                        isStale = false,
+                        unsupported = true,
+                    )
+                } else {
+                    Log.w(TAG, "Hermes projects.tree RPC failed for ${provider.id}", e)
+                    HermesProjectsFetchResult(
+                        tree = cached,
+                        fromCache = cached != null,
+                        isStale = cached != null,
+                        errorMessage = formatProjectError(e),
+                    )
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to refresh Hermes projects.tree for ${provider.id}", e)
+                HermesProjectsFetchResult(
+                    tree = cached,
+                    fromCache = cached != null,
+                    isStale = cached != null,
+                    errorMessage = formatProjectError(e),
+                )
+            }
+        }
+    }
+
+    /**
+     * 拉取指定项目下的完整会话列表（`projects.project_sessions`），带 60 秒内存缓存；
+     * 网关不可达时回退到最近缓存或 `projects.tree` 里的 `preview_sessions` 并标注 `isStale = true`。
+     */
+    suspend fun loadProjectSessions(
+        provider: ProviderSetting.Hermes,
+        projectId: String,
+        fallbackPreview: List<HermesProjectSession> = emptyList(),
+        force: Boolean = false,
+    ): HermesProjectSessionsFetchResult {
+        val key = "${cacheKeyFor(provider)}|$projectId"
+        if (!force) {
+            val cached = projectSessionsMemoryCache[key]
+            if (cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
+                return HermesProjectSessionsFetchResult(
+                    sessions = cached.sessions,
+                    fromCache = true,
+                    isStale = false,
+                )
+            }
+        }
+
+        val mutex = projectSessionsLocks.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock {
+            val cached = projectSessionsMemoryCache[key]
+            if (!force && cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
+                return@withLock HermesProjectSessionsFetchResult(
+                    sessions = cached.sessions,
+                    fromCache = true,
+                    isStale = false,
+                )
+            }
+            try {
+                val sessions = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
+                    rpc.fetchProjectSessions(projectId)
+                }
+                projectSessionsMemoryCache[key] = CachedProjectSessions(
+                    sessions = sessions,
+                    fetchedAtEpochMillis = System.currentTimeMillis(),
+                )
+                HermesProjectSessionsFetchResult(
+                    sessions = sessions,
+                    fromCache = false,
+                    isStale = false,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to load Hermes project_sessions for $projectId", e)
+                val fallback = cached?.sessions ?: fallbackPreview
+                HermesProjectSessionsFetchResult(
+                    sessions = fallback,
+                    fromCache = cached != null || fallbackPreview.isNotEmpty(),
+                    isStale = cached != null || fallbackPreview.isNotEmpty(),
+                    errorMessage = formatProjectError(e),
+                )
+            }
+        }
+    }
+
+    fun getCachedProjectSessions(
+        provider: ProviderSetting.Hermes,
+        projectId: String,
+    ): List<HermesProjectSession>? = projectSessionsMemoryCache["${cacheKeyFor(provider)}|$projectId"]?.sessions
+
+    fun invalidateMemoryCache() {
+        treeMemoryCache.clear()
+        projectSessionsMemoryCache.clear()
+    }
+
+    private fun isWithinTtl(fetchedAtEpochMillis: Long): Boolean {
+        if (fetchedAtEpochMillis <= 0L) return false
+        val age = System.currentTimeMillis() - fetchedAtEpochMillis
+        return age in 0 until ttlMs
+    }
+
+    private fun HermesRpcException.isMethodNotFound(): Boolean =
+        code == -32601L || message.orEmpty().let {
+            it.contains("unknown method", ignoreCase = true) ||
+                it.contains("method not found", ignoreCase = true) ||
+                "-32601" in it
+        }
+
+    private fun formatProjectError(error: Throwable): String =
+        error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "Hermes 网关不可达"
+}
+
+/**
+ * 轻量 JSON-RPC 客户端，复用 Hermes `/api/auth/ws-ticket` + `/api/ws` 认证握手，
+ * 调用 `projects.tree` 与 `projects.project_sessions`。
+ */
+internal class HermesProjectsRpc(
+    context: Application,
+    private val provider: ProviderSetting.Hermes,
+    private val client: OkHttpClient,
+) : AutoCloseable {
+    private val credentials = HermesCredentialStore.forContext(context)
+    private val baseUrl = provider.baseUrl.trimEnd('/')
+    private val callMutex = Mutex()
+    private lateinit var token: String
+    private lateinit var socket: WebSocket
+    private val ready = CompletableDeferred<Unit>()
+    private var nextId = 0L
+    @Volatile
+    private var pending: Pair<Long, CompletableDeferred<JsonObject>>? = null
+
+    suspend fun fetchTree(
+        previewLimit: Int = DEFAULT_PREVIEW_LIMIT,
+        sessionLimit: Int = DEFAULT_SESSION_LIMIT,
+    ): HermesProjectsTree {
+        val result = call(
+            method = "projects.tree",
+            params = buildJsonObject {
+                put("preview_limit", previewLimit)
+                put("session_limit", sessionLimit)
+            },
+        )
+        return parseProjectsTree(result, fetchedAtEpochMillis = System.currentTimeMillis())
+    }
+
+    suspend fun fetchProjectSessions(projectId: String): List<HermesProjectSession> {
+        val result = call(
+            method = "projects.project_sessions",
+            params = buildJsonObject {
+                put("project_id", projectId)
+            },
+        )
+        val rows = (result["sessions"] as? JsonArray)
+            ?: (result["items"] as? JsonArray)
+            ?: return emptyList()
+        return rows.filterIsInstance<JsonObject>()
+            .mapNotNull(::parseProjectSession)
+            .distinctBy { it.id }
+    }
+
+    private suspend fun call(method: String, params: JsonObject): JsonObject = callMutex.withLock {
+        if (!::socket.isInitialized) connect()
+        val id = ++nextId
+        val reply = CompletableDeferred<JsonObject>()
+        pending = id to reply
+        try {
+            val sent = socket.send(
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("method", method)
+                    put("params", params)
+                }.toString(),
+            )
+            if (!sent) throw IOException("发送 Hermes RPC 失败：$method")
+            val frame = withTimeoutOrNull(RPC_TIMEOUT_MS) { reply.await() }
+                ?: throw IOException("Hermes RPC 超时：$method")
+            val error = frame["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException(
+                    (error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.text("message") ?: "Hermes RPC 失败：$method",
+                    error["data"] as? JsonObject,
+                )
+            }
+            frame["result"] as? JsonObject ?: throw IOException("Hermes RPC 响应缺少 result：$method")
+        } finally {
+            pending = null
+        }
+    }
+
+    private suspend fun connect() {
+        token = HermesAuthClient.resolveSessionToken(credentials, provider, client).orEmpty()
+        val ticket = post("/api/auth/ws-ticket", buildJsonObject {}).text("ticket")
+            ?: throw IOException("Hermes 未返回 WebSocket 票据")
+        val request = Request.Builder()
+            .url("$baseUrl/api/ws")
+            .header("Sec-WebSocket-Protocol", "hermes-gateway-v1, hermes-gateway-ticket.$ticket")
+            .build()
+        val socketClient = client.newBuilder().apply {
+            // 避免短生命周期 WS 票据落进日志拦截器
+            interceptors().removeAll { it is HttpLoggingInterceptor }
+            networkInterceptors().removeAll { it is RequestLoggingInterceptor }
+        }.build()
+        socket = socketClient.newWebSocket(
+            request,
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+                    if (frame.text("method") == "event" &&
+                        (frame["params"] as? JsonObject)?.text("type") == "gateway.ready"
+                    ) {
+                        ready.complete(Unit)
+                    }
+                    val id = (frame["id"] as? JsonPrimitive)?.longOrNull
+                    pending?.takeIf { it.first == id }?.second?.complete(frame)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    fail(IOException("Hermes WebSocket 已关闭：$code"))
+                    webSocket.close(1000, null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    fail(IOException("Hermes WebSocket 已关闭：$code"))
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = fail(t)
+
+                private fun fail(error: Throwable) {
+                    ready.completeExceptionally(error)
+                    pending?.second?.completeExceptionally(error)
+                }
+            },
+        )
+        withTimeoutOrNull(RPC_TIMEOUT_MS) { ready.await() }
+            ?: throw IOException("Hermes WebSocket 握手超时")
+    }
+
+    private suspend fun post(path: String, body: JsonObject): JsonObject {
+        suspend fun send(): Response {
+            val request = Request.Builder()
+                .url(baseUrl + path)
+                .apply {
+                    if (token.isNotBlank()) header("Authorization", "Bearer $token")
+                }
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            val call = client.newCall(request)
+            call.timeout().timeout(30, TimeUnit.SECONDS)
+            return call.await()
+        }
+        var response = send()
+        if (response.code == 401) {
+            response.close()
+            token = HermesAuthClient.resolveSessionToken(credentials, provider, client, token)
+                ?: throw IOException("Hermes 凭据被拒绝")
+            response = send()
+        }
+        return response.use {
+            withContext(Dispatchers.IO) {
+                if (!it.isSuccessful) throw IOException("Hermes $path 返回 HTTP ${it.code}")
+                Json.parseToJsonElement(it.body.string()) as? JsonObject
+                    ?: throw IOException("Hermes $path 返回了无效 JSON")
+            }
+        }
+    }
+
+    override fun close() {
+        if (::socket.isInitialized) socket.close(1000, null)
+    }
+
+    companion object {
+        internal fun parseProjectsTree(
+            result: JsonObject,
+            fetchedAtEpochMillis: Long,
+        ): HermesProjectsTree {
+            val rawProjects = (result["projects"] as? JsonArray).orEmpty()
+            val projects = rawProjects.filterIsInstance<JsonObject>().mapNotNull { row ->
+                val id = row.text("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val name = row.text("name")?.trim()?.takeIf { it.isNotEmpty() } ?: id
+                val repos = (row["repos"] as? JsonArray)?.mapNotNull(::extractElementLabel).orEmpty()
+                val lanes = (row["lanes"] as? JsonArray)?.mapNotNull(::extractElementLabel).orEmpty()
+                val previews = (row["preview_sessions"] as? JsonArray)
+                    ?.filterIsInstance<JsonObject>()
+                    ?.mapNotNull(::parseProjectSession)
+                    ?.distinctBy { it.id }
+                    .orEmpty()
+                val sessionCount = (row["session_count"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0)
+                    ?: previews.size
+                HermesProjectGroup(
+                    id = id,
+                    name = name,
+                    repos = repos,
+                    lanes = lanes,
+                    sessionCount = sessionCount,
+                    previewSessions = previews,
+                )
+            }.distinctBy { it.id }
+            val activeId = result.text("active_id")?.trim()?.takeIf { it.isNotEmpty() }
+            val scopedSessionIds = (result["scoped_session_ids"] as? JsonArray)
+                ?.mapNotNull { element ->
+                    (element as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                ?.toSet()
+                .orEmpty()
+            return HermesProjectsTree(
+                projects = projects,
+                activeId = activeId,
+                scopedSessionIds = scopedSessionIds,
+                fetchedAtEpochMillis = fetchedAtEpochMillis,
+            )
+        }
+
+        internal fun parseProjectSession(row: JsonObject): HermesProjectSession? {
+            val summary = parseHermesSessionSummary(row) ?: run {
+                val fallbackId = row.text("session_id")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+                parseHermesSessionSummary(JsonObject(row + ("id" to JsonPrimitive(fallbackId))))
+            } ?: return null
+            return HermesProjectSession(
+                id = summary.id,
+                title = summary.title,
+                preview = summary.preview,
+                startedAt = summary.startedAt,
+                lastActive = summary.effectiveUpdatedAt,
+                messageCount = summary.messageCount,
+                source = summary.source,
+                pinned = summary.pinned,
+            )
+        }
+
+        private fun extractElementLabel(element: JsonElement): String? = when (element) {
+            is JsonPrimitive -> element.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            is JsonObject -> {
+                (element.text("name")
+                    ?: element.text("label")
+                    ?: element.text("path")
+                    ?: element.text("id"))
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            }
+            else -> null
+        }
+    }
+}
+
+private fun JsonObject.text(key: String): String? =
+    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull

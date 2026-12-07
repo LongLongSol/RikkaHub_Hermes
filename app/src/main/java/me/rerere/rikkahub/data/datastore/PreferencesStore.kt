@@ -40,6 +40,7 @@ import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
@@ -190,6 +191,9 @@ class SettingsStore internal constructor(
         // Hermes Bot Chat 本地会话 ID 缓存（按 providerId|profileKey 映射）
         val HERMES_BOT_CHAT_SESSIONS = stringPreferencesKey("hermes_bot_chat_sessions")
 
+        // Hermes 项目分组缓存（按 providerId|baseUrl 映射 JSON，权威来源在 Hermes 网关）
+        val HERMES_PROJECTS_CACHE = stringPreferencesKey("hermes_projects_cache")
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
@@ -247,6 +251,19 @@ class SettingsStore internal constructor(
     // 启动次数每次启动都会变，不放进 Settings，否则刚进入应用所有读取设置的界面就要重组一遍
     val launchCountFlow: Flow<Int> = preferencesFlow
         .map { preferences -> preferences[LAUNCH_COUNT] ?: 0 }
+        .distinctUntilChanged()
+
+    // Hermes 项目分组缓存独立存 key，刷新时不触发整份 Settings 重组
+    val hermesProjectsCacheFlow: Flow<Map<String, HermesProjectsTreeCache>> = preferencesFlow
+        .map { preferences ->
+            val raw = preferences[HERMES_PROJECTS_CACHE] ?: return@map emptyMap()
+            runCatching {
+                JsonInstant.decodeFromString<Map<String, HermesProjectsTreeCache>>(raw)
+            }.getOrElse {
+                Log.w(TAG, "Failed to decode hermes_projects_cache, falling back to empty", it)
+                emptyMap()
+            }
+        }
         .distinctUntilChanged()
 
     /**
@@ -395,6 +412,33 @@ class SettingsStore internal constructor(
             if (current[profileCacheKey] != expectedServerSessionId) return@update settings
             val updated = current - profileCacheKey
             settings.copy(hermesBotChatSessions = updated.takeIf { it.isNotEmpty() })
+        }
+    }
+
+    /** 更新指定 Hermes 网关的项目树缓存；[snapshot] 为 null 时清理该网关的缓存。 */
+    suspend fun updateHermesProjectsCache(
+        cacheKey: String,
+        snapshot: HermesProjectsTreeCache?,
+    ) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            dataStore.edit { preferences ->
+                val current = preferences[HERMES_PROJECTS_CACHE]?.let { raw ->
+                    runCatching {
+                        JsonInstant.decodeFromString<Map<String, HermesProjectsTreeCache>>(raw)
+                    }.getOrNull()
+                }.orEmpty()
+                val updated = if (snapshot == null) {
+                    current - cacheKey
+                } else {
+                    current + (cacheKey to snapshot)
+                }
+                if (updated.isEmpty()) {
+                    preferences.remove(HERMES_PROJECTS_CACHE)
+                } else {
+                    preferences[HERMES_PROJECTS_CACHE] =
+                        JsonInstant.encodeToString<Map<String, HermesProjectsTreeCache>>(updated)
+                }
+            }
         }
     }
 }
