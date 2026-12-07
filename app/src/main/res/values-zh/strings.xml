@@ -2128,4 +2128,18 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_hermes_project_no_move_targets">没有可用的项目</string>
   <string name="chat_page_drawer_pin_chat">置顶</string>
   <string name="chat_page_drawer_unpin_chat">取消置顶</string>
+  <string name="chat_page_drawer_conversation_menu">会话操作</string>
+  <string name="chat_page_drawer_archive_chat">归档</string>
+  <string name="chat_page_drawer_unarchive_chat">取消归档</string>
+  <string name="chat_page_drawer_archive_chat_title">归档对话</string>
+  <string name="chat_page_drawer_archive_chat_confirm">将「%1$s」移出列表，消息保留。</string>
+  <string name="chat_page_drawer_mark_unread">标记为未读</string>
+  <string name="chat_page_drawer_mark_read">标记为已读</string>
+  <string name="chat_page_drawer_unread">未读</string>
+  <string name="chat_page_drawer_archived_chats">已归档</string>
+  <string name="chat_page_drawer_archived_chats_empty">暂无已归档对话</string>
+  <string name="chat_page_drawer_archived_chats_unsupported">当前 Hermes 服务端不支持查看已归档列表。</string>
+  <string name="chat_page_drawer_flag_sync_failed">无法更新会话状态，请重试。</string>
+  <string name="chat_page_drawer_flag_sync_failed_detail">无法更新会话状态：%1$s</string>
+  <string name="chat_page_drawer_flag_sync_unavailable">Hermes 服务端当前不可用。</string>
 </resources>

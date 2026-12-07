@@ -91,6 +91,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -147,6 +148,12 @@ import kotlin.uuid.Uuid
 private const val HERMES_BOT_NAME = "珑"
 private const val MAX_GREETING_LENGTH = 24
 
+private data class PendingArchiveSession(
+    val sessionId: String,
+    val title: String,
+    val fallbackSummary: HermesSessionSummary,
+)
+
 @Composable
 fun ChatDrawerContent(
     navController: Navigator,
@@ -183,7 +190,10 @@ fun ChatDrawerContent(
     val projectSessions by drawerVm.projectSessions.collectAsStateWithLifecycle()
     val projectExpansion by drawerVm.projectExpansion.collectAsStateWithLifecycle()
     val pinnedIds by drawerVm.hermesPinnedIds.collectAsStateWithLifecycle()
+    val unreadIds by drawerVm.hermesUnreadIds.collectAsStateWithLifecycle()
+    val archivedIds by drawerVm.hermesArchivedIds.collectAsStateWithLifecycle()
     val hermesPins by drawerVm.hermesPinnedSessions.collectAsStateWithLifecycle()
+    val hermesArchivedState by drawerVm.hermesArchivedState.collectAsStateWithLifecycle()
     val nativePins by drawerVm.nativePinnedConversations.collectAsStateWithLifecycle()
     val inlineSearchState by drawerVm.inlineSearchState.collectAsStateWithLifecycle()
     var drawerLeftPx by remember { mutableIntStateOf(0) }
@@ -282,6 +292,8 @@ fun ChatDrawerContent(
     var managingFoldersId by remember(projectTarget) { mutableStateOf<String?>(null) }
     var sessionToMove by remember(projectTarget) { mutableStateOf<String?>(null) }
     var creatingProjectId by remember(projectTarget) { mutableStateOf<String?>(null) }
+    var sessionToArchive by remember(projectTarget) { mutableStateOf<PendingArchiveSession?>(null) }
+    var archivedExpanded by remember(projectTarget) { mutableStateOf(false) }
 
     fun submitProjectChange(change: HermesProjectChange) {
         val submittedDialog = projectDialog
@@ -382,51 +394,145 @@ fun ChatDrawerContent(
         }
     }
 
-    fun deleteConversation(conversation: Conversation) {
+    fun deleteConversation(conversation: Conversation, knownSessionId: String? = null) {
         scope.launch {
+            val sessionId = knownSessionId ?: if (isHermesAssistant) drawerVm.hermesSessionId(conversation.id) else null
             val deleted = vm.deleteConversationAndCheck(conversation)
             conversations.refresh()
             if (deleted) {
+                if (sessionId != null) drawerVm.removeHermesSessionFromLocalFlags(sessionId)
                 if (isHermesAssistant) drawerVm.refreshHermesProjects()
                 if (conversation.id == current.id) navigateToChatPage(navController)
             }
         }
     }
 
+    fun withHermesSessionSummary(summary: HermesSessionSummary, action: (Uuid) -> Unit) {
+        scope.launch {
+            try {
+                val id = drawerVm.openHermesSessionSummary(summary)
+                if (id != null) {
+                    action(id)
+                } else {
+                    toaster.show(context.getString(R.string.chat_page_hermes_project_open_failed), type = ToastType.Error)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("ChatDrawer", "Could not open Hermes session ${summary.id}", e)
+                toaster.show(context.getString(R.string.chat_page_hermes_project_open_failed), type = ToastType.Error)
+            }
+        }
+    }
+
+    fun conversationFallbackSummary(
+        sessionId: String,
+        conversation: Conversation,
+        pinned: Boolean,
+        unread: Boolean,
+        archived: Boolean,
+    ): HermesSessionSummary = HermesSessionSummary(
+        id = sessionId,
+        title = conversation.title,
+        preview = "",
+        startedAt = conversation.createAt.toEpochMilli() / 1000.0,
+        messageCount = 0,
+        lastActive = conversation.updateAt.toEpochMilli() / 1000.0,
+        pinned = pinned,
+        archived = archived,
+        unread = unread,
+    )
+
+    fun toggleHermesPin(sessionId: String, currentlyPinned: Boolean, fallbackSummary: HermesSessionSummary) {
+        drawerVm.updateHermesSessionFlags(
+            sessionId = sessionId,
+            pinned = !currentlyPinned,
+            fallbackSummary = fallbackSummary,
+        ) { error ->
+            toaster.show(error, type = ToastType.Error)
+        }
+    }
+
+    fun toggleHermesUnread(sessionId: String, currentlyUnread: Boolean, fallbackSummary: HermesSessionSummary) {
+        drawerVm.updateHermesSessionFlags(
+            sessionId = sessionId,
+            unread = !currentlyUnread,
+            fallbackSummary = fallbackSummary,
+        ) { error ->
+            toaster.show(error, type = ToastType.Error)
+        }
+    }
+
+    fun requestArchiveSession(sessionId: String, title: String, fallbackSummary: HermesSessionSummary) {
+        sessionToArchive = PendingArchiveSession(
+            sessionId = sessionId,
+            title = title,
+            fallbackSummary = fallbackSummary,
+        )
+    }
+
+    fun unarchiveHermesSession(summary: HermesSessionSummary) {
+        drawerVm.updateHermesSessionFlags(
+            sessionId = summary.id,
+            archived = false,
+            fallbackSummary = summary,
+        ) { error ->
+            toaster.show(error, type = ToastType.Error)
+        }
+    }
+
     fun remoteConversation(session: HermesProjectSession): Conversation? {
         val target = projectTarget ?: return null
-        if (target.provider.id != hermesProjectsState.providerId || target.profileKey != hermesProjectsState.profileKey) {
-            return null
-        }
-        val id = drawerVm.resolveHermesProjectSessionConversationId(session.id) ?: return null
+        val id = drawerVm.resolveHermesSessionConversationId(session.id, target)
         return session.toSessionSummary()
             .toNativeConversationStub(id, settings.assistantId, target.model.id)
             .copy(isPinned = session.id in pinnedIds)
     }
 
+    fun archivedConversation(summary: HermesSessionSummary): Conversation? {
+        val target = projectTarget ?: return null
+        val id = drawerVm.resolveHermesSessionConversationId(summary.id, target)
+        return summary.toNativeConversationStub(id, settings.assistantId, target.model.id)
+    }
+
     val remotePins = hermesPins?.takeIf { it.first == settings.assistantId }?.second.orEmpty()
-        .filter { it.id in pinnedIds }
+        .filter { it.id in pinnedIds && it.id !in archivedIds }
         .mapNotNull { session -> remoteConversation(session)?.let { it.id to (session to it) } }
         .toMap()
     val pinned = if (isHermesAssistant) remotePins.values.map { it.second } else nativePins
 
     val remoteRow: @Composable (HermesProjectSession, Modifier) -> Unit = { session, modifier ->
         remoteConversation(session)?.let { conversation ->
+            val isPinned = session.id in pinnedIds
+            val isUnread = session.id in unreadIds
+            val fallbackSummary = session.toSessionSummary().copy(
+                pinned = isPinned,
+                unread = isUnread,
+                archived = false,
+            )
             ConversationItem(
                 conversation = conversation,
                 selected = conversation.id == current.id,
                 loading = conversation.id in conversationJobs,
                 modifier = modifier,
+                unread = isUnread,
+                archived = false,
                 onClick = {
                     withHermesProjectSession(session) { id ->
                         onCloseDrawer()
                         navigateToChatPage(navController, id)
                     }
                 },
-                onPin = { drawerVm.toggleHermesPin(session.id) },
+                onPin = { toggleHermesPin(session.id, isPinned, fallbackSummary) },
+                onArchive = { requestArchiveSession(session.id, conversation.title, fallbackSummary) },
+                onToggleUnread = { toggleHermesUnread(session.id, isUnread, fallbackSummary) },
                 onEditTitle = { withHermesProjectSession(session) { onEditTitle(conversation.copy(id = it)) } },
                 onExport = { withHermesProjectSession(session) { onExport(conversation.copy(id = it)) } },
-                onDelete = { withHermesProjectSession(session) { deleteConversation(conversation.copy(id = it)) } },
+                onDelete = {
+                    withHermesProjectSession(session) {
+                        deleteConversation(conversation.copy(id = it), knownSessionId = session.id)
+                    }
+                },
                 onMove = if (useHermesProjects) { { sessionToMove = session.id } } else null,
                 moveLabel = R.string.chat_page_hermes_project_move,
             )
@@ -702,6 +808,7 @@ fun ChatDrawerContent(
                             state = hermesProjectsState,
                             sessions = projectSessions,
                             expansion = projectExpansion,
+                            archivedIds = archivedIds,
                             pendingChange = pendingProjectChange,
                             creatingProjectId = creatingProjectId,
                             onProjectDialog = { projectDialog = it },
@@ -715,6 +822,134 @@ fun ChatDrawerContent(
                         )
                     }
                 },
+                footer = if (isHermesAssistant) {
+                    {
+                        item(key = "archived_sessions_toggle") {
+                            LaunchedEffect(
+                                archivedExpanded,
+                                projectTarget?.provider?.id,
+                                projectTarget?.profileKey,
+                            ) {
+                                if (archivedExpanded) {
+                                    drawerVm.loadArchivedHermesSessions()
+                                }
+                            }
+                            HermesProjectDisclosure(
+                                title = R.string.chat_page_drawer_archived_chats,
+                                expanded = archivedExpanded,
+                                onClick = { archivedExpanded = !archivedExpanded },
+                            )
+                        }
+                        if (archivedExpanded) {
+                            when {
+                                hermesArchivedState.loading -> {
+                                    item(key = "archived_sessions_loading") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.chat_page_conversations_loading),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                hermesArchivedState.unsupported -> {
+                                    item(key = "archived_sessions_unsupported") {
+                                        Text(
+                                            text = stringResource(R.string.chat_page_drawer_archived_chats_unsupported),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                                hermesArchivedState.errorMessage != null -> {
+                                    item(key = "archived_sessions_error") {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = hermesArchivedState.errorMessage.orEmpty(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.weight(1f),
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            TextButton(
+                                                onClick = { drawerVm.loadArchivedHermesSessions(force = true) },
+                                            ) {
+                                                Text(stringResource(R.string.chat_page_notice_retry))
+                                            }
+                                        }
+                                    }
+                                }
+                                hermesArchivedState.sessions.isEmpty() -> {
+                                    item(key = "archived_sessions_empty") {
+                                        Text(
+                                            text = stringResource(R.string.chat_page_drawer_archived_chats_empty),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    items(
+                                        items = hermesArchivedState.sessions,
+                                        key = { "archived:${it.id}" },
+                                    ) { summary ->
+                                        archivedConversation(summary)?.let { archivedConv ->
+                                            val isUnread = summary.id in unreadIds || summary.unread
+                                            ConversationItem(
+                                                conversation = archivedConv,
+                                                selected = archivedConv.id == current.id,
+                                                loading = archivedConv.id in conversationJobs,
+                                                modifier = Modifier.animateItem(),
+                                                unread = isUnread,
+                                                archived = true,
+                                                onClick = {
+                                                    withHermesSessionSummary(summary) { id ->
+                                                        onCloseDrawer()
+                                                        navigateToChatPage(navController, id)
+                                                    }
+                                                },
+                                                onPin = { toggleHermesPin(summary.id, summary.pinned, summary) },
+                                                onArchive = { unarchiveHermesSession(summary) },
+                                                onToggleUnread = { toggleHermesUnread(summary.id, isUnread, summary) },
+                                                onEditTitle = {
+                                                    withHermesSessionSummary(summary) { onEditTitle(archivedConv.copy(id = it)) }
+                                                },
+                                                onExport = {
+                                                    withHermesSessionSummary(summary) { onExport(archivedConv.copy(id = it)) }
+                                                },
+                                                onDelete = {
+                                                    withHermesSessionSummary(summary) {
+                                                        deleteConversation(archivedConv.copy(id = it), knownSessionId = summary.id)
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else null,
             ) { conversation, modifier ->
                 val remoteSession = remotePins[conversation.id]?.first
                 if (remoteSession != null) {
@@ -722,19 +957,71 @@ fun ChatDrawerContent(
                 } else {
                     val sessionId = if (isHermesAssistant) drawerVm.hermesSessionId(conversation.id) else null
                     val canMoveToProject = useHermesProjects && sessionId != null
+                    val isPinned = if (isHermesAssistant) {
+                        sessionId != null && sessionId in pinnedIds
+                    } else {
+                        conversation.isPinned
+                    }
+                    val isUnread = sessionId != null && sessionId in unreadIds
                     ConversationItem(
-                        conversation = if (isHermesAssistant) conversation.copy(isPinned = sessionId != null && sessionId in pinnedIds) else conversation,
+                        conversation = if (isHermesAssistant) conversation.copy(isPinned = isPinned) else conversation,
                         selected = conversation.id == current.id,
                         loading = conversation.id in conversationJobs,
                         modifier = modifier,
+                        unread = isUnread,
+                        archived = false,
                         onClick = { navigateToChatPage(navController, it.id) },
                         onEditTitle = onEditTitle,
                         onExport = onExport,
                         onDelete = { deleteConversation(it) },
                         onPin = when {
-                            sessionId != null -> { { drawerVm.toggleHermesPin(sessionId) } }
+                            sessionId != null -> {
+                                {
+                                    toggleHermesPin(
+                                        sessionId = sessionId,
+                                        currentlyPinned = isPinned,
+                                        fallbackSummary = conversationFallbackSummary(
+                                            sessionId = sessionId,
+                                            conversation = conversation,
+                                            pinned = isPinned,
+                                            unread = isUnread,
+                                            archived = false,
+                                        ),
+                                    )
+                                }
+                            }
                             !isHermesAssistant -> vm::updatePinnedStatus
                             else -> null
+                        },
+                        onArchive = sessionId?.let { sid ->
+                            {
+                                requestArchiveSession(
+                                    sessionId = sid,
+                                    title = conversation.title,
+                                    fallbackSummary = conversationFallbackSummary(
+                                        sessionId = sid,
+                                        conversation = conversation,
+                                        pinned = isPinned,
+                                        unread = isUnread,
+                                        archived = false,
+                                    ),
+                                )
+                            }
+                        },
+                        onToggleUnread = sessionId?.let { sid ->
+                            {
+                                toggleHermesUnread(
+                                    sessionId = sid,
+                                    currentlyUnread = isUnread,
+                                    fallbackSummary = conversationFallbackSummary(
+                                        sessionId = sid,
+                                        conversation = conversation,
+                                        pinned = isPinned,
+                                        unread = isUnread,
+                                        archived = false,
+                                    ),
+                                )
+                            }
                         },
                         onMove = when {
                             canMoveToProject -> { { sessionToMove = sessionId } }
@@ -1188,6 +1475,42 @@ fun ChatDrawerContent(
         )
     }
 
+    sessionToArchive?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { sessionToArchive = null },
+            title = { Text(stringResource(R.string.chat_page_drawer_archive_chat_title)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.chat_page_drawer_archive_chat_confirm,
+                        pending.title.ifBlank { stringResource(R.string.chat_page_new_message) },
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        sessionToArchive = null
+                        drawerVm.updateHermesSessionFlags(
+                            sessionId = pending.sessionId,
+                            archived = true,
+                            fallbackSummary = pending.fallbackSummary,
+                        ) { error ->
+                            toaster.show(error, type = ToastType.Error)
+                        }
+                    },
+                ) {
+                    Text(stringResource(R.string.chat_page_drawer_archive_chat))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { sessionToArchive = null }) {
+                    Text(stringResource(R.string.chat_page_cancel))
+                }
+            },
+        )
+    }
+
     sessionToMove?.let { sessionId ->
         AlertDialog(
             onDismissRequest = { sessionToMove = null },
@@ -1382,6 +1705,7 @@ private fun LazyListScope.hermesProjectItems(
     state: HermesProjectsUiState,
     sessions: Map<String, HermesProjectSessionsUiState>,
     expansion: Map<String, Boolean>,
+    archivedIds: Set<String>,
     pendingChange: HermesProjectChange?,
     creatingProjectId: String?,
     onProjectDialog: (HermesProjectDialog) -> Unit,
@@ -1416,7 +1740,7 @@ private fun LazyListScope.hermesProjectItems(
 
         if (expanded) {
             val loaded = sessions[project.id]
-            val rows = loaded?.sessions ?: project.previewSessions
+            val rows = (loaded?.sessions ?: project.previewSessions).filterNot { it.id in archivedIds }
             items(rows, key = { "project:${project.id}:chat:${it.id}" }) { session ->
                 sessionRow(session, Modifier.padding(start = 16.dp).animateItem())
             }

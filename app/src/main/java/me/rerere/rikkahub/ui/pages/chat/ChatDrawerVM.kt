@@ -50,6 +50,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesAuthException
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
@@ -71,7 +72,6 @@ import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HERMES_PROJECTS_CACHE_TTL_MS
-import me.rerere.rikkahub.data.hermes.HermesPinnedSessions
 import me.rerere.rikkahub.data.hermes.HermesProjectChange
 import me.rerere.rikkahub.data.hermes.HermesProjectGroup
 import me.rerere.rikkahub.data.hermes.HermesProjectSession
@@ -114,6 +114,26 @@ private const val LAST_CONVERSATION_ID_PREF = "lastConversationId"
 private const val BOT_CHAT_ATTACH_WATCH_TIMEOUT_MS = 15_000L
 private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
 private const val INLINE_SEARCH_DEBOUNCE_MS = 200L
+private const val PINNED_SESSIONS_PREFS = "hermes_pinned_sessions"
+private const val LEGACY_PINNED_SESSIONS_KEY = "session_ids"
+
+data class HermesSessionFlagsUiState(
+    val providerId: Uuid? = null,
+    val profileKey: String = HERMES_DEFAULT_PROFILE_KEY,
+    val pinnedIds: Set<String> = emptySet(),
+    val unreadIds: Set<String> = emptySet(),
+    val archivedIds: Set<String> = emptySet(),
+    val summariesById: Map<String, HermesSessionSummary> = emptyMap(),
+    val syncedFromServer: Boolean = false,
+)
+
+data class HermesArchivedSessionsUiState(
+    val sessions: List<HermesSessionSummary> = emptyList(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val unsupported: Boolean = false,
+    val errorMessage: String? = null,
+)
 
 data class HermesProjectsUiState(
     val projects: List<HermesProjectGroup> = emptyList(),
@@ -218,32 +238,102 @@ class ChatDrawerVM(
     private val _projectExpansion = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val projectExpansion = _projectExpansion.asStateFlow()
 
-    private val pinnedSessions = HermesPinnedSessions(context)
+    // 离线置顶兜底缓存（复用原 SharedPreferences 文件）；联网同步成功后始终由服务端置顶集合覆盖。
+    private val pinnedCachePrefs = context.getSharedPreferences(PINNED_SESSIONS_PREFS, Context.MODE_PRIVATE)
+    private val flagSyncMutex = Mutex()
+    private val flagMutationMutex = Mutex()
+    private val _hermesFlagsState = MutableStateFlow(HermesSessionFlagsUiState())
+    private val _hermesArchivedState = MutableStateFlow(HermesArchivedSessionsUiState())
+    val hermesArchivedState: StateFlow<HermesArchivedSessionsUiState> = _hermesArchivedState.asStateFlow()
+    private var archivedSessionsLoadJob: Job? = null
+
     private val pinnedRefresh = MutableStateFlow(0)
-    val hermesPinnedIds = pinnedSessions.ids
+    val hermesPinnedIds: StateFlow<Set<String>> = _hermesFlagsState
+        .map { it.pinnedIds - it.archivedIds }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    val hermesUnreadIds: StateFlow<Set<String>> = _hermesFlagsState
+        .map { it.unreadIds }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    val hermesArchivedIds: StateFlow<Set<String>> = _hermesFlagsState
+        .map { it.archivedIds }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
     val hermesPinnedSessions = combine(
-        assistantIdFlow, hermesPinnedIds, pinnedRefresh, HermesCredentialStore.version,
-    ) { assistantId, ids, _, _ -> assistantId to ids }
-        .mapLatest { (assistantId, ids) ->
+        assistantIdFlow, _hermesFlagsState, pinnedRefresh, HermesCredentialStore.version,
+    ) { assistantId, flagsState, _, _ -> assistantId to flagsState }
+        .mapLatest { (assistantId, flagsState) ->
             val settings = settingsStore.awaitLoaded()
             val assistant = settings.getAssistantById(assistantId)
             val target = assistant?.let { settings.resolveHermesTarget(it) }
-            if (ids.isEmpty() || target == null || !hermesSessionHub.hasCredentials(target.provider)) {
+            val activePinnedIds = flagsState.pinnedIds - flagsState.archivedIds
+            if (activePinnedIds.isEmpty() || target == null) {
                 return@mapLatest assistantId to emptyList()
             }
-            val sessions = HermesProjectsRpc(context, target.provider, httpClient).use { rpc ->
-                ids.mapNotNull { id ->
-                    try {
-                        rpc.findStoredSession(id, target.profileName)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not resolve pinned Hermes session", e)
-                        null
-                    }
+            if (flagsState.providerId != null &&
+                (flagsState.providerId != target.provider.id || flagsState.profileKey != target.profileKey)
+            ) {
+                return@mapLatest assistantId to emptyList()
+            }
+            val projectSessionById = buildMap<String, HermesProjectSession> {
+                _hermesProjectsState.value.projects.forEach { project ->
+                    project.previewSessions.forEach { put(it.id, it) }
+                }
+                _projectSessions.value.values.forEach { uiState ->
+                    uiState.sessions.forEach { put(it.id, it) }
                 }
             }
-            assistantId to sessions.sortedByDescending { maxOf(it.lastActive, it.startedAt) }
+            val resolved = LinkedHashMap<String, HermesProjectSession>(activePinnedIds.size)
+            val missingIds = ArrayList<String>()
+            for (id in activePinnedIds) {
+                val fromFlags = flagsState.summariesById[id]?.takeUnless { it.archived }
+                if (fromFlags != null) {
+                    resolved[id] = fromFlags.toProjectSession(pinnedOverride = true)
+                    continue
+                }
+                val fromProject = projectSessionById[id]
+                if (fromProject != null) {
+                    resolved[id] = fromProject.copy(pinned = true)
+                    continue
+                }
+                missingIds.add(id)
+            }
+            if (missingIds.isNotEmpty() && hermesSessionHub.hasCredentials(target.provider)) {
+                val fetched = runCatching {
+                    HermesProjectsRpc(context, target.provider, httpClient).use { rpc ->
+                        missingIds.mapNotNull { id ->
+                            try {
+                                rpc.findStoredSession(id, target.profileName)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Could not resolve pinned Hermes session", e)
+                                null
+                            }
+                        }
+                    }
+                }.getOrDefault(emptyList())
+                for (session in fetched) {
+                    resolved[session.id] = session.copy(pinned = true)
+                }
+            }
+            // 离线兜底：若仍未从服务端拿到条目，尝试用本地 Room 占位行补齐展示
+            for (id in missingIds) {
+                if (id in resolved) continue
+                val convId = hermesSessionHub.registry.findConversationId(target.provider.id, target.profileKey, id)
+                    ?: hermesConversationId(target.provider.id, target.profileKey, id)
+                val local = runCatching { conversationRepo.getConversationById(convId) }.getOrNull() ?: continue
+                resolved[id] = HermesProjectSession(
+                    id = id,
+                    title = local.title,
+                    startedAt = local.createAt.toEpochMilli() / 1000.0,
+                    lastActive = local.updateAt.toEpochMilli() / 1000.0,
+                    pinned = true,
+                )
+            }
+            assistantId to resolved.values.sortedByDescending { maxOf(it.lastActive, it.startedAt) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -303,6 +393,7 @@ class ChatDrawerVM(
         val hermesScoped: HermesScopedSessionFilter,
         val useServerProjects: Boolean,
         val pinnedIds: Set<String>,
+        val archivedIds: Set<String>,
     )
 
     private val drawerFilterState: Flow<DrawerFilterState> = combine(
@@ -310,9 +401,16 @@ class ChatDrawerVM(
         botChatIds,
         hermesScopedSessionFilter,
         useHermesServerProjects,
-        hermesPinnedIds,
-    ) { sideQuestionIds, botIds, hermesScoped, useServerProjects, pinnedIds ->
-        DrawerFilterState(sideQuestionIds, botIds, hermesScoped, useServerProjects, pinnedIds)
+        _hermesFlagsState,
+    ) { sideQuestionIds, botIds, hermesScoped, useServerProjects, flagsState ->
+        DrawerFilterState(
+            sideQuestionIds = sideQuestionIds,
+            botIds = botIds,
+            hermesScoped = hermesScoped,
+            useServerProjects = useServerProjects,
+            pinnedIds = flagsState.pinnedIds - flagsState.archivedIds,
+            archivedIds = flagsState.archivedIds,
+        )
     }
 
     private data class ConversationListQuery(
@@ -344,6 +442,7 @@ class ChatDrawerVM(
                         // 侧问只在右屏显示；属于 Hermes 真实项目的会话按真实项目成员集排除出近期列表（兜底桶保留）。
                         .filter { conversation ->
                             val binding = hermesSessionHub.registry.getByConversationId(conversation.id)
+                            val isArchived = binding != null && binding.serverSessionId in filter.archivedIds
                             val isPinned = if (filter.useServerProjects || binding != null) {
                                 binding != null && binding.serverSessionId in filter.pinnedIds
                             } else {
@@ -354,7 +453,7 @@ class ChatDrawerVM(
                                     conversationId = conversation.id,
                                     scoped = filter.hermesScoped,
                                 )
-                            !isPinned && !isScopedToProject &&
+                            !isArchived && !isPinned && !isScopedToProject &&
                                 SideQuestionListFilter.isVisibleInConversationList(
                                     conversation.id.toString(),
                                     filter.sideQuestionIds,
@@ -388,9 +487,10 @@ class ChatDrawerVM(
                 hermesSessionHub.syncSessionsForAssistant(assistantId)
             }
         }
-        // 启动及切换助手时拉取 Hermes 项目分组（受 60 秒缓存窗口保护，先展示缓存再按需刷新）
+        // 启动及切换助手时拉取 Hermes 项目分组（受 60 秒缓存窗口保护，先展示缓存再按需刷新）及会话级标记
         viewModelScope.launch {
             assistantIdFlow.collectLatest { assistantId ->
+                launch { syncHermesSessionFlags(assistantId) }
                 syncHermesProjectsForAssistant(assistantId, force = false)
             }
         }
@@ -404,6 +504,7 @@ class ChatDrawerVM(
                 }
                 hermesProjectsStore.invalidateMemoryCache()
                 val assistantId = assistantIdFlow.first()
+                launch { syncHermesSessionFlags(assistantId) }
                 syncHermesProjectsForAssistant(assistantId, force = true)
             }
         }
@@ -422,7 +523,13 @@ class ChatDrawerVM(
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
             launch {
+                syncHermesSessionFlags(assistantId)
+            }
+            launch {
                 syncHermesProjectsForAssistant(assistantId, force = includeProfiles)
+            }
+            if (_hermesArchivedState.value.loaded && !_hermesArchivedState.value.unsupported) {
+                loadArchivedHermesSessions(force = true)
             }
             if (includeProfiles) {
                 hermesSessionHub.syncProfilesAndSessions()
@@ -545,15 +652,413 @@ class ChatDrawerVM(
         _projectExpansion.update { rows -> rows.filterKeys { it in ids } }
     }
 
-    fun toggleHermesPin(id: String) = pinnedSessions.toggle(id)
+    private fun offlinePinCacheKey(providerId: Uuid, profileKey: String): String =
+        "$LEGACY_PINNED_SESSIONS_KEY:$providerId:$profileKey"
+
+    private fun readOfflinePinCache(providerId: Uuid, profileKey: String): Set<String> {
+        val scopedKey = offlinePinCacheKey(providerId, profileKey)
+        if (pinnedCachePrefs.contains(scopedKey)) {
+            return pinnedCachePrefs.getStringSet(scopedKey, emptySet()).orEmpty().toSet()
+        }
+        return pinnedCachePrefs.getStringSet(LEGACY_PINNED_SESSIONS_KEY, emptySet()).orEmpty().toSet()
+    }
+
+    private fun writeOfflinePinCache(providerId: Uuid, profileKey: String, ids: Set<String>) {
+        pinnedCachePrefs.edit()
+            .putStringSet(offlinePinCacheKey(providerId, profileKey), ids)
+            .remove(LEGACY_PINNED_SESSIONS_KEY)
+            .apply()
+    }
+
+    private suspend fun syncHermesSessionFlags(assistantId: Uuid) {
+        flagSyncMutex.withLock {
+            val settings = settingsStore.awaitLoaded()
+            if (settings.getCurrentAssistant().id != assistantId) return
+            val assistant = settings.getAssistantById(assistantId)
+            val target = assistant?.let { settings.resolveHermesTarget(it) }
+            if (target == null) {
+                _hermesFlagsState.value = HermesSessionFlagsUiState()
+                archivedSessionsLoadJob?.cancel()
+                _hermesArchivedState.value = HermesArchivedSessionsUiState()
+                return
+            }
+
+            val previous = _hermesFlagsState.value
+            val targetChanged = previous.providerId != target.provider.id || previous.profileKey != target.profileKey
+            if (targetChanged) {
+                archivedSessionsLoadJob?.cancel()
+                _hermesArchivedState.value = HermesArchivedSessionsUiState()
+                val cachedPins = readOfflinePinCache(target.provider.id, target.profileKey)
+                _hermesFlagsState.value = HermesSessionFlagsUiState(
+                    providerId = target.provider.id,
+                    profileKey = target.profileKey,
+                    pinnedIds = cachedPins,
+                    syncedFromServer = false,
+                )
+            } else if (!previous.syncedFromServer && previous.pinnedIds.isEmpty()) {
+                val cachedPins = readOfflinePinCache(target.provider.id, target.profileKey)
+                if (cachedPins.isNotEmpty()) {
+                    _hermesFlagsState.value = previous.copy(pinnedIds = cachedPins)
+                }
+            }
+
+            if (!hermesSessionHub.hasCredentials(target.provider)) return
+
+            val serverSummaries = try {
+                HermesSessions(context, target.provider, httpClient).use { sessions ->
+                    sessions.listRest(profile = target.profileName)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 离线或服务端不支持 REST 列表时保留本地置顶缓存作为兜底，不清空已有兜底状态
+                Log.w(TAG, "Could not sync Hermes session flags via REST; keeping offline fallback", e)
+                return
+            }
+
+            if (settingsStore.awaitLoaded().getCurrentAssistant().id != assistantId) return
+            val serverPinnedIds = serverSummaries.filter { it.pinned }.mapTo(HashSet()) { it.id }
+            val serverUnreadIds = serverSummaries.filter { it.unread }.mapTo(HashSet()) { it.id }
+            // 联网成功以服务端为准整份覆盖置顶状态与离线缓存，避免两边各存一套
+            writeOfflinePinCache(target.provider.id, target.profileKey, serverPinnedIds)
+            _hermesFlagsState.value = HermesSessionFlagsUiState(
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                pinnedIds = serverPinnedIds,
+                unreadIds = serverUnreadIds,
+                archivedIds = emptySet(),
+                summariesById = serverSummaries.associateBy { it.id },
+                syncedFromServer = true,
+            )
+        }
+    }
+
+    fun loadArchivedHermesSessions(force: Boolean = false) {
+        val current = _hermesArchivedState.value
+        if (current.loading && !force) return
+        if (current.loaded && !force) return
+        archivedSessionsLoadJob?.cancel()
+        archivedSessionsLoadJob = viewModelScope.launch {
+            val settings = settingsStore.awaitLoaded()
+            val assistant = settings.getCurrentAssistant()
+            val target = settings.resolveHermesTarget(assistant)
+            if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
+                _hermesArchivedState.value = HermesArchivedSessionsUiState(
+                    loaded = false,
+                    errorMessage = context.getString(R.string.chat_page_drawer_flag_sync_unavailable),
+                )
+                return@launch
+            }
+            _hermesArchivedState.value = current.copy(loading = true, errorMessage = null)
+            try {
+                val archived = HermesSessions(context, target.provider, httpClient).use { sessions ->
+                    sessions.listArchived(profile = target.profileName)
+                }
+                if (settingsStore.awaitLoaded().getCurrentAssistant().id != assistant.id) return@launch
+                _hermesArchivedState.value = HermesArchivedSessionsUiState(
+                    sessions = archived,
+                    loading = false,
+                    loaded = true,
+                    unsupported = false,
+                    errorMessage = null,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: HermesRestUnsupportedException) {
+                _hermesArchivedState.value = HermesArchivedSessionsUiState(
+                    sessions = emptyList(),
+                    loading = false,
+                    loaded = true,
+                    unsupported = true,
+                    errorMessage = null,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not load archived Hermes sessions", e)
+                _hermesArchivedState.value = _hermesArchivedState.value.copy(
+                    loading = false,
+                    errorMessage = formatFlagSyncError(e),
+                )
+            }
+        }
+    }
+
+    fun updateHermesSessionFlags(
+        sessionId: String,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
+        unread: Boolean? = null,
+        fallbackSummary: HermesSessionSummary? = null,
+        onError: (String) -> Unit,
+    ) {
+        if (pinned == null && archived == null && unread == null) return
+        viewModelScope.launch {
+            flagMutationMutex.withLock {
+                val settings = settingsStore.awaitLoaded()
+                val assistant = settings.getCurrentAssistant()
+                val target = settings.resolveHermesTarget(assistant)
+                if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
+                    onError(context.getString(R.string.chat_page_drawer_flag_sync_unavailable))
+                    return@withLock
+                }
+
+                val previousFlags = _hermesFlagsState.value
+                val previousArchived = _hermesArchivedState.value
+                val previousProjectSessions = _projectSessions.value
+                val existingInArchived = previousArchived.sessions.firstOrNull { it.id == sessionId }
+                val wasArchived = sessionId in previousFlags.archivedIds || existingInArchived != null
+                val wasPinned = existingInArchived?.pinned ?: (sessionId in previousFlags.pinnedIds)
+                val wasUnread = existingInArchived?.unread ?: (sessionId in previousFlags.unreadIds)
+                val baseSummary = previousFlags.summariesById[sessionId]
+                    ?: existingInArchived
+                    ?: fallbackSummary
+                    ?: HermesSessionSummary(
+                        id = sessionId,
+                        title = "",
+                        preview = "",
+                        startedAt = 0.0,
+                        messageCount = 0,
+                        pinned = wasPinned,
+                        archived = wasArchived,
+                        unread = wasUnread,
+                    )
+
+                // 1. 乐观更新单条 UI 状态
+                val optimisticPinned = pinned ?: wasPinned
+                val optimisticArchived = archived ?: wasArchived
+                val optimisticUnread = unread ?: wasUnread
+                val optimisticSummary = baseSummary.copy(
+                    pinned = optimisticPinned,
+                    archived = optimisticArchived,
+                    unread = optimisticUnread,
+                )
+                applySingleSessionFlagsToState(
+                    sessionId = sessionId,
+                    summary = optimisticSummary,
+                    pinned = optimisticPinned,
+                    archived = optimisticArchived,
+                    unread = optimisticUnread,
+                    providerId = target.provider.id,
+                    profileKey = target.profileKey,
+                )
+
+                // 2. PATCH 同步到服务端；成功后仅用返回对象刷新该条，不重拉全表
+                try {
+                    val result = HermesSessions(context, target.provider, httpClient).use { sessions ->
+                        sessions.setSessionFlags(
+                            sessionId = sessionId,
+                            pinned = pinned,
+                            archived = archived,
+                            unread = unread,
+                            profile = target.profileName,
+                        )
+                    }
+                    val confirmedPinned = result.session?.pinned ?: result.pinned ?: optimisticPinned
+                    val confirmedArchived = result.session?.archived ?: result.archived ?: optimisticArchived
+                    val confirmedUnread = result.session?.unread ?: result.unread ?: optimisticUnread
+                    val confirmedSummary = (result.session ?: baseSummary).copy(
+                        pinned = confirmedPinned,
+                        archived = confirmedArchived,
+                        unread = confirmedUnread,
+                    )
+                    applySingleSessionFlagsToState(
+                        sessionId = sessionId,
+                        summary = confirmedSummary,
+                        pinned = confirmedPinned,
+                        archived = confirmedArchived,
+                        unread = confirmedUnread,
+                        providerId = target.provider.id,
+                        profileKey = target.profileKey,
+                    )
+                    writeOfflinePinCache(
+                        providerId = target.provider.id,
+                        profileKey = target.profileKey,
+                        ids = _hermesFlagsState.value.pinnedIds - _hermesFlagsState.value.archivedIds,
+                    )
+                    syncLocalStubAfterFlagChange(
+                        summary = confirmedSummary,
+                        archived = confirmedArchived,
+                        shouldUpsertActiveStub = archived == false || result.session != null,
+                        target = target,
+                        assistantId = assistant.id,
+                    )
+                } catch (e: CancellationException) {
+                    // 取消时回滚乐观 UI，防止停留在未提交状态
+                    _hermesFlagsState.value = previousFlags
+                    _hermesArchivedState.value = previousArchived
+                    _projectSessions.value = previousProjectSessions
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not update Hermes session flags for $sessionId", e)
+                    _hermesFlagsState.value = previousFlags
+                    _hermesArchivedState.value = previousArchived
+                    _projectSessions.value = previousProjectSessions
+                    onError(formatFlagSyncError(e))
+                }
+            }
+        }
+    }
+
+    private fun applySingleSessionFlagsToState(
+        sessionId: String,
+        summary: HermesSessionSummary,
+        pinned: Boolean,
+        archived: Boolean,
+        unread: Boolean,
+        providerId: Uuid,
+        profileKey: String,
+    ) {
+        _hermesFlagsState.update { state ->
+            val nextPinned = if (pinned) state.pinnedIds + sessionId else state.pinnedIds - sessionId
+            val nextUnread = if (unread) state.unreadIds + sessionId else state.unreadIds - sessionId
+            val nextArchived = if (archived) state.archivedIds + sessionId else state.archivedIds - sessionId
+            val nextSummaries = if (archived) {
+                state.summariesById - sessionId
+            } else {
+                state.summariesById + (sessionId to summary)
+            }
+            state.copy(
+                providerId = state.providerId ?: providerId,
+                profileKey = if (state.providerId != null) state.profileKey else profileKey,
+                pinnedIds = nextPinned,
+                unreadIds = nextUnread,
+                archivedIds = nextArchived,
+                summariesById = nextSummaries,
+            )
+        }
+        _hermesArchivedState.update { state ->
+            if (!state.loaded || state.unsupported) return@update state
+            val without = state.sessions.filterNot { it.id == sessionId }
+            val nextSessions = if (archived) listOf(summary) + without else without
+            state.copy(sessions = nextSessions)
+        }
+        _projectSessions.update { map ->
+            if (map.isEmpty()) return@update map
+            var changed = false
+            val updated = map.mapValues { (_, uiState) ->
+                val idx = uiState.sessions.indexOfFirst { it.id == sessionId }
+                if (idx < 0) {
+                    uiState
+                } else {
+                    changed = true
+                    val nextList = if (archived) {
+                        uiState.sessions.filterNot { it.id == sessionId }
+                    } else {
+                        uiState.sessions.toMutableList().apply {
+                            this[idx] = this[idx].copy(
+                                title = summary.title.ifBlank { this[idx].title },
+                                pinned = pinned,
+                            )
+                        }
+                    }
+                    uiState.copy(sessions = nextList)
+                }
+            }
+            if (changed) updated else map
+        }
+    }
+
+    private suspend fun syncLocalStubAfterFlagChange(
+        summary: HermesSessionSummary,
+        archived: Boolean,
+        shouldUpsertActiveStub: Boolean,
+        target: HermesTarget,
+        assistantId: Uuid,
+    ) {
+        val convId = hermesSessionHub.registry.findConversationId(
+            providerId = target.provider.id,
+            profileKey = target.profileKey,
+            serverSessionId = summary.id,
+        ) ?: hermesConversationId(target.provider.id, target.profileKey, summary.id)
+        if (archived) {
+            val generating = runCatching {
+                chatService.getGenerationJobStateFlow(convId).first()?.isActive == true
+            }.getOrDefault(false)
+            if (!generating) {
+                runCatching { conversationRepo.deleteMetadataOnly(convId) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        Log.w(TAG, "Failed to remove archived local metadata stub $convId", err)
+                    }
+            }
+        } else if (shouldUpsertActiveStub && (summary.title.isNotBlank() || summary.startedAt > 0.0)) {
+            val registeredId = hermesSessionHub.registry.resolveOrRegisterSynced(
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                serverSessionId = summary.id,
+            )
+            runCatching {
+                conversationRepo.upsertRemoteSummary(
+                    summary.toNativeConversationStub(
+                        conversationId = registeredId,
+                        assistantId = assistantId,
+                        modelId = target.model.id,
+                    ),
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                Log.w(TAG, "Failed to update local metadata stub $registeredId", err)
+            }
+        }
+    }
+
+    private fun formatFlagSyncError(error: Throwable): String = when {
+        error is HermesAuthException -> error.message ?: context.getString(R.string.chat_page_drawer_flag_sync_failed)
+        !error.message.isNullOrBlank() -> context.getString(R.string.chat_page_drawer_flag_sync_failed_detail, error.message)
+        else -> context.getString(R.string.chat_page_drawer_flag_sync_failed)
+    }
+
+    fun removeHermesSessionFromLocalFlags(sessionId: String) {
+        _hermesFlagsState.update { state ->
+            state.copy(
+                pinnedIds = state.pinnedIds - sessionId,
+                unreadIds = state.unreadIds - sessionId,
+                archivedIds = state.archivedIds - sessionId,
+                summariesById = state.summariesById - sessionId,
+            )
+        }
+        val latest = _hermesFlagsState.value
+        latest.providerId?.let { pid ->
+            writeOfflinePinCache(pid, latest.profileKey, latest.pinnedIds - latest.archivedIds)
+        }
+        _hermesArchivedState.update { state ->
+            if (state.sessions.none { it.id == sessionId }) state
+            else state.copy(sessions = state.sessions.filterNot { it.id == sessionId })
+        }
+    }
+
+    fun resolveHermesSessionConversationId(serverSessionId: String, target: HermesTarget): Uuid =
+        hermesSessionHub.registry.findConversationId(target.provider.id, target.profileKey, serverSessionId)
+            ?: hermesConversationId(target.provider.id, target.profileKey, serverSessionId)
+
+    suspend fun openHermesSessionSummary(summary: HermesSessionSummary): Uuid? {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getCurrentAssistant()
+        val target = settings.resolveHermesTarget(assistant) ?: return null
+        if (!hermesSessionHub.hasCredentials(target.provider)) return null
+        return openHermesProjectSession(summary, target, assistant.id)
+    }
 
     fun hermesSessionId(conversationId: Uuid): String? {
         val binding = hermesSessionHub.registry.getByConversationId(conversationId) ?: return null
-        val state = _hermesProjectsState.value
+        val flagsState = _hermesFlagsState.value
+        val providerId = flagsState.providerId ?: _hermesProjectsState.value.providerId ?: return null
+        val profileKey = if (flagsState.providerId != null) flagsState.profileKey else _hermesProjectsState.value.profileKey
         return binding.serverSessionId.takeIf {
-            binding.providerId == state.providerId?.toString() && binding.profileKey == state.profileKey
+            binding.providerId == providerId.toString() && binding.profileKey == profileKey
         }
     }
+
+    private fun HermesSessionSummary.toProjectSession(pinnedOverride: Boolean = pinned): HermesProjectSession =
+        HermesProjectSession(
+            id = id,
+            title = title,
+            preview = preview,
+            startedAt = startedAt,
+            lastActive = lastActive,
+            messageCount = messageCount,
+            source = source,
+            pinned = pinnedOverride,
+        )
 
     private suspend fun currentProjectTarget(): HermesTarget? {
         val settings = settingsStore.awaitLoaded()

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,19 +39,25 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.hugeicons.stroke.Share04
+import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.theme.extendColors
@@ -63,6 +68,7 @@ internal fun ColumnScope.ConversationList(
     listState: LazyListState,
     modifier: Modifier = Modifier,
     header: LazyListScope.() -> Unit,
+    footer: (LazyListScope.() -> Unit)? = null,
     pinned: List<Conversation>,
     onNewChat: (() -> Unit)?,
     emptyContent: (@Composable () -> Unit)?,
@@ -109,6 +115,7 @@ internal fun ColumnScope.ConversationList(
                 row(conversation, Modifier.animateItem())
             }
         }
+        footer?.invoke(this)
     }
 }
 
@@ -132,13 +139,17 @@ internal fun ConversationItem(
     selected: Boolean,
     loading: Boolean,
     modifier: Modifier = Modifier,
+    unread: Boolean = false,
+    archived: Boolean = false,
     onDelete: (Conversation) -> Unit = {},
     onEditTitle: (Conversation) -> Unit = {},
     onExport: (Conversation) -> Unit = {},
     onPin: ((Conversation) -> Unit)? = null,
+    onArchive: ((Conversation) -> Unit)? = null,
+    onToggleUnread: ((Conversation) -> Unit)? = null,
     onMove: ((Conversation) -> Unit)? = null,
     @StringRes moveLabel: Int = R.string.chat_page_move_to_folder,
-    onClick: (Conversation) -> Unit
+    onClick: (Conversation) -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
@@ -150,6 +161,12 @@ internal fun ConversationItem(
     var showDropdownMenu by remember {
         mutableStateOf(false)
     }
+    val openMenu = {
+        // Also clear chat input focus when the drawer is permanently visible.
+        focusManager.clearFocus(force = true)
+        showDropdownMenu = true
+    }
+    val unreadLabel = stringResource(R.string.chat_page_drawer_unread)
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(50f))
@@ -157,34 +174,43 @@ internal fun ConversationItem(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
                 onClick = { onClick(conversation) },
-                onLongClick = {
-                    // Also clear chat input focus when the drawer is permanently visible.
-                    focusManager.clearFocus(force = true)
-                    showDropdownMenu = true
-                }
+                onLongClick = openMenu,
             )
             .background(backgroundColor),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            AnimatedVisibility(unread) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary)
+                        .semantics {
+                            contentDescription = unreadLabel
+                        },
+                )
+            }
             Text(
                 text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                fontWeight = if (unread) FontWeight.SemiBold else null,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.weight(1f))
 
             // 置顶图标
-            AnimatedVisibility(conversation.isPinned) {
+            AnimatedVisibility(conversation.isPinned && !archived) {
                 Icon(
                     imageVector = HugeIcons.Pin,
                     contentDescription = stringResource(R.string.chat_page_drawer_pinned),
                     modifier = Modifier.size(12.dp),
-                    tint = MaterialTheme.colorScheme.primary
+                    tint = MaterialTheme.colorScheme.primary,
                 )
             }
             AnimatedVisibility(loading) {
@@ -195,83 +221,176 @@ internal fun ConversationItem(
                         .size(4.dp)
                         .semantics {
                             contentDescription = "Loading"
-                        }
+                        },
                 )
             }
-            DropdownMenu(
-                expanded = showDropdownMenu,
-                onDismissRequest = { showDropdownMenu = false },
-            ) {
-                if (onPin != null) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(stringResource(
-                                if (conversation.isPinned) R.string.chat_page_drawer_unpin_chat else R.string.chat_page_drawer_pin_chat,
-                            ))
-                        },
-                        onClick = {
-                            showDropdownMenu = false
-                            onPin(conversation)
-                        },
-                        leadingIcon = { Icon(if (conversation.isPinned) HugeIcons.PinOff else HugeIcons.Pin, null) },
+            // 三点菜单入口与长按手势共用同一份 DropdownMenu 与动作列表
+            Box {
+                IconButton(
+                    onClick = openMenu,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.MoreVertical,
+                        contentDescription = stringResource(R.string.chat_page_drawer_conversation_menu),
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-
-                DropdownMenuItem(
-                    text = {
-                        Text(stringResource(id = R.string.chat_page_edit_title))
-                    },
-                    onClick = {
-                        onEditTitle(conversation)
-                        showDropdownMenu = false
-                    },
-                    leadingIcon = {
-                        Icon(HugeIcons.PencilEdit01, null)
-                    }
-                )
-
-                if (onMove != null) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(moveLabel)) },
-                        onClick = {
-                            showDropdownMenu = false
-                            onMove(conversation)
-                        },
-                        leadingIcon = { Icon(HugeIcons.Folder01, null) },
+                DropdownMenu(
+                    expanded = showDropdownMenu,
+                    onDismissRequest = { showDropdownMenu = false },
+                ) {
+                    ConversationMenuItems(
+                        conversation = conversation,
+                        unread = unread,
+                        archived = archived,
+                        onDismiss = { showDropdownMenu = false },
+                        onPin = onPin,
+                        onArchive = onArchive,
+                        onToggleUnread = onToggleUnread,
+                        onEditTitle = onEditTitle,
+                        onMove = onMove,
+                        moveLabel = moveLabel,
+                        onExport = onExport,
+                        onDelete = onDelete,
                     )
                 }
-
-                DropdownMenuItem(
-                    text = {
-                        Text(stringResource(id = R.string.export_title))
-                    },
-                    onClick = {
-                        onExport(conversation)
-                        showDropdownMenu = false
-                    },
-                    leadingIcon = {
-                        Icon(HugeIcons.Share04, null)
-                    }
-                )
-
-                val errorColor = MaterialTheme.colorScheme.error
-                DropdownMenuItem(
-                    text = {
-                        Text(stringResource(id = R.string.chat_page_delete))
-                    },
-                    onClick = {
-                        onDelete(conversation)
-                        showDropdownMenu = false
-                    },
-                    leadingIcon = {
-                        Icon(HugeIcons.Delete01, null)
-                    },
-                    colors = MenuDefaults.itemColors(
-                        textColor = errorColor,
-                        leadingIconColor = errorColor,
-                    ),
-                )
             }
         }
     }
+}
+
+@Composable
+private fun ConversationMenuItems(
+    conversation: Conversation,
+    unread: Boolean,
+    archived: Boolean,
+    onDismiss: () -> Unit,
+    onPin: ((Conversation) -> Unit)?,
+    onArchive: ((Conversation) -> Unit)?,
+    onToggleUnread: ((Conversation) -> Unit)?,
+    onEditTitle: (Conversation) -> Unit,
+    onMove: ((Conversation) -> Unit)?,
+    @StringRes moveLabel: Int,
+    onExport: (Conversation) -> Unit,
+    onDelete: (Conversation) -> Unit,
+) {
+    if (onPin != null) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    stringResource(
+                        if (conversation.isPinned) {
+                            R.string.chat_page_drawer_unpin_chat
+                        } else {
+                            R.string.chat_page_drawer_pin_chat
+                        },
+                    ),
+                )
+            },
+            onClick = {
+                onDismiss()
+                onPin(conversation)
+            },
+            leadingIcon = { Icon(if (conversation.isPinned) HugeIcons.PinOff else HugeIcons.Pin, null) },
+        )
+    }
+
+    if (onToggleUnread != null) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    stringResource(
+                        if (unread) {
+                            R.string.chat_page_drawer_mark_read
+                        } else {
+                            R.string.chat_page_drawer_mark_unread
+                        },
+                    ),
+                )
+            },
+            onClick = {
+                onDismiss()
+                onToggleUnread(conversation)
+            },
+            leadingIcon = { Icon(if (unread) HugeIcons.Tick02 else HugeIcons.Notification01, null) },
+        )
+    }
+
+    if (onArchive != null) {
+        DropdownMenuItem(
+            text = {
+                Text(
+                    stringResource(
+                        if (archived) {
+                            R.string.chat_page_drawer_unarchive_chat
+                        } else {
+                            R.string.chat_page_drawer_archive_chat
+                        },
+                    ),
+                )
+            },
+            onClick = {
+                onDismiss()
+                onArchive(conversation)
+            },
+            leadingIcon = { Icon(if (archived) HugeIcons.Refresh01 else HugeIcons.Clock01, null) },
+        )
+    }
+
+    DropdownMenuItem(
+        text = {
+            Text(stringResource(id = R.string.chat_page_edit_title))
+        },
+        onClick = {
+            onEditTitle(conversation)
+            onDismiss()
+        },
+        leadingIcon = {
+            Icon(HugeIcons.PencilEdit01, null)
+        },
+    )
+
+    if (onMove != null) {
+        DropdownMenuItem(
+            text = { Text(stringResource(moveLabel)) },
+            onClick = {
+                onDismiss()
+                onMove(conversation)
+            },
+            leadingIcon = { Icon(HugeIcons.Folder01, null) },
+        )
+    }
+
+    DropdownMenuItem(
+        text = {
+            Text(stringResource(id = R.string.export_title))
+        },
+        onClick = {
+            onExport(conversation)
+            onDismiss()
+        },
+        leadingIcon = {
+            Icon(HugeIcons.Share04, null)
+        },
+    )
+
+    val errorColor = MaterialTheme.colorScheme.error
+    DropdownMenuItem(
+        text = {
+            Text(stringResource(id = R.string.chat_page_delete))
+        },
+        onClick = {
+            onDelete(conversation)
+            onDismiss()
+        },
+        leadingIcon = {
+            Icon(HugeIcons.Delete01, null)
+        },
+        colors = MenuDefaults.itemColors(
+            textColor = errorColor,
+            leadingIconColor = errorColor,
+        ),
+    )
 }

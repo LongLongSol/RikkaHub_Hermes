@@ -2126,4 +2126,18 @@
   <string name="chat_page_hermes_project_no_move_targets">No projects available.</string>
   <string name="chat_page_drawer_pin_chat">Pin</string>
   <string name="chat_page_drawer_unpin_chat">Unpin</string>
+  <string name="chat_page_drawer_conversation_menu">Conversation options</string>
+  <string name="chat_page_drawer_archive_chat">Archive</string>
+  <string name="chat_page_drawer_unarchive_chat">Unarchive</string>
+  <string name="chat_page_drawer_archive_chat_title">Archive conversation</string>
+  <string name="chat_page_drawer_archive_chat_confirm">Remove \"%1$s\" from the list? Messages will be kept.</string>
+  <string name="chat_page_drawer_mark_unread">Mark as unread</string>
+  <string name="chat_page_drawer_mark_read">Mark as read</string>
+  <string name="chat_page_drawer_unread">Unread</string>
+  <string name="chat_page_drawer_archived_chats">Archived</string>
+  <string name="chat_page_drawer_archived_chats_empty">No archived conversations</string>
+  <string name="chat_page_drawer_archived_chats_unsupported">This Hermes server does not support listing archived conversations.</string>
+  <string name="chat_page_drawer_flag_sync_failed">Could not update conversation status. Try again.</string>
+  <string name="chat_page_drawer_flag_sync_failed_detail">Could not update conversation status: %1$s</string>
+  <string name="chat_page_drawer_flag_sync_unavailable">Hermes server is unavailable.</string>
 </resources>

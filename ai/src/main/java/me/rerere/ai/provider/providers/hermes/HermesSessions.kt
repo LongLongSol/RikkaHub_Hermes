@@ -19,8 +19,10 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -53,6 +55,8 @@ val HERMES_EXCLUDED_SESSION_SOURCES: Set<String> = setOf(
 private val HERMES_REST_EXCLUDE_SOURCES_PARAM =
     listOf("cron", "webhook", "push", "kanban", "tool", "oneshot").joinToString(",")
 
+private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
 data class HermesSessionSummary(
     val id: String,
     val title: String,
@@ -62,6 +66,8 @@ data class HermesSessionSummary(
     val lastActive: Double = startedAt,
     val source: String = "",
     val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val unread: Boolean = false,
     val kind: String = "",
     val cronJobId: String? = null,
     val workspace: String? = null,
@@ -69,6 +75,13 @@ data class HermesSessionSummary(
     val effectiveUpdatedAt: Double
         get() = lastActive.takeIf { it.isFinite() && it > 0.0 } ?: startedAt
 }
+
+data class HermesSessionFlagsResult(
+    val session: HermesSessionSummary? = null,
+    val pinned: Boolean? = null,
+    val archived: Boolean? = null,
+    val unread: Boolean? = null,
+)
 
 /**
  * 规范化 Hermes workspace / project 名称：
@@ -138,6 +151,12 @@ fun isExcludedHermesSession(summary: HermesSessionSummary): Boolean {
     return false
 }
 
+private fun JsonObject.boolFlag(key: String): Boolean {
+    val primitive = this[key] as? JsonPrimitive ?: return false
+    primitive.booleanOrNull?.let { return it }
+    return primitive.intOrNull?.let { it != 0 } ?: false
+}
+
 fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
     val id = row.string("id") ?: return null
     val startedAt = (row["started_at"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
@@ -152,7 +171,9 @@ fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
         messageCount = (row["message_count"] as? JsonPrimitive)?.intOrNull ?: 0,
         lastActive = lastActive,
         source = row.string("source").orEmpty(),
-        pinned = (row["pinned"] as? JsonPrimitive)?.booleanOrNull == true,
+        pinned = row.boolFlag("pinned"),
+        archived = row.boolFlag("archived"),
+        unread = row.boolFlag("unread"),
         kind = row.string("kind") ?: row.string("type").orEmpty(),
         cronJobId = row.string("cron_job_id") ?: row.string("job_id"),
         workspace = extractHermesWorkspaceName(row),
@@ -180,6 +201,10 @@ private class HermesSessionNotFoundException(message: String) : IOException(mess
 private fun newRequestId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
 
 private class RestUnauthorizedException(val statusCode: Int) : IOException("HTTP $statusCode")
+
+private class RestConflictException(val detail: String) : IOException(
+    if (detail.isNotBlank()) "请求 Hermes 冲突（HTTP 409）：$detail" else "请求 Hermes 冲突（HTTP 409）",
+)
 
 data class HermesOpenedSession(
     val id: String,
@@ -226,15 +251,168 @@ class HermesSessions(
      */
     suspend fun list(profile: String? = null, limit: Int = 100): List<HermesSessionSummary> {
         val restList = try {
-            listViaRest(profile = profile, limit = limit)
+            listViaRest(profile = profile, limit = limit, archived = null)
         } catch (_: HermesRestUnsupportedException) {
             null
         }
         val raw = restList ?: listViaWs(profile = profile)
-        return raw.filterNot(::isExcludedHermesSession)
+        return raw.filterNot { isExcludedHermesSession(it) || it.archived }
     }
 
-    private suspend fun listViaRest(profile: String?, limit: Int): List<HermesSessionSummary> {
+    /**
+     * 仅走 REST 拉取活跃会话列表（用于获取服务端权威的 `pinned`/`archived`/`unread` 标记）；
+     * 若服务端不支持 REST 列表接口则抛出 [HermesRestUnsupportedException]。
+     */
+    suspend fun listRest(profile: String? = null, limit: Int = 100): List<HermesSessionSummary> =
+        listViaRest(profile = profile, limit = limit, archived = null)
+            .filterNot { isExcludedHermesSession(it) || it.archived }
+
+    /**
+     * 走 Dashboard/Serve REST `GET /api/sessions?archived=only` 拉取已归档会话列表。
+     * 若目标服务端不支持 `archived=only`（如仅暴露 `data` 数组的 `api_server.py`），抛出 [HermesRestUnsupportedException]。
+     */
+    suspend fun listArchived(profile: String? = null, limit: Int = 100): List<HermesSessionSummary> =
+        listViaRest(profile = profile, limit = limit, archived = "only")
+            .filter { it.archived && !isExcludedHermesSession(it) }
+
+    /**
+     * 更新单个会话的服务端侧栏标记（`pinned` / `archived` / `unread`），仅将非 null 键放入请求体。
+     * 优先按 `gateway/platforms/api_server.py` 协议发送 `PATCH /api/sessions/{id}`；
+     * 若命中 `hermes_cli/web_routers/sessions.py` 的乐观锁围栏（HTTP 409 `client_upgrade_required` /
+     * `mutation_identity_required`），则先读取 `/mutation-snapshot` 再以带围栏的 `PATCH` 写入，失败抛异常不吞。
+     */
+    suspend fun setSessionFlags(
+        sessionId: String,
+        pinned: Boolean? = null,
+        archived: Boolean? = null,
+        unread: Boolean? = null,
+        profile: String? = null,
+    ): HermesSessionFlagsResult {
+        require(pinned != null || archived != null || unread != null) {
+            "At least one session flag (pinned, archived, unread) must be non-null"
+        }
+        val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
+        val url = baseUrl.newBuilder()
+            .addPathSegments("api/sessions")
+            .addPathSegment(sessionId)
+            .build()
+            .toString()
+        val bareBody = buildJsonObject {
+            pinned?.let { put("pinned", it) }
+            archived?.let { put("archived", it) }
+            unread?.let { put("unread", it) }
+        }
+        val parsed = try {
+            restPatchJson(url, bareBody)
+        } catch (conflict: RestConflictException) {
+            val detailLower = conflict.detail.lowercase()
+            if ("client_upgrade_required" !in detailLower && "mutation_identity_required" !in detailLower) {
+                throw conflict
+            }
+            patchSessionFlagsWithFence(
+                url = url,
+                sessionId = sessionId,
+                pinned = pinned,
+                archived = archived,
+                unread = unread,
+                profile = profile,
+            )
+        }
+        return parseSessionFlagsResult(
+            parsed = parsed,
+            requestedPinned = pinned,
+            requestedArchived = archived,
+            requestedUnread = unread,
+        )
+    }
+
+    private suspend fun patchSessionFlagsWithFence(
+        url: String,
+        sessionId: String,
+        pinned: Boolean?,
+        archived: Boolean?,
+        unread: Boolean?,
+        profile: String?,
+    ): JsonObject {
+        suspend fun sendOnce(): JsonObject {
+            val (revision, generation) = fetchMutationSnapshot(sessionId, profile)
+            val fencedBody = buildJsonObject {
+                put("request_id", newRequestId())
+                put("expected_revision", revision)
+                generation?.let { put("expected_generation", it) }
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+                pinned?.let { put("pinned", it) }
+                archived?.let { put("archived", it) }
+                unread?.let { put("unread", it) }
+            }
+            return restPatchJson(url, fencedBody)
+        }
+        return try {
+            sendOnce()
+        } catch (conflict: RestConflictException) {
+            val detailLower = conflict.detail.lowercase()
+            if ("revision_conflict" !in detailLower && "stale_generation" !in detailLower) {
+                throw conflict
+            }
+            sendOnce()
+        }
+    }
+
+    private suspend fun fetchMutationSnapshot(
+        sessionId: String,
+        profile: String?,
+    ): Pair<Int, Int?> {
+        val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
+        val url = baseUrl.newBuilder()
+            .addPathSegments("api/sessions")
+            .addPathSegment(sessionId)
+            .addPathSegment("mutation-snapshot")
+            .apply {
+                profile?.takeIf { it.isNotBlank() }?.let { addQueryParameter("profile", it) }
+            }
+            .build()
+            .toString()
+        val obj = restGetJson(url)
+        val revision = (obj["runtime_revision"] as? JsonPrimitive)?.intOrNull ?: 0
+        val generation = (obj["runtime_generation"] as? JsonPrimitive)?.intOrNull
+        return revision to generation
+    }
+
+    private fun parseSessionFlagsResult(
+        parsed: JsonObject,
+        requestedPinned: Boolean?,
+        requestedArchived: Boolean?,
+        requestedUnread: Boolean?,
+    ): HermesSessionFlagsResult {
+        val sessionObj = parsed["session"] as? JsonObject
+        val parsedSummary = sessionObj?.let(::parseHermesSessionSummary)
+        val effectivePinned = sessionObj?.let { if ("pinned" in it) it.boolFlag("pinned") else null }
+            ?: (parsed["pinned"] as? JsonPrimitive)?.booleanOrNull
+            ?: requestedPinned
+        val effectiveArchived = sessionObj?.let { if ("archived" in it) it.boolFlag("archived") else null }
+            ?: (parsed["archived"] as? JsonPrimitive)?.booleanOrNull
+            ?: requestedArchived
+        val effectiveUnread = sessionObj?.let { if ("unread" in it) it.boolFlag("unread") else null }
+            ?: (parsed["unread"] as? JsonPrimitive)?.booleanOrNull
+            ?: requestedUnread
+        val effectiveSummary = parsedSummary?.copy(
+            pinned = effectivePinned ?: parsedSummary.pinned,
+            archived = effectiveArchived ?: parsedSummary.archived,
+            unread = effectiveUnread ?: parsedSummary.unread,
+        )
+        return HermesSessionFlagsResult(
+            session = effectiveSummary,
+            pinned = effectivePinned,
+            archived = effectiveArchived,
+            unread = effectiveUnread,
+        )
+    }
+
+    private suspend fun listViaRest(
+        profile: String?,
+        limit: Int,
+        archived: String?,
+    ): List<HermesSessionSummary> {
         val baseUrl = base.toHttpUrlOrNull() ?: throw IOException("无效的 Hermes 服务器地址")
         val url = baseUrl.newBuilder()
             .addPathSegments("api/sessions")
@@ -242,11 +420,17 @@ class HermesSessions(
             .addQueryParameter("limit", limit.coerceIn(1, 100).toString())
             .addQueryParameter("exclude_sources", HERMES_REST_EXCLUDE_SOURCES_PARAM)
             .apply {
+                archived?.takeIf { it.isNotBlank() }?.let { addQueryParameter("archived", it) }
                 profile?.takeIf { it.isNotBlank() }?.let { addQueryParameter("profile", it) }
             }
             .build()
         val obj = restGetJson(url.toString())
-        val rows = obj["sessions"] as? JsonArray
+        val sessionsArray = obj["sessions"] as? JsonArray
+        val dataArray = obj["data"] as? JsonArray
+        if (archived == "only" && sessionsArray == null) {
+            throw HermesRestUnsupportedException("服务端不支持按归档状态筛选会话")
+        }
+        val rows = sessionsArray ?: dataArray
             ?: throw IOException("Hermes 响应缺少会话列表")
         return rows.filterIsInstance<JsonObject>().mapNotNull(::parseHermesSessionSummary)
     }
@@ -309,6 +493,126 @@ class HermesSessions(
             requestedOffset = clampedOffset,
             payload = obj,
         )
+    }
+
+    private suspend fun restPatchJson(url: String, body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        val firstToken = tokenResolver.invoke(null)?.takeIf { it.isNotBlank() } ?: provider.apiKey
+        try {
+            executeRestPatchJson(url, body, firstToken)
+        } catch (e: RestUnauthorizedException) {
+            val refreshed = tokenResolver.invoke(firstToken)?.takeIf { it.isNotBlank() && it != firstToken }
+                ?: throw HermesAuthException("Hermes 认证已失效，请重新登录（HTTP ${e.statusCode}）")
+            try {
+                executeRestPatchJson(url, body, refreshed)
+            } catch (retryError: RestUnauthorizedException) {
+                throw HermesAuthException("Hermes 认证已失效，请重新登录（HTTP ${retryError.statusCode}）")
+            }
+        }
+    }
+
+    private fun executeRestPatchJson(url: String, body: JsonObject, token: String): JsonObject {
+        val request = Request.Builder()
+            .url(url)
+            .patch(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .apply {
+                if (token.isNotBlank()) header("Authorization", "Bearer $token")
+            }
+            .build()
+        try {
+            restClient.newCall(request).execute().use { response ->
+                val text = response.body.string()
+                when (response.code) {
+                    in 200..299 -> {
+                        val parsed = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                            ?: throw IOException("Hermes 返回了无效的 JSON 响应")
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", response.code)
+                        }
+                        return parsed
+                    }
+                    401 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", 401)
+                        }
+                        throw RestUnauthorizedException(401)
+                    }
+                    403 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", 403)
+                        }
+                        throw HermesAuthException("没有权限修改 Hermes 会话（HTTP 403）")
+                    }
+                    405, 501 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", response.code)
+                        }
+                        throw HermesRestUnsupportedException("服务端不支持 REST 会话标记更新（HTTP ${response.code}）")
+                    }
+                    409 -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", 409)
+                        }
+                        val detail = runCatching {
+                            val err = Json.parseToJsonElement(text) as? JsonObject
+                            err?.string("detail") ?: err?.string("message")
+                        }.getOrNull().orEmpty()
+                        throw RestConflictException(detail)
+                    }
+                    else -> {
+                        HermesWireTrace.record {
+                            put("kind", "http")
+                            put("dir", "s->c")
+                            put("method", "PATCH")
+                            put("url", url)
+                            put("status", response.code)
+                        }
+                        val detail = runCatching {
+                            val err = Json.parseToJsonElement(text) as? JsonObject
+                            val nested = err?.get("error") as? JsonObject
+                            err?.string("detail")
+                                ?: nested?.string("message")
+                                ?: err?.string("message")
+                        }.getOrNull()
+                        throw IOException(detail?.let { "更新 Hermes 会话失败（HTTP ${response.code}）：$it" }
+                            ?: "更新 Hermes 会话失败：HTTP ${response.code}")
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            throw when (e) {
+                is HermesAuthException,
+                is HermesRestUnsupportedException,
+                is HermesSessionNotFoundException,
+                is RestUnauthorizedException,
+                is RestConflictException,
+                -> e
+                is SocketTimeoutException -> IOException("连接 Hermes 网关超时，请检查服务器地址和网络", e)
+                is UnknownHostException -> IOException("无法解析 Hermes 服务器域名，请检查服务器地址和网络", e)
+                is ConnectException -> IOException("连接 Hermes 网关失败，请检查网络和代理设置", e)
+                is SSLException -> IOException("HTTPS 证书校验失败，请检查服务器地址和证书配置", e)
+                else -> e
+            }
+        }
     }
 
     private suspend fun restGetJson(url: String): JsonObject = withContext(Dispatchers.IO) {
