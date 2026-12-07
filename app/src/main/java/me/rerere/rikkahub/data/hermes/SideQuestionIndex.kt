@@ -169,10 +169,49 @@ class SideQuestionIndex internal constructor(
         updated
     }
 
+    /**
+     * 当 `HermesSessionRegistry` 中的 `serverSessionId` 更新后，把陈旧的侧问索引条目修正到新 ID。
+     * 若新 ID 已被另一条不同 `conversationId` 的侧问占用，拒绝覆盖并返回 null。
+     */
+    fun rebindServerSessionId(
+        conversationId: String,
+        newServerSessionId: String,
+    ): HermesSideQuestion? = synchronized(lock) {
+        val cleanNewId = newServerSessionId.trim()
+        if (cleanNewId.isEmpty()) return@synchronized null
+        val existing = byServerSessionId.values.firstOrNull { it.conversationId == conversationId }
+            ?: return@synchronized null
+        if (existing.serverSessionId == cleanNewId) return@synchronized existing
+        val conflict = byServerSessionId[cleanNewId]
+        if (conflict != null && conflict.conversationId != conversationId) {
+            return@synchronized null
+        }
+        byServerSessionId.remove(existing.serverSessionId)
+        storage.remove("$KEY_PREFIX${existing.serverSessionId}")
+        val updated = existing.copy(serverSessionId = cleanNewId)
+        byServerSessionId[cleanNewId] = updated
+        persist(updated)
+        publish()
+        updated
+    }
+
     fun remove(serverSessionId: String) = synchronized(lock) {
         byServerSessionId.remove(serverSessionId)
         storage.remove("$KEY_PREFIX$serverSessionId")
         publish()
+    }
+
+    fun removeByConversationId(conversationId: String): Boolean = synchronized(lock) {
+        val matchedKeys = byServerSessionId.values
+            .filter { it.conversationId == conversationId }
+            .map { it.serverSessionId }
+        if (matchedKeys.isEmpty()) return@synchronized false
+        for (serverId in matchedKeys) {
+            byServerSessionId.remove(serverId)
+            storage.remove("$KEY_PREFIX$serverId")
+        }
+        publish()
+        true
     }
 
     private fun publish() {

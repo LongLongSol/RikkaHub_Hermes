@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -52,6 +53,9 @@ val HERMES_EXCLUDED_SESSION_SOURCES: Set<String> = setOf(
 
 private val HERMES_REST_EXCLUDE_SOURCES_PARAM =
     listOf("cron", "webhook", "push", "kanban", "tool", "oneshot").joinToString(",")
+
+private const val ACTIVE_SESSION_CLOSE_WAIT_TIMEOUT_MS = 2_000L
+private val ACTIVE_SESSION_CLOSE_POLL_DELAYS_MS = longArrayOf(100L, 200L, 300L, 400L, 500L, 500L)
 
 data class HermesSessionSummary(
     val id: String,
@@ -495,15 +499,34 @@ class HermesSessions(
     suspend fun renameStored(id: String, title: String, profile: String? = null): String =
         storedMutations.renameStored(id, title, profile)
 
-    suspend fun delete(id: String, profile: String? = null) {
-        val result = socket.connect().rpc("session.delete", buildJsonObject {
-            put("session_id", id)
-            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
-        })
-        val deleted = result["deleted"] as? JsonPrimitive
-        if (deleted != JsonPrimitive(id) && deleted != JsonPrimitive(true)) {
-            throw IOException("Hermes 未确认删除会话")
-        }
+    suspend fun attachedRuntimeId(id: String): String? = try {
+        socket.connect().attachedRuntime(id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    suspend fun delete(
+        id: String,
+        profile: String? = null,
+        closeRuntimeFirst: Boolean = false,
+        knownRuntimeId: String? = null,
+    ) {
+        val wire = socket.connect()
+        val localRuntimeId = knownRuntimeId?.takeIf { it.isNotBlank() } ?: wire.attachedRuntime(id)
+        val hasLocalRuntime = closeRuntimeFirst || localRuntimeId != null
+        deleteWithActiveCloseRetry(
+            wire = wire,
+            id = id,
+            profile = profile,
+            closeBeforeFirstAttempt = hasLocalRuntime,
+            knownRuntimeId = localRuntimeId,
+        )
+        clearLocalSessionMetadata(id, profile)
+    }
+
+    fun clearLocalSessionMetadata(id: String, profile: String? = null) {
         val key = sessionStorageKey(id, profile)
         val edit = storage.edit().remove(key).remove("$key:seq").remove("$key:epoch").remove("$key:rt")
         storage.all.keys.filter { it.startsWith("$key:attachment:") || it.startsWith("$key:uncertain:") }
@@ -513,6 +536,135 @@ class HermesSessions(
             clearOpenedSession(profile)
         }
     }
+
+    private suspend fun deleteWithActiveCloseRetry(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        profile: String?,
+        closeBeforeFirstAttempt: Boolean,
+        knownRuntimeId: String?,
+    ) {
+        if (closeBeforeFirstAttempt) {
+            closeActiveRuntimeAndWait(wire, storedId = id, profile = profile, knownRuntimeId = knownRuntimeId)
+        }
+        try {
+            executeSessionDelete(wire, id, profile)
+            return
+        } catch (e: HermesRpcException) {
+            if (!e.isActiveSessionDeleteError()) {
+                throw e.toReadableDeleteException()
+            }
+            closeActiveRuntimeAndWait(wire, storedId = id, profile = profile, knownRuntimeId = knownRuntimeId)
+            try {
+                executeSessionDelete(wire, id, profile)
+            } catch (retryError: HermesRpcException) {
+                throw retryError.toReadableDeleteException()
+            }
+        }
+    }
+
+    private suspend fun executeSessionDelete(
+        wire: HermesSessionSocket.Wire,
+        id: String,
+        profile: String?,
+    ) {
+        val result = wire.rpc("session.delete", buildJsonObject {
+            put("session_id", id)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        })
+        val deleted = result["deleted"] as? JsonPrimitive
+        if (deleted != JsonPrimitive(id) && deleted != JsonPrimitive(true)) {
+            throw IOException("Hermes 未确认删除会话")
+        }
+    }
+
+    private suspend fun closeActiveRuntimeAndWait(
+        wire: HermesSessionSocket.Wire,
+        storedId: String,
+        profile: String?,
+        knownRuntimeId: String? = null,
+    ) {
+        val deadlineNanos = System.nanoTime() + ACTIVE_SESSION_CLOSE_WAIT_TIMEOUT_MS * 1_000_000L
+        val activeBeforeClose = findActiveRuntimeIds(wire, storedId, profile)
+        val initialTargets = buildList {
+            activeBeforeClose.forEach(::add)
+            knownRuntimeId?.takeIf { it.isNotBlank() && it !in this }?.let(::add)
+            if (isEmpty()) add(storedId)
+        }
+        var closedAny = false
+        for (runtimeId in initialTargets) {
+            if (requestCloseRuntime(wire, runtimeId, profile)) {
+                closedAny = true
+            }
+        }
+
+        var attempt = 0
+        while (true) {
+            val remaining = findActiveRuntimeIds(wire, storedId, profile)
+            if (remaining.isEmpty()) {
+                if (!closedAny && attempt == 0) {
+                    val leftMs = remainingMillis(deadlineNanos)
+                    if (leftMs > 0L) delay(minOf(200L, leftMs))
+                }
+                return
+            }
+            val leftMs = remainingMillis(deadlineNanos)
+            if (leftMs <= 0L) return
+            val waitMs = minOf(
+                ACTIVE_SESSION_CLOSE_POLL_DELAYS_MS[attempt.coerceAtMost(ACTIVE_SESSION_CLOSE_POLL_DELAYS_MS.lastIndex)],
+                leftMs,
+            )
+            delay(waitMs)
+            for (runtimeId in remaining) {
+                if (requestCloseRuntime(wire, runtimeId, profile)) {
+                    closedAny = true
+                }
+            }
+            attempt++
+        }
+    }
+
+    private suspend fun findActiveRuntimeIds(
+        wire: HermesSessionSocket.Wire,
+        storedId: String,
+        profile: String?,
+    ): List<String> {
+        val result = try {
+            wire.rpc("session.active_list", buildJsonObject {
+                profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+            })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IOException) {
+            return emptyList()
+        }
+        val rows = result["sessions"] as? JsonArray ?: return emptyList()
+        return rows.filterIsInstance<JsonObject>()
+            .filter { row ->
+                row.string("session_key") == storedId || row.string("id") == storedId
+            }
+            .mapNotNull { it.string("id")?.takeIf(String::isNotBlank) }
+            .distinct()
+    }
+
+    private suspend fun requestCloseRuntime(
+        wire: HermesSessionSocket.Wire,
+        runtimeId: String,
+        profile: String?,
+    ): Boolean = try {
+        val result = wire.rpc("session.close", buildJsonObject {
+            put("session_id", runtimeId)
+            profile?.takeIf { it.isNotBlank() }?.let { put("profile", it) }
+        })
+        (result["closed"] as? JsonPrimitive)?.booleanOrNull == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IOException) {
+        false
+    }
+
+    private fun remainingMillis(deadlineNanos: Long): Long =
+        ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
 
     fun localAttachmentResolver(id: String, profile: String? = null): (String) -> UIMessagePart? {
         val key = sessionStorageKey(id, profile)
@@ -895,4 +1047,35 @@ internal fun parseHermesMessagesPage(
         returned = returned,
         orderHonored = orderHonored,
     )
+}
+
+private fun HermesRpcException.isActiveSessionDeleteError(): Boolean {
+    if (code == 4023L) return true
+    val msg = message?.lowercase().orEmpty()
+    return "cannot delete an active session" in msg ||
+        ("active session" in msg && "delete" in msg)
+}
+
+private fun HermesRpcException.toReadableDeleteException(): HermesRpcException {
+    val raw = message?.trim().orEmpty()
+    val lower = raw.lowercase()
+    val readable = when {
+        isActiveSessionDeleteError() ->
+            "该会话仍在服务端活跃运行，尝试关闭运行时后仍无法删除，请稍后再试"
+        code == 4007L || code == 404L || reason == "not_found" || "not found" in lower ->
+            "服务端找不到该会话（可能已被删除）"
+        code == 4006L ->
+            "删除请求缺少会话 ID"
+        code == 403L || reason == "permission_denied" || "permission" in lower ->
+            "没有权限删除该会话"
+        reason == "session_busy" || reason == "busy" || reason == "turn_running" ->
+            "该会话正在回复中，请等本轮结束后再删除"
+        code == 5036L && ("db" in lower || "database" in lower || "unavailable" in lower) ->
+            "服务端数据库暂不可用，请稍后重试"
+        raw.isNotBlank() ->
+            if (code != null) "服务端拒绝删除（$code）：$raw" else "服务端拒绝删除：$raw"
+        else ->
+            if (code != null) "服务端拒绝删除（错误码 $code）" else "服务端拒绝删除会话"
+    }
+    return HermesRpcException(code = code, message = readable, data = data)
 }
