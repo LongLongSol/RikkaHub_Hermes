@@ -5,6 +5,7 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -28,6 +30,7 @@ import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.ai.provider.providers.hermes.parseHermesSessionSummary
 import me.rerere.common.http.await
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.datastore.HermesProjectCacheItem
 import me.rerere.rikkahub.data.datastore.HermesProjectSessionCache
@@ -82,6 +85,14 @@ data class HermesProjectSession(
     )
 }
 
+data class HermesProjectFolder(
+    val path: String?,
+    val label: String?,
+    val isPrimary: Boolean?,
+)
+
+private fun isAutoProjectId(id: String): Boolean = '/' in id || '\\' in id
+
 data class HermesProjectGroup(
     val id: String,
     val name: String,
@@ -89,13 +100,27 @@ data class HermesProjectGroup(
     val lanes: List<String> = emptyList(),
     val sessionCount: Int = 0,
     val previewSessions: List<HermesProjectSession> = emptyList(),
-)
+    val isAuto: Boolean = isAutoProjectId(id),
+    val description: String? = null,
+    val folders: List<HermesProjectFolder>? = null,
+    val archived: Boolean = false,
+    val sessionIds: Set<String>? = null,
+) {
+    fun withRecord(record: HermesProjectGroup): HermesProjectGroup = copy(
+        name = record.name,
+        description = record.description,
+        folders = record.folders,
+        archived = record.archived,
+    )
+}
 
 data class HermesProjectsTree(
     val projects: List<HermesProjectGroup> = emptyList(),
     val activeId: String? = null,
     val scopedSessionIds: Set<String> = emptySet(),
     val fetchedAtEpochMillis: Long = 0L,
+    val archivedProjects: List<HermesProjectGroup> = emptyList(),
+    val checkedProjectRecords: Boolean = false,
 )
 
 data class HermesProjectsFetchResult(
@@ -111,14 +136,64 @@ data class HermesProjectSessionsFetchResult(
     val fromCache: Boolean,
     val isStale: Boolean,
     val errorMessage: String? = null,
+    val project: HermesProjectGroup? = null,
 )
 
-data class HermesProjectCreateResult(
-    val project: HermesProjectGroup? = null,
-    val unsupported: Boolean = false,
-    val errorMessage: String? = null,
+sealed class HermesProjectChange(
+    val projectId: String?,
+    val affectsGrouping: Boolean = false,
 ) {
-    val success: Boolean get() = project != null && errorMessage == null
+    data class Create(
+        val name: String,
+        val primaryPath: String?,
+        val description: String?,
+        val use: Boolean,
+    ) : HermesProjectChange(null, affectsGrouping = primaryPath != null)
+
+    data class Update(val id: String, val name: String? = null, val description: String? = null) :
+        HermesProjectChange(id)
+
+    data class SetActive(val id: String, val clear: Boolean) : HermesProjectChange(id)
+    data class Archive(val id: String, val restore: Boolean = false) : HermesProjectChange(id, affectsGrouping = true)
+    data class Delete(val id: String) : HermesProjectChange(id, affectsGrouping = true)
+
+    sealed class FolderChange(id: String) : HermesProjectChange(id, affectsGrouping = true) {
+        data class Add(val id: String, val path: String, val label: String?) : FolderChange(id)
+        data class Remove(val id: String, val path: String) : FolderChange(id)
+        data class SetPrimary(val id: String, val path: String) : FolderChange(id)
+    }
+}
+
+data class HermesProjectChangeResult(
+    val tree: HermesProjectsTree? = null,
+    val errorMessage: String? = null,
+)
+
+internal data class HermesProjectRecords(
+    val projects: List<HermesProjectGroup>,
+    val activeId: String?,
+)
+
+private fun HermesProjectsTree.withRecords(records: HermesProjectRecords): HermesProjectsTree {
+    val treeProjects = projects.associateBy { it.id }
+    val visible = records.projects.filterNot { it.archived }.map { record ->
+        treeProjects[record.id]?.withRecord(record) ?: record
+    } + projects.filter { it.isAuto }
+    val visibleIds = visible.mapTo(HashSet()) { it.id }
+    val removed = projects.filterNot { it.id in visibleIds }
+    val scopedIds = when {
+        removed.isEmpty() -> scopedSessionIds
+        removed.all { it.sessionIds != null } -> scopedSessionIds - removed.flatMap { it.sessionIds.orEmpty() }.toSet()
+        // The persistent cache has no per-project membership. Keep unclassified sessions visible in Recents.
+        else -> scopedSessionIds.intersect(visible.flatMap { project -> project.previewSessions.map { it.id } }.toSet())
+    }
+    return copy(
+        projects = visible,
+        activeId = records.activeId?.takeIf { it in visibleIds },
+        scopedSessionIds = scopedIds,
+        archivedProjects = records.projects.filter { it.archived },
+        checkedProjectRecords = true,
+    )
 }
 
 fun HermesProjectsTree.toCache(): HermesProjectsTreeCache = HermesProjectsTreeCache(
@@ -195,8 +270,7 @@ fun HermesProjectsTreeCache.toDomain(): HermesProjectsTree {
  *   客户端仅做展示与缓存，不在本地另建会与服务端冲突的分组；
  * - 60 秒内复用内存/DataStore 缓存，避免每次切会话或频繁展开抽屉重复拉取；
  * - 网关不可达时保留缓存并标记 `isStale = true`，供 UI 标注可能是旧数据；
- * - TODO: 写操作（`projects.create` / `projects.archive` / `projects.delete` / `projects.set_active`
- *   及会话归属变更）本轮未实现；后续实现时必须先调网关 RPC，成功后再强制刷新 `projects.tree`。
+ * - 项目写操作以 RPC 回执更新已加载的项目，项目树同步负责刷新会话分组。
  */
 class HermesProjectsStore(
     private val context: Application,
@@ -212,7 +286,6 @@ class HermesProjectsStore(
     private val treeMemoryCache = ConcurrentHashMap<String, HermesProjectsTree>()
     private val projectSessionsMemoryCache = ConcurrentHashMap<String, CachedProjectSessions>()
     private val treeRefreshLocks = ConcurrentHashMap<String, Mutex>()
-    private val projectSessionsLocks = ConcurrentHashMap<String, Mutex>()
 
     fun cacheKeyFor(provider: ProviderSetting.Hermes, profileName: String? = null): String =
         "${provider.id}|${provider.baseUrl.trimEnd('/')}|${hermesProfileKey(profileName)}|$CACHE_KEY_VERSION"
@@ -227,10 +300,16 @@ class HermesProjectsStore(
     ): HermesProjectsTree? {
         val key = cacheKeyFor(provider, profileName)
         treeMemoryCache[key]?.let { return it }
-        val persisted = runCatching {
+        val persisted = try {
             settingsStore.hermesProjectsCacheFlow.first()[key]
-        }.getOrNull() ?: return null
-        return persisted.toDomain().also { treeMemoryCache[key] = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read Hermes project cache", e)
+            null
+        } ?: return null
+        val tree = persisted.toDomain()
+        return treeMemoryCache.putIfAbsent(key, tree) ?: tree
     }
 
     /**
@@ -248,7 +327,7 @@ class HermesProjectsStore(
         val key = cacheKeyFor(provider, profileName)
         if (!force) {
             val memCached = treeMemoryCache[key]
-            if (memCached != null && isWithinTtl(memCached.fetchedAtEpochMillis)) {
+            if (memCached?.checkedProjectRecords == true && isWithinTtl(memCached.fetchedAtEpochMillis)) {
                 return HermesProjectsFetchResult(
                     tree = memCached,
                     fromCache = true,
@@ -260,7 +339,7 @@ class HermesProjectsStore(
         val mutex = treeRefreshLocks.computeIfAbsent(key) { Mutex() }
         return mutex.withLock {
             val cached = loadCachedTree(provider, profileName)
-            if (!force && cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
+            if (!force && cached?.checkedProjectRecords == true && isWithinTtl(cached.fetchedAtEpochMillis)) {
                 return@withLock HermesProjectsFetchResult(
                     tree = cached,
                     fromCache = true,
@@ -269,11 +348,28 @@ class HermesProjectsStore(
             }
             try {
                 val fresh = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
-                    rpc.fetchTree(
+                    val overview = rpc.fetchTree(
                         profile = profileName,
                         previewLimit = previewLimit,
                         sessionLimit = sessionLimit,
                     )
+                    try {
+                        overview.withRecords(rpc.listProjects(profileName))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Could not load Hermes project records", e)
+                        val cachedProjects = cached?.projects.orEmpty().associateBy { it.id }
+                        overview.copy(
+                            projects = overview.projects.map { project ->
+                                cachedProjects[project.id]?.let { record ->
+                                    project.copy(description = record.description, folders = record.folders)
+                                } ?: project
+                            },
+                            archivedProjects = cached?.archivedProjects.orEmpty(),
+                            checkedProjectRecords = true,
+                        )
+                    }
                 }
                 treeMemoryCache[key] = fresh
                 evictProjectSessionsForKey(key)
@@ -342,9 +438,11 @@ class HermesProjectsStore(
         profileName: String? = null,
         fallbackPreview: List<HermesProjectSession> = emptyList(),
         force: Boolean = false,
+        includeProject: Boolean = false,
     ): HermesProjectSessionsFetchResult {
-        val key = "${cacheKeyFor(provider, profileName)}|$projectId"
-        if (!force) {
+        val treeKey = cacheKeyFor(provider, profileName)
+        val key = "$treeKey|$projectId"
+        if (!force && !includeProject) {
             val cached = projectSessionsMemoryCache[key]
             if (cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
                 return HermesProjectSessionsFetchResult(
@@ -355,10 +453,10 @@ class HermesProjectsStore(
             }
         }
 
-        val mutex = projectSessionsLocks.computeIfAbsent(key) { Mutex() }
+        val mutex = treeRefreshLocks.computeIfAbsent(treeKey) { Mutex() }
         return mutex.withLock {
             val cached = projectSessionsMemoryCache[key]
-            if (!force && cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
+            if (!force && !includeProject && cached != null && isWithinTtl(cached.fetchedAtEpochMillis)) {
                 return@withLock HermesProjectSessionsFetchResult(
                     sessions = cached.sessions,
                     fromCache = true,
@@ -366,8 +464,21 @@ class HermesProjectsStore(
                 )
             }
             try {
-                val sessions = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
-                    rpc.fetchProjectSessions(projectId = projectId, profile = profileName)
+                val (sessions, record) = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
+                    val sessions = rpc.fetchProjectSessions(projectId = projectId, profile = profileName)
+                    val record = if (includeProject) {
+                        try {
+                            rpc.getProject(projectId, profileName)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not load Hermes project record for $projectId", e)
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    sessions to record
                 }
                 projectSessionsMemoryCache[key] = CachedProjectSessions(
                     sessions = sessions,
@@ -377,6 +488,7 @@ class HermesProjectsStore(
                     sessions = sessions,
                     fromCache = false,
                     isStale = false,
+                    project = record,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -393,39 +505,37 @@ class HermesProjectsStore(
         }
     }
 
-    suspend fun createProject(
+    suspend fun changeProject(
         provider: ProviderSetting.Hermes,
-        name: String,
-        profileName: String? = null,
-    ): HermesProjectCreateResult {
-        val trimmedName = name.trim()
-        if (trimmedName.isEmpty()) {
-            return HermesProjectCreateResult(errorMessage = "项目名称不能为空")
-        }
-        return try {
-            val created = HermesProjectsRpc(context, provider, httpClient).use { rpc ->
-                rpc.createProject(name = trimmedName, profile = profileName)
-            }
-            val key = cacheKeyFor(provider, profileName)
-            treeMemoryCache.remove(key)
-            evictProjectSessionsForKey(key)
-            HermesProjectCreateResult(project = created)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: HermesRpcException) {
-            if (e.isMethodNotFound()) {
-                Log.i(TAG, "Hermes gateway does not expose projects.create")
-                HermesProjectCreateResult(
-                    unsupported = true,
-                    errorMessage = "当前 Hermes 网关版本暂不支持新建项目",
+        profileName: String?,
+        change: HermesProjectChange,
+    ): HermesProjectChangeResult {
+        val key = cacheKeyFor(provider, profileName)
+        return treeRefreshLocks.computeIfAbsent(key) { Mutex() }.withLock {
+            val cached = loadCachedTree(provider, profileName) ?: HermesProjectsTree()
+            val updated = try {
+                HermesProjectsRpc(context, provider, httpClient).use { rpc ->
+                    rpc.changeProject(cached, change, profileName)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Hermes project write failed for ${provider.id}", e)
+                return@withLock HermesProjectChangeResult(
+                    errorMessage = formatProjectError(e, pathInput = change is HermesProjectChange.FolderChange),
                 )
-            } else {
-                Log.w(TAG, "Hermes projects.create RPC failed for ${provider.id}", e)
-                HermesProjectCreateResult(errorMessage = formatProjectError(e))
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to create Hermes project for ${provider.id}", e)
-            HermesProjectCreateResult(errorMessage = formatProjectError(e))
+
+            treeMemoryCache[key] = updated
+            if (change.affectsGrouping) evictProjectSessionsForKey(key)
+            withContext(NonCancellable) {
+                try {
+                    settingsStore.updateHermesProjectsCache(key, updated.toCache())
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not persist the updated Hermes project cache", e)
+                }
+            }
+            HermesProjectChangeResult(tree = updated)
         }
     }
 
@@ -459,13 +569,37 @@ class HermesProjectsStore(
                 "-32601" in it
         }
 
-    private fun formatProjectError(error: Throwable): String =
-        error.message?.trim()?.takeIf { it.isNotEmpty() } ?: "Hermes 网关不可达"
+    private fun formatProjectError(error: Throwable, pathInput: Boolean = false): String {
+        val rpc = error as? HermesRpcException
+        return when {
+            rpc?.code == 5062L -> context.getString(R.string.chat_page_hermes_project_not_found)
+            rpc?.code == 5063L -> if (pathInput) {
+                context.getString(R.string.chat_page_hermes_project_invalid_path)
+            } else {
+                val detail = rpc.message?.trim()?.takeIf { it.isNotEmpty() }
+                if (detail == null) {
+                    context.getString(R.string.chat_page_hermes_project_invalid_input)
+                } else {
+                    context.getString(R.string.chat_page_hermes_project_invalid_detail, detail)
+                }
+            }
+            rpc?.code == 5061L -> {
+                val detail = rpc.message?.trim()?.takeIf { it.isNotEmpty() }
+                if (detail == null) {
+                    context.getString(R.string.chat_page_hermes_project_operation_failed)
+                } else {
+                    context.getString(R.string.chat_page_hermes_project_failure_detail, detail)
+                }
+            }
+            rpc?.isMethodNotFound() == true -> context.getString(R.string.chat_page_hermes_project_operation_unsupported)
+            else -> context.getString(R.string.chat_page_hermes_project_operation_failed)
+        }
+    }
 }
 
 /**
  * 轻量 JSON-RPC 客户端，复用 Hermes `/api/auth/ws-ticket` + `/api/ws` 认证握手，
- * 调用 `projects.tree` 与 `projects.project_sessions`。
+ * 调用项目树、项目记录与会话列表 RPC。
  */
 internal class HermesProjectsRpc(
     context: Application,
@@ -514,20 +648,74 @@ internal class HermesProjectsRpc(
         return parseProjectSessions(result)
     }
 
-    suspend fun createProject(
-        name: String,
-        profile: String? = null,
-    ): HermesProjectGroup {
-        val trimmedName = name.trim()
-        require(trimmedName.isNotEmpty()) { "项目名称不能为空" }
-        val result = call(
-            method = "projects.create",
-            params = buildJsonObject {
-                put("name", trimmedName)
-                profile?.trim()?.takeIf { it.isNotEmpty() }?.let { put("profile", it) }
-            },
-        )
-        return parseCreatedProject(result, fallbackName = trimmedName)
+    private fun projectParams(profile: String?, fields: JsonObjectBuilder.() -> Unit = {}) =
+        buildJsonObject {
+            profile?.trim()?.takeIf { it.isNotEmpty() }?.let { put("profile", it) }
+            fields()
+        }
+
+    suspend fun listProjects(profile: String?): HermesProjectRecords =
+        parseRecords(call("projects.list", projectParams(profile)))
+
+    suspend fun getProject(id: String, profile: String?): HermesProjectGroup =
+        parseRecord(call("projects.get", projectParams(profile) { put("id", id) }))
+
+    suspend fun changeProject(
+        tree: HermesProjectsTree,
+        change: HermesProjectChange,
+        profile: String?,
+    ): HermesProjectsTree {
+        val response = when (change) {
+            is HermesProjectChange.Create -> call("projects.create", projectParams(profile) {
+                put("name", change.name)
+                change.primaryPath?.let { put("primary_path", it) }
+                change.description?.let { put("description", it) }
+                put("use", change.use)
+            })
+            is HermesProjectChange.Update -> call("projects.update", projectParams(profile) {
+                put("id", change.id)
+                change.name?.let { put("name", it) }
+                change.description?.let { put("description", it) }
+            })
+            is HermesProjectChange.SetActive -> call("projects.set_active", projectParams(profile) {
+                if (!change.clear) put("id", change.id)
+            })
+            is HermesProjectChange.Archive -> call("projects.archive", projectParams(profile) {
+                put("id", change.id)
+                if (change.restore) put("restore", true)
+            })
+            is HermesProjectChange.Delete -> call("projects.delete", projectParams(profile) {
+                put("id", change.id)
+            })
+            is HermesProjectChange.FolderChange.Add -> call("projects.add_folder", projectParams(profile) {
+                put("id", change.id)
+                put("path", change.path)
+                change.label?.let { put("label", it) }
+            })
+            is HermesProjectChange.FolderChange.Remove -> call("projects.remove_folder", projectParams(profile) {
+                put("id", change.id)
+                put("path", change.path)
+            })
+            is HermesProjectChange.FolderChange.SetPrimary -> call("projects.set_primary", projectParams(profile) {
+                put("id", change.id)
+                put("path", change.path)
+            })
+        }
+        return when (change) {
+            is HermesProjectChange.Archive, is HermesProjectChange.Delete -> tree.withRecords(parseRecords(response))
+            is HermesProjectChange.SetActive -> tree.copy(activeId = parseActiveId(response))
+            else -> {
+                val record = parseRecord(response)
+                val existing = tree.projects.firstOrNull { it.id == record.id }
+                val updated = existing?.withRecord(record) ?: record
+                tree.copy(
+                    projects = if (existing == null) tree.projects + updated else tree.projects.map {
+                        if (it.id == record.id) updated else it
+                    },
+                    activeId = if (change is HermesProjectChange.Create && change.use) record.id else tree.activeId,
+                )
+            }
+        }
     }
 
     private suspend fun call(method: String, params: JsonObject): JsonObject = callMutex.withLock {
@@ -699,6 +887,8 @@ internal class HermesProjectsRpc(
                         lanes = lanes,
                         sessionCount = sessionCount,
                         previewSessions = previews,
+                        isAuto = row.bool("isAuto") ?: isAutoProjectId(id),
+                        sessionIds = nodeSessionIds,
                     ),
                 )
             }
@@ -745,20 +935,42 @@ internal class HermesProjectsRpc(
                 .sortedByDescending { maxOf(it.lastActive, it.startedAt) }
         }
 
-        internal fun parseCreatedProject(
-            result: JsonObject,
-            fallbackName: String,
-        ): HermesProjectGroup {
-            val projectObj = result["project"] as? JsonObject
-                ?: throw IOException("Hermes projects.create 响应缺少 project")
-            val id = projectObj.text("id")?.trim()?.takeIf { it.isNotEmpty() }
-                ?: throw IOException("Hermes projects.create 响应缺少 project.id")
-            val name = projectObj.text("name")?.trim()?.takeIf { it.isNotEmpty() }
-                ?: projectObj.text("label")?.trim()?.takeIf { it.isNotEmpty() }
-                ?: fallbackName
+        private fun parseActiveId(result: JsonObject): String? {
+            if ("active_id" !in result) throw IOException("Missing projects active_id")
+            return result.text("active_id")?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+        private fun parseRecords(result: JsonObject): HermesProjectRecords {
+            val projects = result["projects"] as? JsonArray ?: throw IOException("Missing projects list")
+            return HermesProjectRecords(
+                projects = projects.mapNotNull { (it as? JsonObject)?.let(::parseProjectRecord) }.distinctBy { it.id },
+                activeId = parseActiveId(result),
+            )
+        }
+
+        private fun parseRecord(result: JsonObject): HermesProjectGroup =
+            (result["project"] as? JsonObject)?.let(::parseProjectRecord)
+                ?: throw IOException("Missing project record")
+
+        private fun parseProjectRecord(row: JsonObject): HermesProjectGroup? {
+            val id = row.text("id")?.trim()?.takeIf { it.isNotEmpty() && it != NO_PROJECT_BUCKET_ID } ?: return null
+            val primaryPath = row.text("primary_path")?.takeIf { it.isNotBlank() }
+            val folders = (row["folders"] as? JsonArray)?.map { element ->
+                val folder = element as? JsonObject
+                val path = folder?.text("path")?.takeIf { it.isNotBlank() }
+                HermesProjectFolder(
+                    path = path,
+                    label = folder?.text("label")?.takeIf { it.isNotBlank() },
+                    isPrimary = folder?.bool("is_primary") ?: path?.let { primaryPath?.equals(it) },
+                )
+            }
             return HermesProjectGroup(
                 id = id,
-                name = name,
+                name = row.text("name")?.trim()?.takeIf { it.isNotEmpty() } ?: id,
+                isAuto = false,
+                description = row.text("description"),
+                folders = folders,
+                archived = row.bool("archived") == true,
             )
         }
 
