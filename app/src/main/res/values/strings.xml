@@ -2062,4 +2062,7 @@
   <string name="setting_display_page_panel_gestures">Panel gestures</string>
   <string name="setting_display_page_left_drawer_swipe">Swipe to open the left drawer</string>
   <string name="setting_display_page_right_browser_swipe">Swipe to open the right panel</string>
+  <string name="chat_page_hermes_projects_load_failed">Could not sync projects from Hermes.</string>
+  <string name="chat_page_hermes_project_empty">No conversations in this project</string>
+  <string name="chat_page_conversations_loading">Loading conversations…</string>
 </resources>

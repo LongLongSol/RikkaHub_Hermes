@@ -2064,4 +2064,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_display_page_panel_gestures">侧屏手势</string>
   <string name="setting_display_page_left_drawer_swipe">滑动打开左屏</string>
   <string name="setting_display_page_right_browser_swipe">滑动打开右屏</string>
+  <string name="chat_page_hermes_projects_load_failed">无法同步 Hermes 项目列表</string>
+  <string name="chat_page_hermes_project_empty">该项目暂无对话</string>
+  <string name="chat_page_conversations_loading">正在加载对话…</string>
 </resources>
