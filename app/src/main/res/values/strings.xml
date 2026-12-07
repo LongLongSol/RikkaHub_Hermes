@@ -1960,6 +1960,7 @@
   <string name="hermes_server_url">Server URL</string>
   <string name="hermes_username">Username</string>
   <string name="hermes_password">Password</string>
+  <string name="hermes_approval_send_failed">Could not send the approval decision. Try again.</string>
   <string name="setting_provider_hermes">Hermes</string>
   <string name="setting_provider_hermes_desc">Connect to your own Hermes server with username and password</string>
   <string name="hermes_cron_page_title">Scheduled tasks</string>
