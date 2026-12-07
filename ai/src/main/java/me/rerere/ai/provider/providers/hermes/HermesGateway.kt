@@ -508,6 +508,7 @@ class HermesGateway internal constructor(
             draftId: String,
             storedSessionId: () -> String?,
             onSessionCreated: (String) -> Unit,
+            onReconnected: (() -> Unit)? = null,
         ): Pair<Closeable, suspend (String, JsonObject) -> JsonObject> {
             val socket = HermesSessionSocket(
                 base = provider.baseUrl.trimEnd('/'),
@@ -516,8 +517,18 @@ class HermesGateway internal constructor(
                 tokenResolver = HermesProvider.tokenResolver(context, provider, client),
             )
             val createMutex = Mutex()
+            val wireLock = Any()
+            var lastWire: HermesSessionSocket.Wire? = null
             val request: suspend (String, JsonObject) -> JsonObject = { method, fields ->
                 val wire = socket.connect()
+                val reconnected = synchronized(wireLock) {
+                    val prev = lastWire
+                    lastWire = wire
+                    prev != null && prev !== wire
+                }
+                if (reconnected) {
+                    onReconnected?.invoke()
+                }
                 suspend fun runtimeId(storedId: String): String {
                     if (wire.sessionAuthority) return storedId
                     return (wire.rpc("session.active_list", buildJsonObject {
@@ -595,6 +606,56 @@ class HermesGateway internal constructor(
                     put("refresh", refresh)
                 })
                 return parseModelOptionsResult(result)
+            } finally {
+                socket.close()
+            }
+        }
+
+        /**
+         * 复用同一条 WebSocket 连接一次性拉取 `model.options` 与 `config.get(reasoning)`，
+         * 避免模型面板冷加载时重复取票与两次 WSS 握手；推理强度读取失败时降级返回 null 不影响模型列表。
+         */
+        suspend fun fetchModelOptionsAndEffort(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            profile: String? = null,
+            storedSessionId: String? = null,
+            explicitOnly: Boolean = true,
+            includeUnconfigured: Boolean = false,
+            refresh: Boolean = false,
+        ): Pair<HermesModelOptionsResult, String?> {
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+                val sessionId = resolveOptionalSessionIdForRead(wire, storedSessionId, cleanProfile)
+                val optionsResult = wire.rpc("model.options", buildJsonObject {
+                    sessionId?.let { put("session_id", it) }
+                    cleanProfile?.let { put("profile", it) }
+                    put("explicit_only", explicitOnly)
+                    put("include_unconfigured", includeUnconfigured)
+                    put("refresh", refresh)
+                })
+                val options = parseModelOptionsResult(optionsResult)
+                val effort = try {
+                    val effortResult = wire.rpc("config.get", buildJsonObject {
+                        put("key", "reasoning")
+                        sessionId?.let { put("session_id", it) }
+                        cleanProfile?.let { put("profile", it) }
+                    })
+                    effortResult.string("value")?.trim()?.lowercase()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                return options to effort
             } finally {
                 socket.close()
             }

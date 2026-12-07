@@ -32,7 +32,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -110,6 +109,8 @@ import me.rerere.rikkahub.data.model.withHermesSelection
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
@@ -1329,63 +1330,100 @@ fun HermesModelPickerSheet(
         )
     }
 
-    val loadKey = remember(
+    val optionsCacheKey = remember(
         hermesTarget.provider.id,
         hermesTarget.provider.baseUrl,
         hermesTarget.provider.apiKey,
-        hermesTarget.profileName,
-        conversationId,
+        hermesTarget.profileKey,
     ) {
-        "${hermesTarget.provider.id}|${hermesTarget.provider.baseUrl}|${hermesTarget.provider.apiKey}|${hermesTarget.profileName}|$conversationId"
+        hermesModelOptionsCacheKey(hermesTarget)
     }
-    val initialCachedOptions = remember(loadKey) { HermesModelFavoritesStore.getCachedOptions(loadKey) }
-    val initialCachedEffort = remember(loadKey) { HermesModelFavoritesStore.getCachedReasoningEffort(loadKey) }
+    val effortScopeKey = storedSessionId() ?: conversationId.toString()
+    val effortCacheKey = remember(optionsCacheKey, effortScopeKey) {
+        hermesReasoningEffortCacheKey(hermesTarget, effortScopeKey)
+    }
+    val initialOptionsLookup = remember(optionsCacheKey) {
+        HermesModelFavoritesStore.lookupCachedOptions(optionsCacheKey)
+    }
+    val initialEffortLookup = remember(effortCacheKey) {
+        HermesModelFavoritesStore.lookupCachedReasoningEffort(effortCacheKey)
+    }
 
     val loadState by produceState(
         HermesPickerLoadState(
-            loading = initialCachedOptions == null,
-            options = initialCachedOptions,
-            reasoningEffort = initialCachedEffort,
+            loading = initialOptionsLookup == null,
+            options = initialOptionsLookup?.value,
+            reasoningEffort = initialEffortLookup?.value,
         ),
-        loadKey,
+        optionsCacheKey,
+        effortCacheKey,
         refreshCount,
     ) {
-        value = value.copy(loading = value.options == null, error = null)
+        val forceRefresh = refreshCount > 0
+        val cachedOptions = HermesModelFavoritesStore.lookupCachedOptions(optionsCacheKey)
+        val cachedEffort = HermesModelFavoritesStore.lookupCachedReasoningEffort(effortCacheKey)
+        if (!forceRefresh && cachedOptions?.fresh == true && cachedEffort?.fresh == true) {
+            value = HermesPickerLoadState(
+                loading = false,
+                options = cachedOptions.value,
+                reasoningEffort = cachedEffort.value,
+                error = null,
+            )
+            return@produceState
+        }
+
+        val hasUsableCache = cachedOptions != null || value.options != null
+        // 已有缓存且非主动刷新时，直接展示缓存并在后台静默更新，不弹出遮罩
+        value = value.copy(
+            loading = !hasUsableCache || forceRefresh,
+            options = cachedOptions?.value ?: value.options,
+            reasoningEffort = cachedEffort?.value ?: value.reasoningEffort,
+            error = null,
+        )
         val storedId = storedSessionId()
         try {
-            val options = HermesGateway.fetchModelOptions(
-                context = context,
-                provider = hermesTarget.provider,
-                client = okHttpClient,
-                profile = hermesTarget.profileName,
-                storedSessionId = storedId,
-                explicitOnly = true,
-                includeUnconfigured = false,
-                refresh = refreshCount > 0,
-            )
-            HermesModelFavoritesStore.putCachedOptions(loadKey, options)
-            val effort = try {
-                HermesGateway.fetchReasoningEffort(
+            if (!forceRefresh && cachedOptions?.fresh == true) {
+                val effort = HermesGateway.fetchReasoningEffort(
                     context = context,
                     provider = hermesTarget.provider,
                     client = okHttpClient,
                     profile = hermesTarget.profileName,
                     storedSessionId = storedId,
-                )?.also { HermesModelFavoritesStore.putCachedReasoningEffort(loadKey, it) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                value.reasoningEffort
+                )
+                if (effort != null) {
+                    HermesModelFavoritesStore.putCachedReasoningEffort(effortCacheKey, effort)
+                }
+                value = value.copy(
+                    loading = false,
+                    reasoningEffort = effort ?: value.reasoningEffort,
+                    error = null,
+                )
+            } else {
+                val (options, effort) = HermesGateway.fetchModelOptionsAndEffort(
+                    context = context,
+                    provider = hermesTarget.provider,
+                    client = okHttpClient,
+                    profile = hermesTarget.profileName,
+                    storedSessionId = storedId,
+                    explicitOnly = true,
+                    includeUnconfigured = false,
+                    refresh = forceRefresh,
+                )
+                HermesModelFavoritesStore.putCachedOptions(optionsCacheKey, options)
+                if (effort != null) {
+                    HermesModelFavoritesStore.putCachedReasoningEffort(effortCacheKey, effort)
+                }
+                value = HermesPickerLoadState(
+                    loading = false,
+                    options = options,
+                    reasoningEffort = effort ?: value.reasoningEffort,
+                    error = null,
+                )
             }
-            value = HermesPickerLoadState(
-                loading = false,
-                options = options,
-                reasoningEffort = effort,
-                error = null,
-            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // 刷新失败一律保留旧数据且不弹遮罩
             value = value.copy(
                 loading = false,
                 error = if (value.options == null) {
@@ -1396,6 +1434,23 @@ fun HermesModelPickerSheet(
             )
         }
     }
+
+    GlobalLoadingOverlay(priority = 10)
+    LoadingOverlayEffect(
+        source = "hermes_model_options",
+        visible = loadState.loading && (loadState.options == null || refreshCount > 0),
+        message = stringResource(R.string.loading_models),
+    )
+    LoadingOverlayEffect(
+        source = "hermes_model_apply",
+        visible = applyingModel,
+        message = stringResource(R.string.loading_switching_model),
+    )
+    LoadingOverlayEffect(
+        source = "hermes_effort_apply",
+        visible = applyingEffort,
+        message = stringResource(R.string.loading_switching_reasoning),
+    )
 
     val activeProvider = localModelOverride?.first
         ?: loadState.options?.provider?.takeIf { it.isNotBlank() }
@@ -1548,6 +1603,11 @@ fun HermesModelPickerSheet(
                 val resolvedProvider = outcome.provider ?: upstreamProvider
                 val resolvedModel = outcome.model ?: modelId
                 localModelOverride = resolvedProvider to resolvedModel
+                HermesModelFavoritesStore.updateCachedSelectedModel(
+                    loadKey = optionsCacheKey,
+                    provider = resolvedProvider,
+                    model = resolvedModel,
+                )
                 settingsStore.update { latest ->
                     latest.withHermesSelection(
                         assistantId = assistant.id,
@@ -1593,7 +1653,7 @@ fun HermesModelPickerSheet(
                     globalScope = false,
                 )
                 localEffortOverride = applied
-                HermesModelFavoritesStore.putCachedReasoningEffort(loadKey, applied)
+                HermesModelFavoritesStore.putCachedReasoningEffort(effortCacheKey, applied)
                 settingsStore.update { latest ->
                     latest.withHermesSelection(
                         assistantId = assistant.id,
@@ -1619,14 +1679,6 @@ fun HermesModelPickerSheet(
             value = searchKeywords,
             onValueChange = { searchKeywords = it },
         )
-
-        if ((loadState.loading && loadState.options == null) || applyingModel) {
-            LinearWavyProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-            )
-        }
 
         loadState.error?.let { errorMessage ->
             Surface(

@@ -27,7 +27,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DrawerDefaults
@@ -93,6 +92,8 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.message.tools.ConversationDiffEntry
 import me.rerere.rikkahub.ui.components.message.tools.extractRecentConversationDiffs
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.ui.toast.ToastType
 import org.koin.compose.koinInject
@@ -187,9 +188,28 @@ internal fun RightBrowserScreen(
     }
     var selectedDiff by remember(conversation.id) { mutableStateOf<ConversationDiffEntry?>(null) }
     var selectedDeliverable by remember(conversation.id) { mutableStateOf<ConversationDeliverable?>(null) }
-    val sideQuestionsById = remember(sideQuestions) { sideQuestions.associateBy { it.conversationId } }
-    val sideQuestionsByServerId = remember(sideQuestions) { sideQuestions.associateBy { it.serverSessionId } }
+    val effectiveSideQuestions = remember(conversation.id, sideQuestions) {
+        sideQuestions.ifEmpty { sideQuestionIndex.of(conversation.id.toString()) }
+    }
+    val sideQuestionsById = remember(effectiveSideQuestions) {
+        effectiveSideQuestions.associateBy { it.conversationId }
+    }
+    val sideQuestionsByServerId = remember(effectiveSideQuestions) {
+        effectiveSideQuestions.associateBy { it.serverSessionId }
+    }
     val activeTab = state.activeTab
+
+    GlobalLoadingOverlay(priority = 1)
+    LoadingOverlayEffect(
+        source = "right_browser_side_question_create",
+        visible = sideQuestionBusy,
+        message = stringResource(R.string.loading_side_question),
+    )
+    LoadingOverlayEffect(
+        source = "right_browser_side_question_delete",
+        visible = state.deletingSideQuestionId != null,
+        message = stringResource(R.string.loading_deleting),
+    )
 
     fun deleteSideQuestion(entry: HermesSideQuestion) {
         var started = false
@@ -306,8 +326,8 @@ internal fun RightBrowserScreen(
                         RightBrowserStartPage(
                             changesCount = recentDiffs.size,
                             deliverablesCount = deliverables.size,
-                            btwCount = sideQuestions.size,
-                            sideQuestions = sideQuestions,
+                            btwCount = effectiveSideQuestions.size,
+                            sideQuestions = effectiveSideQuestions,
                             onOpenDestination = { destination ->
                                 onStateChange { it.openNewTab(destination) }
                             },
@@ -345,7 +365,7 @@ internal fun RightBrowserScreen(
                         RightBrowserBtwSection(
                             isHermes = isHermes,
                             isSideQuestion = isSideQuestion,
-                            sideQuestions = sideQuestions,
+                            sideQuestions = effectiveSideQuestions,
                             error = sideQuestionError,
                             onOpen = onOpenSideQuestion,
                             onRename = onRenameSideQuestion,
@@ -685,20 +705,13 @@ private fun RightBrowserContentHeader(
                         enabled = addAction.enabled,
                         modifier = Modifier.size(48.dp),
                     ) {
-                        if (addAction.busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                            )
-                        } else {
-                            val tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = tooltipText,
-                                modifier = Modifier.size(20.dp),
-                                tint = if (addAction.enabled) tint else tint.copy(alpha = 0.38f),
-                            )
-                        }
+                        val tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        Icon(
+                            imageVector = HugeIcons.Add01,
+                            contentDescription = tooltipText,
+                            modifier = Modifier.size(20.dp),
+                            tint = if (addAction.enabled) tint else tint.copy(alpha = 0.38f),
+                        )
                     }
                 }
             }

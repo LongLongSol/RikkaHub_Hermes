@@ -2142,4 +2142,13 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_page_drawer_flag_sync_failed">无法更新会话状态，请重试。</string>
   <string name="chat_page_drawer_flag_sync_failed_detail">无法更新会话状态：%1$s</string>
   <string name="chat_page_drawer_flag_sync_unavailable">Hermes 服务端当前不可用。</string>
+  <string name="loading_searching">正在搜索…</string>
+  <string name="loading_models">正在加载模型列表…</string>
+  <string name="loading_switching_model">正在切换模型…</string>
+  <string name="loading_switching_reasoning">正在切换推理强度…</string>
+  <string name="loading_side_question">正在创建侧问…</string>
+  <string name="loading_deleting">正在删除…</string>
+  <string name="loading_projects">正在加载项目…</string>
+  <string name="loading_archived_chats">正在加载已归档对话…</string>
+  <string name="loading_skill">正在加载技能…</string>
 </resources>

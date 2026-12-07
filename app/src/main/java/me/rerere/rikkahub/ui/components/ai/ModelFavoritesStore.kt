@@ -20,6 +20,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesModelOptionProvider
 import me.rerere.ai.provider.providers.hermes.HermesModelOptionsResult
@@ -33,9 +34,16 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TAG = "ModelFavoritesStore"
 
 internal const val HERMES_FAVORITES_CONFIG_KEY = "models.favorites"
+internal const val HERMES_MODEL_CACHE_TTL_MS = 5 * 60_000L
 
 internal fun hermesFavoritesProfileKey(target: HermesTarget): String =
     "${target.provider.id}|${target.profileKey}"
+
+internal fun hermesModelOptionsCacheKey(target: HermesTarget): String =
+    "${target.provider.id}|${target.provider.baseUrl.trimEnd('/')}|${target.provider.apiKey.hashCode()}|${target.profileKey}"
+
+internal fun hermesReasoningEffortCacheKey(target: HermesTarget, scopeKey: String): String =
+    "${hermesModelOptionsCacheKey(target)}|$scopeKey"
 
 internal fun hermesModelFavoriteKey(providerSlug: String, modelId: String): String =
     "${providerSlug.trim()}/${modelId.trim()}"
@@ -84,20 +92,86 @@ private sealed interface GatewayFavoritesReadResult {
 }
 
 internal object HermesModelFavoritesStore {
+    internal data class CacheLookup<T>(
+        val value: T,
+        val fresh: Boolean,
+    )
+
+    private data class CachedEntry<T>(
+        val value: T,
+        val fetchedAtMs: Long,
+        val credentialVersion: Long,
+    )
+
     private val syncedProfiles: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-    private val optionsCache = ConcurrentHashMap<String, HermesModelOptionsResult>()
-    private val reasoningEffortCache = ConcurrentHashMap<String, String>()
+    private val optionsCache = ConcurrentHashMap<String, CachedEntry<HermesModelOptionsResult>>()
+    private val reasoningEffortCache = ConcurrentHashMap<String, CachedEntry<String>>()
 
-    fun getCachedOptions(loadKey: String): HermesModelOptionsResult? = optionsCache[loadKey]
-
-    fun putCachedOptions(loadKey: String, options: HermesModelOptionsResult) {
-        optionsCache[loadKey] = options
+    fun lookupCachedOptions(
+        key: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CacheLookup<HermesModelOptionsResult>? {
+        val entry = optionsCache[key] ?: return null
+        val fresh = entry.credentialVersion == HermesCredentialStore.version.value &&
+            (nowMs - entry.fetchedAtMs) in 0 until HERMES_MODEL_CACHE_TTL_MS
+        return CacheLookup(value = entry.value, fresh = fresh)
     }
 
-    fun getCachedReasoningEffort(loadKey: String): String? = reasoningEffortCache[loadKey]
+    fun getCachedOptions(loadKey: String): HermesModelOptionsResult? = optionsCache[loadKey]?.value
 
-    fun putCachedReasoningEffort(loadKey: String, effort: String) {
-        reasoningEffortCache[loadKey] = effort
+    fun putCachedOptions(
+        loadKey: String,
+        options: HermesModelOptionsResult,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        optionsCache[loadKey] = CachedEntry(
+            value = options,
+            fetchedAtMs = nowMs,
+            credentialVersion = HermesCredentialStore.version.value,
+        )
+    }
+
+    fun updateCachedSelectedModel(
+        loadKey: String,
+        provider: String,
+        model: String,
+    ) {
+        val existing = optionsCache[loadKey] ?: return
+        optionsCache[loadKey] = existing.copy(
+            value = existing.value.copy(
+                provider = provider,
+                model = model,
+            ),
+        )
+    }
+
+    fun lookupCachedReasoningEffort(
+        key: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CacheLookup<String>? {
+        val entry = reasoningEffortCache[key] ?: return null
+        val fresh = entry.credentialVersion == HermesCredentialStore.version.value &&
+            (nowMs - entry.fetchedAtMs) in 0 until HERMES_MODEL_CACHE_TTL_MS
+        return CacheLookup(value = entry.value, fresh = fresh)
+    }
+
+    fun getCachedReasoningEffort(loadKey: String): String? = reasoningEffortCache[loadKey]?.value
+
+    fun putCachedReasoningEffort(
+        loadKey: String,
+        effort: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        reasoningEffortCache[loadKey] = CachedEntry(
+            value = effort,
+            fetchedAtMs = nowMs,
+            credentialVersion = HermesCredentialStore.version.value,
+        )
+    }
+
+    fun invalidateModelCache() {
+        optionsCache.clear()
+        reasoningEffortCache.clear()
     }
 
     /**

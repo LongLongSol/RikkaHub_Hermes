@@ -90,6 +90,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.components.ui.LoadingCoordinator
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -116,6 +117,10 @@ private const val BOT_CHAT_VIEW_CHECK_GRACE_MS = 80L
 private const val INLINE_SEARCH_DEBOUNCE_MS = 200L
 private const val PINNED_SESSIONS_PREFS = "hermes_pinned_sessions"
 private const val LEGACY_PINNED_SESSIONS_KEY = "session_ids"
+private const val HERMES_SESSION_LIST_CACHE_TTL_MS = 60_000L
+private const val HERMES_SESSION_FLAGS_CACHE_TTL_MS = 60_000L
+private const val HERMES_ARCHIVED_CACHE_TTL_MS = 60_000L
+private const val BOT_CHAT_VERIFY_TTL_MS = 5 * 60_000L
 
 data class HermesSessionFlagsUiState(
     val providerId: Uuid? = null,
@@ -246,6 +251,13 @@ class ChatDrawerVM(
     private val _hermesArchivedState = MutableStateFlow(HermesArchivedSessionsUiState())
     val hermesArchivedState: StateFlow<HermesArchivedSessionsUiState> = _hermesArchivedState.asStateFlow()
     private var archivedSessionsLoadJob: Job? = null
+
+    // 进程内缓存时间戳：打开抽屉/切换助手优先使用本地缓存，TTL 内不重复请求，过期时后台静默刷新
+    private val sessionListSyncedAt = ConcurrentHashMap<String, Long>()
+    private val sessionFlagsSyncedAt = ConcurrentHashMap<String, Long>()
+    private val archivedSessionsSyncedAt = ConcurrentHashMap<String, Long>()
+    private val botChatVerifiedAt = ConcurrentHashMap<String, Long>()
+    private val _hasCachedSessions = MutableStateFlow(false)
 
     private val pinnedRefresh = MutableStateFlow(0)
     val hermesPinnedIds: StateFlow<Set<String>> = _hermesFlagsState
@@ -464,17 +476,33 @@ class ChatDrawerVM(
             }
             .cachedIn(viewModelScope)
 
-    val hermesSyncing: StateFlow<Boolean> = hermesSessionHub.syncing
-    val hermesSyncError: StateFlow<String?> = hermesSessionHub.syncError
+    // 抽屉内不再绘制重复的局部同步转圈，统一由 LoadingCoordinator 在冷加载/强刷时展示单一遮罩
+    val hermesSyncing: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
+
+    // 已有本地缓存时，后台静默刷新失败不打断列表展示；仅冷启动无缓存失败时暴露错误与重试入口
+    val hermesSyncError: StateFlow<String?> = combine(
+        hermesSessionHub.syncError,
+        _hasCachedSessions,
+    ) { error, hasCache ->
+        if (hasCache) null else error
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val scrollIndex: Int get() = savedStateHandle["scrollIndex"] ?: 0
     val scrollOffset: Int get() = savedStateHandle["scrollOffset"] ?: 0
 
     init {
         viewModelScope.launch {
-            hermesSessionHub.syncProfilesAndSessions()
+            val assistantId = assistantIdFlow.first()
+            val settings = settingsStore.awaitLoaded()
+            val assistant = settings.getAssistantById(assistantId)
+            val target = assistant?.let { settings.resolveHermesTarget(it) }
+            if (target != null && hermesSessionHub.hasCredentials(target.provider)) {
+                syncHermesSessionsWithCache(assistantId, includeProfiles = true, force = false)
+            } else {
+                hermesSessionHub.syncProfilesAndSessions()
+            }
         }
-        // 助手切换时同步目标项目（Hermes 助手以服务端项目为准，不回填本地 Room 文件夹）并拉取 Hermes 会话
+        // 助手切换时同步目标项目（Hermes 助手以服务端项目为准，不回填本地 Room 文件夹）并按缓存策略拉取 Hermes 会话
         viewModelScope.launch {
             assistantIdFlow.collect { assistantId ->
                 val settings = settingsStore.awaitLoaded()
@@ -484,17 +512,17 @@ class ChatDrawerVM(
                 } else {
                     hermesSessionHub.resolveTargetProjectFolder(assistantId)?.id
                 }
-                hermesSessionHub.syncSessionsForAssistant(assistantId)
+                syncHermesSessionsWithCache(assistantId, includeProfiles = false, force = false)
             }
         }
         // 启动及切换助手时拉取 Hermes 项目分组（受 60 秒缓存窗口保护，先展示缓存再按需刷新）及会话级标记
         viewModelScope.launch {
             assistantIdFlow.collectLatest { assistantId ->
-                launch { syncHermesSessionFlags(assistantId) }
+                launch { syncHermesSessionFlags(assistantId, force = false) }
                 syncHermesProjectsForAssistant(assistantId, force = false)
             }
         }
-        // 凭据更新（登录/切换账号）后清空项目内存缓存并重新同步
+        // 凭据更新（登录/切换账号）后清空内存缓存并重新同步
         viewModelScope.launch {
             var initialized = false
             HermesCredentialStore.version.collect {
@@ -503,8 +531,12 @@ class ChatDrawerVM(
                     return@collect
                 }
                 hermesProjectsStore.invalidateMemoryCache()
+                sessionListSyncedAt.clear()
+                sessionFlagsSyncedAt.clear()
+                archivedSessionsSyncedAt.clear()
+                botChatVerifiedAt.clear()
                 val assistantId = assistantIdFlow.first()
-                launch { syncHermesSessionFlags(assistantId) }
+                launch { syncHermesSessionFlags(assistantId, force = true) }
                 syncHermesProjectsForAssistant(assistantId, force = true)
             }
         }
@@ -519,23 +551,74 @@ class ChatDrawerVM(
         }
     }
 
+    private fun isWithinTtl(timestampMs: Long?, ttlMs: Long): Boolean {
+        if (timestampMs == null || timestampMs <= 0L) return false
+        val age = System.currentTimeMillis() - timestampMs
+        return age in 0 until ttlMs
+    }
+
+    private suspend fun hasLocalConversationsCache(assistantId: Uuid): Boolean = runCatching {
+        conversationRepo.getRecentConversations(assistantId, limit = 1).isNotEmpty()
+    }.getOrDefault(false)
+
+    private suspend fun syncHermesSessionsWithCache(
+        assistantId: Uuid,
+        includeProfiles: Boolean,
+        force: Boolean,
+    ) {
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getAssistantById(assistantId) ?: return
+        val target = settings.resolveHermesTarget(assistant) ?: return
+        if (!hermesSessionHub.hasCredentials(target.provider)) return
+
+        val cacheKey = "$assistantId|${target.provider.id}|${target.profileKey}"
+        val hasLocalCache = hasLocalConversationsCache(assistantId) || sessionListSyncedAt.containsKey(cacheKey)
+        _hasCachedSessions.value = hasLocalCache
+        if (!force && !includeProfiles && isWithinTtl(sessionListSyncedAt[cacheKey], HERMES_SESSION_LIST_CACHE_TTL_MS)) {
+            return
+        }
+
+        val showOverlay = !hasLocalCache || force
+        if (showOverlay) {
+            LoadingCoordinator.show(
+                source = "drawer_sessions_sync",
+                message = context.getString(R.string.chat_page_conversations_loading),
+            )
+        }
+        try {
+            if (includeProfiles) {
+                hermesSessionHub.syncProfilesAndSessions(assistantId)
+            } else {
+                hermesSessionHub.syncSessionsForAssistant(assistantId)
+            }
+            if (hermesSessionHub.syncError.value == null) {
+                sessionListSyncedAt[cacheKey] = System.currentTimeMillis()
+                _hasCachedSessions.value = true
+            }
+        } finally {
+            if (showOverlay) {
+                LoadingCoordinator.hide("drawer_sessions_sync")
+            }
+        }
+    }
+
     fun refreshHermes(includeProfiles: Boolean = false) {
         viewModelScope.launch {
             val assistantId = assistantIdFlow.first()
             launch {
-                syncHermesSessionFlags(assistantId)
+                syncHermesSessionFlags(assistantId, force = includeProfiles)
             }
             launch {
                 syncHermesProjectsForAssistant(assistantId, force = includeProfiles)
             }
             if (_hermesArchivedState.value.loaded && !_hermesArchivedState.value.unsupported) {
-                loadArchivedHermesSessions(force = true)
+                loadArchivedHermesSessions(force = includeProfiles)
             }
-            if (includeProfiles) {
-                hermesSessionHub.syncProfilesAndSessions()
-            } else {
-                hermesSessionHub.syncSessionsForAssistant(assistantId)
-            }
+            syncHermesSessionsWithCache(
+                assistantId = assistantId,
+                includeProfiles = includeProfiles,
+                force = includeProfiles,
+            )
         }
     }
 
@@ -606,40 +689,87 @@ class ChatDrawerVM(
     }
 
     fun loadHermesProjectSessions(projectId: String, force: Boolean = false) {
+        loadHermesProjectSessionsInternal(projectId = projectId, force = force, silentRefresh = false)
+    }
+
+    private fun loadHermesProjectSessionsInternal(
+        projectId: String,
+        force: Boolean,
+        silentRefresh: Boolean,
+    ) {
         if (projectSessionsLoadJobs[projectId]?.isActive == true && !force) return
         if (!force && projectId in _projectSessions.value) return
         val state = _hermesProjectsState.value
         val project = state.projects.firstOrNull { it.id == projectId } ?: return
         projectSessionsLoadJobs[projectId]?.cancel()
         val previous = _projectSessions.value[projectId]
+        val initialSessions = previous?.sessions ?: project.previewSessions
+        val hasInitialData = initialSessions.isNotEmpty()
+        // 已有缓存或预览时先立即渲染且不展示重复转圈；无数据时由 LoadingCoordinator 统一展示遮罩
         _projectSessions.update {
             it + (projectId to HermesProjectSessionsUiState(
-                sessions = previous?.sessions ?: project.previewSessions,
-                loading = true,
+                sessions = initialSessions,
+                loading = false,
             ))
         }
         projectSessionsLoadJobs[projectId] = viewModelScope.launch {
             val target = currentProjectTarget() ?: run {
                 _projectSessions.update {
                     it + (projectId to HermesProjectSessionsUiState(
-                        sessions = previous?.sessions ?: project.previewSessions,
-                        errorMessage = context.getString(R.string.chat_page_hermes_project_sessions_retry),
+                        sessions = initialSessions,
+                        loading = false,
+                        errorMessage = if (hasInitialData) {
+                            null
+                        } else {
+                            context.getString(R.string.chat_page_hermes_project_sessions_retry)
+                        },
                     ))
                 }
                 return@launch
             }
-            val result = hermesProjectsStore.loadProjectSessions(
+            val memoryCached = hermesProjectsStore.getCachedProjectSessions(
                 provider = target.provider,
                 projectId = projectId,
                 profileName = target.profileName,
-                fallbackPreview = project.previewSessions,
-                force = force,
             )
-            _projectSessions.update {
-                it + (projectId to HermesProjectSessionsUiState(
-                    sessions = result.sessions,
-                    errorMessage = result.errorMessage,
-                ))
+            val fallbackSessions = memoryCached ?: initialSessions
+            val hasAnyCache = fallbackSessions.isNotEmpty()
+            if (memoryCached != null && memoryCached != initialSessions) {
+                _projectSessions.update {
+                    it + (projectId to HermesProjectSessionsUiState(
+                        sessions = memoryCached,
+                        loading = false,
+                    ))
+                }
+            }
+            val showOverlay = (!hasAnyCache || force) && !silentRefresh
+            if (showOverlay) {
+                LoadingCoordinator.show(
+                    source = "drawer_project_sessions:$projectId",
+                    message = context.getString(R.string.loading_projects),
+                )
+            }
+            try {
+                val result = hermesProjectsStore.loadProjectSessions(
+                    provider = target.provider,
+                    projectId = projectId,
+                    profileName = target.profileName,
+                    fallbackPreview = fallbackSessions,
+                    force = force,
+                )
+                val resolvedSessions = if (result.sessions.isNotEmpty()) result.sessions else fallbackSessions
+                _projectSessions.update {
+                    it + (projectId to HermesProjectSessionsUiState(
+                        sessions = resolvedSessions,
+                        loading = false,
+                        // 刷新失败时若已有旧数据则静默保留，不打断展示
+                        errorMessage = if (resolvedSessions.isNotEmpty()) null else result.errorMessage,
+                    ))
+                }
+            } finally {
+                if (showOverlay) {
+                    LoadingCoordinator.hide("drawer_project_sessions:$projectId")
+                }
             }
         }
     }
@@ -670,7 +800,7 @@ class ChatDrawerVM(
             .apply()
     }
 
-    private suspend fun syncHermesSessionFlags(assistantId: Uuid) {
+    private suspend fun syncHermesSessionFlags(assistantId: Uuid, force: Boolean = false) {
         flagSyncMutex.withLock {
             val settings = settingsStore.awaitLoaded()
             if (settings.getCurrentAssistant().id != assistantId) return
@@ -685,6 +815,12 @@ class ChatDrawerVM(
 
             val previous = _hermesFlagsState.value
             val targetChanged = previous.providerId != target.provider.id || previous.profileKey != target.profileKey
+            val flagsCacheKey = "${target.provider.id}|${target.profileKey}"
+            if (!force && !targetChanged && previous.syncedFromServer &&
+                isWithinTtl(sessionFlagsSyncedAt[flagsCacheKey], HERMES_SESSION_FLAGS_CACHE_TTL_MS)
+            ) {
+                return
+            }
             if (targetChanged) {
                 archivedSessionsLoadJob?.cancel()
                 _hermesArchivedState.value = HermesArchivedSessionsUiState()
@@ -721,6 +857,7 @@ class ChatDrawerVM(
             val serverUnreadIds = serverSummaries.filter { it.unread }.mapTo(HashSet()) { it.id }
             // 联网成功以服务端为准整份覆盖置顶状态与离线缓存，避免两边各存一套
             writeOfflinePinCache(target.provider.id, target.profileKey, serverPinnedIds)
+            sessionFlagsSyncedAt[flagsCacheKey] = System.currentTimeMillis()
             _hermesFlagsState.value = HermesSessionFlagsUiState(
                 providerId = target.provider.id,
                 profileKey = target.profileKey,
@@ -735,26 +872,38 @@ class ChatDrawerVM(
 
     fun loadArchivedHermesSessions(force: Boolean = false) {
         val current = _hermesArchivedState.value
-        if (current.loading && !force) return
-        if (current.loaded && !force) return
+        if (archivedSessionsLoadJob?.isActive == true && !force) return
         archivedSessionsLoadJob?.cancel()
         archivedSessionsLoadJob = viewModelScope.launch {
             val settings = settingsStore.awaitLoaded()
             val assistant = settings.getCurrentAssistant()
             val target = settings.resolveHermesTarget(assistant)
             if (target == null || !hermesSessionHub.hasCredentials(target.provider)) {
-                _hermesArchivedState.value = HermesArchivedSessionsUiState(
-                    loaded = false,
-                    errorMessage = context.getString(R.string.chat_page_drawer_flag_sync_unavailable),
-                )
+                if (!current.loaded) {
+                    _hermesArchivedState.value = HermesArchivedSessionsUiState(
+                        loaded = false,
+                        errorMessage = context.getString(R.string.chat_page_drawer_flag_sync_unavailable),
+                    )
+                }
                 return@launch
             }
-            _hermesArchivedState.value = current.copy(loading = true, errorMessage = null)
+            val cacheKey = "${target.provider.id}|${target.profileKey}"
+            if (!force && current.loaded && isWithinTtl(archivedSessionsSyncedAt[cacheKey], HERMES_ARCHIVED_CACHE_TTL_MS)) {
+                return@launch
+            }
+            val showOverlay = !current.loaded || force
+            if (showOverlay) {
+                LoadingCoordinator.show(
+                    source = "drawer_archived_sessions",
+                    message = context.getString(R.string.loading_archived_chats),
+                )
+            }
             try {
                 val archived = HermesSessions(context, target.provider, httpClient).use { sessions ->
                     sessions.listArchived(profile = target.profileName)
                 }
                 if (settingsStore.awaitLoaded().getCurrentAssistant().id != assistant.id) return@launch
+                archivedSessionsSyncedAt[cacheKey] = System.currentTimeMillis()
                 _hermesArchivedState.value = HermesArchivedSessionsUiState(
                     sessions = archived,
                     loading = false,
@@ -765,6 +914,7 @@ class ChatDrawerVM(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: HermesRestUnsupportedException) {
+                archivedSessionsSyncedAt[cacheKey] = System.currentTimeMillis()
                 _hermesArchivedState.value = HermesArchivedSessionsUiState(
                     sessions = emptyList(),
                     loading = false,
@@ -774,10 +924,15 @@ class ChatDrawerVM(
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Could not load archived Hermes sessions", e)
+                // 已有缓存时后台刷新失败静默保留旧数据、不弹错误也不清空
                 _hermesArchivedState.value = _hermesArchivedState.value.copy(
                     loading = false,
-                    errorMessage = formatFlagSyncError(e),
+                    errorMessage = if (current.loaded) null else formatFlagSyncError(e),
                 )
+            } finally {
+                if (showOverlay) {
+                    LoadingCoordinator.hide("drawer_archived_sessions")
+                }
             }
         }
     }
@@ -1199,7 +1354,7 @@ class ChatDrawerVM(
             _selectedFolderId.value = null
         }
 
-        // 先读取本地缓存（内存/DataStore），保证网关不可达或慢响应时也能先渲染
+        // 先读取本地缓存（内存/DataStore），保证网关不可达或慢响应时也能先渲染，且不触发遮罩或重复转圈
         val cached = hermesProjectsStore.loadCachedTree(target.provider, target.profileName)
         if (cached != null) {
             val ageMs = System.currentTimeMillis() - cached.fetchedAtEpochMillis
@@ -1211,17 +1366,17 @@ class ChatDrawerVM(
                 scopedSessionIds = cached.scopedSessionIds,
                 providerId = target.provider.id,
                 profileKey = target.profileKey,
-                loading = force || cacheExpired,
-                isStale = cacheExpired || (!targetChanged && previous.isStale),
+                loading = false,
+                isStale = cacheExpired && !targetChanged && previous.isStale,
                 unsupported = false,
                 hasLoaded = true,
-                errorMessage = if (!targetChanged) previous.errorMessage else null,
+                errorMessage = null,
             )
         } else {
             _hermesProjectsState.value = HermesProjectsUiState(
                 providerId = target.provider.id,
                 profileKey = target.profileKey,
-                loading = true,
+                loading = false,
                 isStale = false,
                 unsupported = false,
                 hasLoaded = false,
@@ -1229,11 +1384,24 @@ class ChatDrawerVM(
             )
         }
 
-        val result = hermesProjectsStore.fetchOrRefreshTree(
-            provider = target.provider,
-            profileName = target.profileName,
-            force = force,
-        )
+        val showOverlay = cached == null || force
+        if (showOverlay) {
+            LoadingCoordinator.show(
+                source = "drawer_projects_sync",
+                message = context.getString(R.string.loading_projects),
+            )
+        }
+        val result = try {
+            hermesProjectsStore.fetchOrRefreshTree(
+                provider = target.provider,
+                profileName = target.profileName,
+                force = force,
+            )
+        } finally {
+            if (showOverlay) {
+                LoadingCoordinator.hide("drawer_projects_sync")
+            }
+        }
         if (settingsStore.awaitLoaded().getCurrentAssistant().id != assistantId) return
         if (result.unsupported) {
             _hermesProjectsState.value = HermesProjectsUiState(
@@ -1250,7 +1418,8 @@ class ChatDrawerVM(
         }
         val tree = result.tree
         if (tree != null) {
-            // 服务端数据或降级缓存整份覆盖客户端状态，不做本地合并
+            // 服务端数据或降级缓存整份覆盖客户端状态；刷新失败且有旧缓存时保留旧数据、不打断展示
+            val silentFallback = result.isStale && cached != null
             _hermesProjectsState.value = HermesProjectsUiState(
                 projects = tree.projects,
                 archivedProjects = tree.archivedProjects,
@@ -1259,17 +1428,17 @@ class ChatDrawerVM(
                 providerId = target.provider.id,
                 profileKey = target.profileKey,
                 loading = false,
-                isStale = result.isStale,
+                isStale = if (silentFallback) false else result.isStale,
                 unsupported = false,
                 hasLoaded = true,
-                errorMessage = result.errorMessage,
+                errorMessage = if (silentFallback) null else result.errorMessage,
             )
             retainProjectSessions(tree.projects)
             if (!result.fromCache) {
                 val loadedIds = projectSessionsLoadJobs.keys.toList()
                 loadedIds.forEach { projectId ->
                     if (_projectExpansion.value[projectId] ?: (projectId == tree.activeId)) {
-                        loadHermesProjectSessions(projectId, force = true)
+                        loadHermesProjectSessionsInternal(projectId, force = true, silentRefresh = true)
                     } else {
                         projectSessionsLoadJobs.remove(projectId)?.cancel()
                         _projectSessions.update { it - projectId }
@@ -1352,11 +1521,19 @@ class ChatDrawerVM(
                     candidate = rechecked,
                 )
             }
-            resolveAndPersistRemoteBotChat(
-                assistantId = latestAssistant.id,
-                target = latestTarget,
-                cacheKey = latestCacheKey,
+            LoadingCoordinator.show(
+                source = "bot_chat_open",
+                message = context.getString(R.string.chat_page_drawer_hermes_loading),
             )
+            try {
+                resolveAndPersistRemoteBotChat(
+                    assistantId = latestAssistant.id,
+                    target = latestTarget,
+                    cacheKey = latestCacheKey,
+                )
+            } finally {
+                LoadingCoordinator.hide("bot_chat_open")
+            }
         }
     }
 
@@ -1553,8 +1730,16 @@ class ChatDrawerVM(
             return
         }
 
-        when (val check = checkCachedServerSession(latestTarget, candidate.serverSessionId)) {
+        val check = if (candidate.fromSettingsCache &&
+            isWithinTtl(botChatVerifiedAt[expectedCacheKey], BOT_CHAT_VERIFY_TTL_MS)
+        ) {
+            CachedBotChatCheck.Valid
+        } else {
+            checkCachedServerSession(latestTarget, candidate.serverSessionId)
+        }
+        when (check) {
             is CachedBotChatCheck.Invalid -> {
+                botChatVerifiedAt.remove(expectedCacheKey)
                 recoverBotChatInBackground(
                     generation = generation,
                     assistantId = assistantId,
@@ -1567,6 +1752,7 @@ class ChatDrawerVM(
             }
 
             CachedBotChatCheck.Valid -> {
+                botChatVerifiedAt[expectedCacheKey] = System.currentTimeMillis()
                 if (!candidate.fromSettingsCache) {
                     settingsStore.updateHermesBotChatSession(expectedCacheKey, candidate.serverSessionId)
                 }

@@ -14,7 +14,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -60,14 +59,19 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.hermesModelKey
 import me.rerere.rikkahub.data.model.isHermesAssistant
 import me.rerere.rikkahub.data.model.providersForAssistant
+import me.rerere.rikkahub.ui.components.ai.HermesModelFavoritesStore
 import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ModelListState
 import me.rerere.rikkahub.ui.components.ai.ReasoningButton
+import me.rerere.rikkahub.ui.components.ai.hermesModelOptionsCacheKey
+import me.rerere.rikkahub.ui.components.ai.hermesReasoningEffortCacheKey
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
+import me.rerere.rikkahub.ui.components.ui.GlobalLoadingOverlay
+import me.rerere.rikkahub.ui.components.ui.LoadingOverlayEffect
 import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
@@ -367,52 +371,96 @@ private fun HermesModelSettingsPage(
     val hermesTarget = remember(settings, assistant) { settings.resolveHermesTarget(assistant) }
     var refreshCount by remember { mutableIntStateOf(0) }
 
+    val optionsCacheKey = remember(hermesTarget) {
+        hermesTarget?.let(::hermesModelOptionsCacheKey)
+    }
+    val effortCacheKey = remember(hermesTarget) {
+        hermesTarget?.let { hermesReasoningEffortCacheKey(it, "profile") }
+    }
+    val initialOptions = remember(optionsCacheKey) {
+        optionsCacheKey?.let { HermesModelFavoritesStore.lookupCachedOptions(it) }
+    }
+    val initialEffort = remember(effortCacheKey) {
+        effortCacheKey?.let { HermesModelFavoritesStore.lookupCachedReasoningEffort(it) }
+    }
+
     val overview by produceState(
-        HermesModelOverviewState(loading = hermesTarget != null),
+        HermesModelOverviewState(
+            loading = hermesTarget != null && initialOptions == null,
+            options = initialOptions?.value,
+            reasoningEffort = initialEffort?.value,
+        ),
         hermesTarget,
+        optionsCacheKey,
+        effortCacheKey,
         refreshCount,
     ) {
         val target = hermesTarget ?: run {
             value = HermesModelOverviewState(loading = false)
             return@produceState
         }
-        value = value.copy(loading = true, error = null)
+        val optKey = optionsCacheKey ?: return@produceState
+        val effKey = effortCacheKey ?: return@produceState
+        val forceRefresh = refreshCount > 0
+        val cachedOptions = HermesModelFavoritesStore.lookupCachedOptions(optKey)
+        val cachedEffort = HermesModelFavoritesStore.lookupCachedReasoningEffort(effKey)
+        if (!forceRefresh && cachedOptions?.fresh == true && cachedEffort?.fresh == true) {
+            value = HermesModelOverviewState(
+                loading = false,
+                options = cachedOptions.value,
+                reasoningEffort = cachedEffort.value,
+                error = null,
+            )
+            return@produceState
+        }
+
+        val hasUsableCache = cachedOptions != null || value.options != null
+        value = value.copy(
+            loading = !hasUsableCache || forceRefresh,
+            options = cachedOptions?.value ?: value.options,
+            reasoningEffort = cachedEffort?.value ?: value.reasoningEffort,
+            error = null,
+        )
         try {
-            val options = HermesGateway.fetchModelOptions(
+            val (options, effort) = HermesGateway.fetchModelOptionsAndEffort(
                 context = context,
                 provider = target.provider,
                 client = okHttpClient,
                 profile = target.profileName,
                 explicitOnly = true,
                 includeUnconfigured = false,
-                refresh = refreshCount > 0,
+                refresh = forceRefresh,
             )
-            val effort = try {
-                HermesGateway.fetchReasoningEffort(
-                    context = context,
-                    provider = target.provider,
-                    client = okHttpClient,
-                    profile = target.profileName,
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
+            HermesModelFavoritesStore.putCachedOptions(optKey, options)
+            if (effort != null) {
+                HermesModelFavoritesStore.putCachedReasoningEffort(effKey, effort)
             }
             value = HermesModelOverviewState(
                 loading = false,
                 options = options,
-                reasoningEffort = effort,
+                reasoningEffort = effort ?: value.reasoningEffort,
+                error = null,
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             value = value.copy(
                 loading = false,
-                error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName,
+                error = if (value.options == null) {
+                    e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                } else {
+                    null
+                },
             )
         }
     }
+
+    GlobalLoadingOverlay(priority = 5)
+    LoadingOverlayEffect(
+        source = "setting_hermes_models",
+        visible = overview.loading && (overview.options == null || refreshCount > 0),
+        message = stringResource(R.string.loading_models),
+    )
 
     val containerColor = MaterialTheme.colorScheme.primaryContainer
     val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -440,12 +488,6 @@ private fun HermesModelSettingsPage(
                 }
             }
             return@LazyColumn
-        }
-
-        if (overview.loading) {
-            item {
-                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
         }
 
         overview.error?.let { errorMessage ->
