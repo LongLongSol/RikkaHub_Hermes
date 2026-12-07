@@ -3,9 +3,10 @@ package me.rerere.rikkahub.ui.pages.chat
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Forward02
+import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
-import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.Delete01
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.LocalIndication
@@ -28,6 +29,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.surfaceColorAtElevation
@@ -85,7 +87,8 @@ fun ColumnScope.ConversationList(
     header: (@Composable () -> Unit)? = null,
     onClick: (Conversation) -> Unit = {},
     onDelete: (Conversation) -> Unit = {},
-    onRegenerateTitle: (Conversation) -> Unit = {},
+    onEditTitle: (Conversation) -> Unit = {},
+    onExport: (Conversation) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {}
@@ -171,7 +174,8 @@ fun ColumnScope.ConversationList(
                         loading = item.conversation.id in conversationJobs,
                         onClick = onClick,
                         onDelete = onDelete,
-                        onRegenerateTitle = onRegenerateTitle,
+                        onEditTitle = onEditTitle,
+                        onExport = onExport,
                         onPin = onPin,
                         onMoveToAssistant = onMoveToAssistant,
                         onMoveToFolder = onMoveToFolder,
@@ -242,7 +246,8 @@ private fun ConversationItem(
     loading: Boolean,
     modifier: Modifier = Modifier,
     onDelete: (Conversation) -> Unit = {},
-    onRegenerateTitle: (Conversation) -> Unit = {},
+    onEditTitle: (Conversation) -> Unit = {},
+    onExport: (Conversation) -> Unit = {},
     onPin: (Conversation) -> Unit = {},
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {},
@@ -330,14 +335,14 @@ private fun ConversationItem(
 
                 DropdownMenuItem(
                     text = {
-                        Text(stringResource(id = R.string.chat_page_regenerate_title))
+                        Text(stringResource(id = R.string.chat_page_edit_title))
                     },
                     onClick = {
-                        onRegenerateTitle(conversation)
+                        onEditTitle(conversation)
                         showDropdownMenu = false
                     },
                     leadingIcon = {
-                        Icon(HugeIcons.Refresh01, null)
+                        Icon(HugeIcons.PencilEdit01, null)
                     }
                 )
 
@@ -369,6 +374,20 @@ private fun ConversationItem(
 
                 DropdownMenuItem(
                     text = {
+                        Text(stringResource(id = R.string.export_title))
+                    },
+                    onClick = {
+                        onExport(conversation)
+                        showDropdownMenu = false
+                    },
+                    leadingIcon = {
+                        Icon(HugeIcons.Share04, null)
+                    }
+                )
+
+                val errorColor = MaterialTheme.colorScheme.error
+                DropdownMenuItem(
+                    text = {
                         Text(stringResource(id = R.string.chat_page_delete))
                     },
                     onClick = {
@@ -377,7 +396,11 @@ private fun ConversationItem(
                     },
                     leadingIcon = {
                         Icon(HugeIcons.Delete01, null)
-                    }
+                    },
+                    colors = MenuDefaults.itemColors(
+                        textColor = errorColor,
+                        leadingIconColor = errorColor,
+                    ),
                 )
             }
         }

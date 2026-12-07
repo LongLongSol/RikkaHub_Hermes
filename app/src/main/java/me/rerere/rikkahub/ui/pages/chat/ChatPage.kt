@@ -95,8 +95,6 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MoreVertical
-import me.rerere.hugeicons.stroke.PencilEdit01
-import me.rerere.hugeicons.stroke.Share04
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.ChatScrollMode
@@ -115,6 +113,7 @@ import me.rerere.rikkahub.data.model.chatProvidersForAssistant
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.isHermesAssistant
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
@@ -150,9 +149,15 @@ private const val STATUS_BAR_ENTER_DURATION_MS = 240
 private const val STATUS_BAR_ENTER_STAGGER_MS = 80
 private const val STATUS_BAR_EXIT_DURATION_MS = 180
 
+private data class TitleEditTarget(
+    val conversationId: Uuid,
+    val title: String,
+)
+
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val hermesHub: HermesSessionHub = koinInject()
+    val chatService: ChatService = koinInject()
     val sideQuestionRoute = remember(id, text, files, nodeId) {
         hermesHub.sideQuestionFor(id)?.let { SideQuestionRoute(it, text, files, nodeId) }
     }
@@ -242,6 +247,28 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
     }
 
+    val titleEditState = useEditState<TitleEditTarget> { target ->
+        scope.launch {
+            chatService.updateTitle(target.conversationId, target.title)
+        }
+    }
+    var exportingConversation by remember { mutableStateOf<Conversation?>(null) }
+
+    fun exportConversation(target: Conversation) {
+        scope.launch {
+            val loaded = if (target.id == conversation.id) {
+                conversation
+            } else {
+                chatService.getConversation(target.id)
+            }
+            if (loaded == null || loaded.messageNodes.isEmpty()) {
+                toaster.show("该对话暂无可导出的消息", type = ToastType.Warning)
+                return@launch
+            }
+            exportingConversation = loaded
+        }
+    }
+
     when {
         isBigScreen -> {
             PermanentNavigationDrawer(
@@ -250,7 +277,16 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         navController = navController,
                         current = conversation,
                         vm = vm,
-                        settings = setting
+                        settings = setting,
+                        onEditTitle = { target ->
+                            titleEditState.open(
+                                TitleEditTarget(
+                                    conversationId = target.id,
+                                    title = target.title,
+                                )
+                            )
+                        },
+                        onExport = { target -> exportConversation(target) },
                     )
                 }
             ) {
@@ -286,6 +322,15 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         vm = vm,
                         settings = setting,
                         onCloseDrawer = { scope.launch { drawerState.close() } },
+                        onEditTitle = { target ->
+                            titleEditState.open(
+                                TitleEditTarget(
+                                    conversationId = target.id,
+                                    title = target.title,
+                                )
+                            )
+                        },
+                        onExport = { target -> exportConversation(target) },
                     )
                 }
             ) {
@@ -314,6 +359,50 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
             }
         }
     }
+
+    titleEditState.EditStateContent { target, onUpdate ->
+        AlertDialog(
+            onDismissRequest = {
+                titleEditState.dismiss()
+            },
+            title = {
+                Text(stringResource(R.string.chat_page_edit_title))
+            },
+            text = {
+                OutlinedTextField(
+                    value = target.title,
+                    onValueChange = { onUpdate(target.copy(title = it)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        titleEditState.confirm()
+                    }
+                ) {
+                    Text(stringResource(R.string.chat_page_save))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        titleEditState.dismiss()
+                    }
+                ) {
+                    Text(stringResource(R.string.chat_page_cancel))
+                }
+            }
+        )
+    }
+
+    ChatExportSheet(
+        visible = exportingConversation != null,
+        onDismissRequest = { exportingConversation = null },
+        conversation = exportingConversation ?: conversation,
+        selectedMessages = exportingConversation?.messageNodes?.map { it.currentMessage }.orEmpty(),
+    )
 }
 
 @Composable
@@ -509,16 +598,8 @@ private fun ChatPageContent(
                             selectionState.selecting = false
                             previewMode = true
                         },
-                        onExport = {
-                            // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                            previewMode = false
-                            selectionState.start(conversation.messageNodes.map { it.id })
-                        },
                         onDelete = {
                             showDeleteConfirm = true
-                        },
-                        onUpdateTitle = {
-                            vm.updateTitle(it)
                         },
                         onUpdateChatModel = vm::setChatModel,
                     )
@@ -931,17 +1012,12 @@ private fun TopBar(
     hazeState: HazeState,
     showCapsuleBackground: Boolean,
     onShowOverview: () -> Unit,
-    onExport: () -> Unit,
     onDelete: () -> Unit,
-    onUpdateTitle: (String) -> Unit,
     onUpdateChatModel: (Model) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val titleState = useEditState<String> {
-        onUpdateTitle(it)
-    }
     val chatProviders = remember(settings, assistant) {
         settings.chatProvidersForAssistant(assistant)
     }
@@ -1045,9 +1121,7 @@ private fun TopBar(
             ) {
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
-                    onEditTitle = { titleState.open(conversation.title) },
                     onShowOverview = onShowOverview,
-                    onExport = onExport,
                     onDelete = onDelete,
                 )
             }
@@ -1065,51 +1139,13 @@ private fun TopBar(
             onDismiss = { showHermesModelSheet = false },
         )
     }
-    titleState.EditStateContent { title, onUpdate ->
-        AlertDialog(
-            onDismissRequest = {
-                titleState.dismiss()
-            },
-            title = {
-                Text(stringResource(R.string.chat_page_edit_title))
-            },
-            text = {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = onUpdate,
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        titleState.confirm()
-                    }
-                ) {
-                    Text(stringResource(R.string.chat_page_save))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        titleState.dismiss()
-                    }
-                ) {
-                    Text(stringResource(R.string.chat_page_cancel))
-                }
-            }
-        )
-    }
 }
 
 // 空对话的会话菜单项置灰
 @Composable
 private fun ChatPageMenu(
     enabled: Boolean,
-    onEditTitle: () -> Unit,
     onShowOverview: () -> Unit,
-    onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1151,25 +1187,11 @@ private fun ChatPageMenu(
         ) {
             DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 2)) {
                 MenuItem(
-                    text = stringResource(R.string.chat_page_edit_title),
-                    icon = HugeIcons.PencilEdit01,
-                    index = 0,
-                    count = 3,
-                    onClick = onEditTitle,
-                )
-                MenuItem(
                     text = stringResource(R.string.chat_page_conversation_map),
                     icon = HugeIcons.LeftToRightListBullet,
-                    index = 1,
-                    count = 3,
+                    index = 0,
+                    count = 1,
                     onClick = onShowOverview,
-                )
-                MenuItem(
-                    text = stringResource(R.string.export_title),
-                    icon = HugeIcons.Share04,
-                    index = 2,
-                    count = 3,
-                    onClick = onExport,
                 )
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))
