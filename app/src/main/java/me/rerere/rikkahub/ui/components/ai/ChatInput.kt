@@ -82,7 +82,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -403,11 +411,21 @@ fun ChatInput(
                                 }
                                 .then(
                                     if (palette != null && !suppressPalette) {
-                                        Modifier.onPreviewKeyEvent(palette::onKeyEvent)
-                                    } else Modifier
+                                        Modifier.onPreviewKeyEvent { event ->
+                                            if (
+                                                (event.key == Key.Enter || event.key == Key.NumPadEnter) &&
+                                                event.isShiftPressed
+                                            ) {
+                                                false
+                                            } else {
+                                                palette.onKeyEvent(event)
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
                                 ),
                             onAcceptCompletion = palette?.takeUnless { suppressPalette }?.let { it::acceptEnter },
-                            completionImeAction = paletteToken != null,
                             onSendMessage = { if (!composerBlocked) sendMessage() },
                             leading = {
                                 IconToggleButton(
@@ -779,12 +797,43 @@ private fun EditMessageRow(state: ChatInputState) {
     }
 }
 
+/**
+ * 统一回车键位：Enter 发送，Shift+Enter 插入换行。
+ * 硬件键盘及直接派发 KEYCODE_ENTER 的软键盘均走此入口，与软键盘 ImeAction.Send 保持一致。
+ */
+internal fun Modifier.enterToSendKeyHandler(
+    onSend: () -> Unit,
+    onNewLine: () -> Unit,
+): Modifier = onPreviewKeyEvent { event ->
+    if (event.key != Key.Enter && event.key != Key.NumPadEnter) return@onPreviewKeyEvent false
+    when (event.type) {
+        KeyEventType.KeyDown -> {
+            when {
+                event.isShiftPressed -> {
+                    onNewLine()
+                    true
+                }
+                !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed -> {
+                    if (event.nativeKeyEvent.repeatCount == 0) {
+                        onSend()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        KeyEventType.KeyUp -> {
+            event.isShiftPressed || (!event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed)
+        }
+        else -> false
+    }
+}
+
 @Composable
 private fun ComposerField(
     state: ChatInputState,
     modifier: Modifier,
     onAcceptCompletion: (() -> Boolean)?,
-    completionImeAction: Boolean,
     onSendMessage: () -> Unit,
     leading: @Composable () -> Unit,
     trailing: @Composable RowScope.() -> Unit,
@@ -828,6 +877,20 @@ private fun ComposerField(
         }
     }
 
+    fun submitFromKeyboard() {
+        if (onAcceptCompletion?.invoke() != true && !state.isEmpty()) {
+            onSendMessage()
+        }
+    }
+
+    fun insertNewLine() {
+        state.textContent.edit {
+            val start = selection.min
+            replace(start, selection.max, "\n")
+            selection = TextRange(start + 1)
+        }
+    }
+
     val textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface)
     val textMeasurer = rememberTextMeasurer()
     val horizontalPadding = 6.dp
@@ -841,31 +904,19 @@ private fun ComposerField(
                 modifier = modifier
                     .fillMaxWidth()
                     .testTag("chat_input")
+                    .enterToSendKeyHandler(
+                        onSend = ::submitFromKeyboard,
+                        onNewLine = ::insertNewLine,
+                    )
                     .contentReceiver(receiveContentListener),
                 textStyle = textStyle,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 10),
                 keyboardOptions = KeyboardOptions(
                     capitalization = KeyboardCapitalization.Sentences,
-                    imeAction = when {
-                        settings.displaySetting.sendOnEnter -> ImeAction.Send
-                        completionImeAction -> ImeAction.Done
-                        else -> ImeAction.Default
-                    },
+                    imeAction = ImeAction.Send,
                 ),
-                onKeyboardAction = {
-                    if (onAcceptCompletion?.invoke() != true) {
-                        if (settings.displaySetting.sendOnEnter && !state.isEmpty()) {
-                            onSendMessage()
-                        } else if (completionImeAction && !settings.displaySetting.sendOnEnter) {
-                            state.textContent.edit {
-                                val start = selection.min
-                                replace(start, selection.max, "\n")
-                                selection = TextRange(start + 1)
-                            }
-                        }
-                    }
-                },
+                onKeyboardAction = { submitFromKeyboard() },
                 decorator = { innerTextField ->
                     Box(
                         modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 6.dp),
