@@ -5,23 +5,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.AnchoredDraggableDefaults
+import androidx.compose.foundation.gestures.AnchoredDraggableState
+import androidx.compose.foundation.gestures.DraggableAnchors
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.anchoredDraggable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalPointerSlopOrCancellation
@@ -36,13 +39,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.absolutePadding
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
@@ -54,6 +63,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DrawerDefaults
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenuGroup
@@ -76,6 +86,8 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -86,14 +98,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -118,6 +134,7 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
@@ -129,7 +146,16 @@ import me.rerere.ui.toast.ToastType
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
@@ -279,6 +305,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
             if (sideQuestionRoute == null) RightBrowserPresentation.CLOSED else RightBrowserPresentation.PANEL,
         )
     }
+    var rightDrawerActive by remember { mutableStateOf(false) }
     var rightBrowserWidthFraction by rememberSaveable { mutableStateOf<Float?>(null) }
     var leftDrawerWidthDp by rememberSaveable { mutableStateOf(LeftDrawerDefaultWidth.value) }
     var leftDrawerVisible by rememberSaveable { mutableStateOf(true) }
@@ -438,6 +465,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         onToggleLeftDrawer = { leftDrawerVisible = !leftDrawerVisible },
                         rightBrowserPresentation = rightBrowserPresentation,
                         onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                        onRightDrawerActiveChange = { rightDrawerActive = it },
                         rightBrowserWidthFraction = rightBrowserWidthFraction,
                         onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
                         errors = errors,
@@ -497,7 +525,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     drawerState = drawerState,
                     // An open drawer still uses Material's drag and scrim to dismiss.
                     gesturesEnabled = (setting.enableLeftDrawerSwipe || drawerState.isOpen) &&
-                        rightBrowserPresentation == RightBrowserPresentation.CLOSED,
+                        rightBrowserPresentation == RightBrowserPresentation.CLOSED &&
+                        !rightDrawerActive,
                     drawerContent = {
                         ChatDrawerContent(
                             navController = navController,
@@ -541,6 +570,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         onToggleLeftDrawer = { scope.launch { drawerState.open() } },
                         rightBrowserPresentation = rightBrowserPresentation,
                         onRightBrowserPresentationChange = { rightBrowserPresentation = it },
+                        onRightDrawerActiveChange = { rightDrawerActive = it },
                         rightBrowserWidthFraction = rightBrowserWidthFraction,
                         onRightBrowserWidthFractionChange = { rightBrowserWidthFraction = it(rightBrowserWidthFraction) },
                         errors = errors,
@@ -629,8 +659,17 @@ private fun BoxScope.ChatSearchOverlay(
     val leading = (if (useCenterSearch) anchors.hamburger else anchors.avatar) ?: return
     val tray = anchors.tray ?: return
     val leadingOnLeft = leading.center.x < tray.center.x
-    val leftEdge = if (leadingOnLeft) leading.right else tray.right
-    val rightEdge = if (leadingOnLeft) tray.left else leading.left
+    // 平板端保持外切于左右顶栏按钮；手机端从左锚点外缘延到右侧按钮外缘，覆盖两端按钮。
+    val leftEdge = if (useCenterSearch) {
+        if (leadingOnLeft) leading.right else tray.right
+    } else {
+        if (leadingOnLeft) leading.left else tray.left
+    }
+    val rightEdge = if (useCenterSearch) {
+        if (leadingOnLeft) tray.left else leading.left
+    } else {
+        if (leadingOnLeft) tray.right else leading.right
+    }
     val left = (leftEdge - origin.x).roundToInt()
     val right = (rightEdge - origin.x).roundToInt()
     if (right <= left) return
@@ -672,11 +711,162 @@ private val RightBrowserDividerWidth = 12.dp
 private val RightBrowserDividerOverlapRight = 8.dp
 private val RightBrowserDividerTouchWidth = RightBrowserDividerWidth + RightBrowserDividerOverlapRight
 private val RightBrowserBackExclusionHeight = 160.dp
-// Match Material3 ModalNavigationDrawer's release velocity in dp/s.
-private val DrawerSwipeFlingVelocity = 400.dp
+// 照抄 Material3 1.5.0-rc01 NavigationDrawer.kt (DrawerState) 的阈值常量
+private const val RightDrawerPositionalThreshold = 0.5f
+private val RightDrawerVelocityThreshold = 400.dp
 private const val RightBrowserMaxWidthFraction = 0.6f
 private const val RightBrowserFullscreenThresholdFraction = 0.75f
-private const val RightBrowserSlideMillis = 250
+
+private fun calculateDrawerFraction(closedAnchor: Float, openAnchor: Float, pos: Float): Float {
+    val span = openAnchor - closedAnchor
+    if (span == 0f || pos.isNaN()) return 0f
+    return ((pos - closedAnchor) / span).coerceIn(0f, 1f)
+}
+
+/**
+ * 右侧模态抽屉状态：照抄 Material3 1.5.0-rc01 [DrawerState] 的 AnchoredDraggable 运动模型，
+ * 方向取反（Open = 0f，Closed = +panelWidthPx）。
+ */
+@Stable
+private class RightDrawerState(
+    initialValue: DrawerValue,
+    initialMotionSpec: FiniteAnimationSpec<Float>,
+    density: Density,
+) {
+    var openMotionSpec: FiniteAnimationSpec<Float> = initialMotionSpec
+    var closeMotionSpec: FiniteAnimationSpec<Float> = initialMotionSpec
+    var density: Density by mutableStateOf(density)
+
+    @Suppress("DEPRECATION")
+    val anchoredDraggableState = AnchoredDraggableState(
+        initialValue = initialValue,
+        positionalThreshold = { distance: Float -> distance * RightDrawerPositionalThreshold },
+        velocityThreshold = { with(this.density) { RightDrawerVelocityThreshold.toPx() } },
+        snapAnimationSpec = initialMotionSpec,
+        decayAnimationSpec = AnchoredDraggableDefaults.DecayAnimationSpec,
+    )
+
+    val currentValue: DrawerValue
+        get() = anchoredDraggableState.settledValue
+
+    val targetValue: DrawerValue
+        get() = anchoredDraggableState.targetValue
+
+    val isOpen: Boolean
+        get() = currentValue == DrawerValue.Open
+
+    val isClosed: Boolean
+        get() = currentValue == DrawerValue.Closed
+
+    val isAnimationRunning: Boolean
+        get() = anchoredDraggableState.isAnimationRunning
+
+    val currentOffset: Float
+        get() = anchoredDraggableState.offset
+
+    suspend fun open() {
+        animateTo(targetValue = DrawerValue.Open, animationSpec = openMotionSpec)
+    }
+
+    suspend fun close() {
+        animateTo(targetValue = DrawerValue.Closed, animationSpec = closeMotionSpec)
+    }
+
+    private suspend fun animateTo(
+        targetValue: DrawerValue,
+        animationSpec: AnimationSpec<Float>,
+        velocity: Float = anchoredDraggableState.lastVelocity,
+    ) {
+        anchoredDraggableState.anchoredDrag(targetValue = targetValue) { anchors, latestTarget ->
+            val targetOffset = anchors.positionOf(latestTarget)
+            if (!targetOffset.isNaN()) {
+                val prev = if (currentOffset.isNaN()) 0f else currentOffset
+                animate(prev, targetOffset, velocity, animationSpec) { value, velocity ->
+                    dragTo(value, velocity)
+                }
+            }
+        }
+    }
+}
+
+private fun Modifier.openRightBrowserOnDrawerSwipe(
+    rightDrawerState: RightDrawerState,
+    scope: CoroutineScope,
+    sharesOpeningDirectionWithLeftDrawer: Boolean,
+): Modifier = pointerInput(rightDrawerState, sharesOpeningDirectionWithLeftDrawer) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        // In RTL, Material's start drawer also opens leftward. Give each drawer half the surface.
+        if (sharesOpeningDirectionWithLeftDrawer && down.position.x < size.width / 2f) {
+            return@awaitEachGesture
+        }
+
+        // Main pass gives code blocks, pagers and the chat list first refusal, and lets rightward
+        // drags pass through unconsumed to the outer left ModalNavigationDrawer.
+        var rejected = false
+        var initialOverSlop = 0f
+        val start = awaitHorizontalPointerSlopOrCancellation(down.id, down.type) { change, overSlop ->
+            val delta = change.position - down.position
+            rejected = rejected || change.id != down.id || currentEvent.changes.size != 1 ||
+                -delta.x <= abs(delta.y)
+            if (!rejected) {
+                initialOverSlop = overSlop
+                change.consume()
+            }
+        } ?: return@awaitEachGesture
+
+        val state = rightDrawerState.anchoredDraggableState
+        val deltaChannel = Channel<Float>(Channel.UNLIMITED)
+        val dragJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            state.anchoredDrag(MutatePriority.UserInput) { anchors ->
+                val minPos = anchors.minPosition()
+                val maxPos = anchors.maxPosition()
+                if (minPos.isNaN() || maxPos.isNaN()) return@anchoredDrag
+                for (delta in deltaChannel) {
+                    val current = if (state.offset.isNaN()) maxPos else state.offset
+                    dragTo((current + delta).coerceIn(minPos, maxPos))
+                }
+            }
+        }
+
+        val tracker = VelocityTracker()
+        tracker.addPointerInputChange(down)
+        tracker.addPointerInputChange(start)
+        deltaChannel.trySend(initialOverSlop)
+
+        var completed = false
+        var cancelled = false
+        try {
+            while (true) {
+                val change = awaitPointerEvent().changes.singleOrNull() ?: break
+                if (change.id != down.id || change.isConsumed) break
+                tracker.addPointerInputChange(change)
+                if (change.changedToUpIgnoreConsumed()) {
+                    completed = true
+                    break
+                }
+                val dx = change.positionChange().x
+                if (dx != 0f) {
+                    deltaChannel.trySend(dx)
+                    change.consume()
+                }
+            }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            deltaChannel.close()
+            if (!cancelled) {
+                val velocityX = if (completed) tracker.calculateVelocity().x else 0f
+                scope.launch {
+                    dragJob.join()
+                    @Suppress("DEPRECATION")
+                    state.settle(velocityX)
+                }
+            }
+        }
+    }
+}
 
 private fun Modifier.openRightBrowserOnDrawerSwipe(
     panelWidth: Dp,
@@ -684,8 +874,8 @@ private fun Modifier.openRightBrowserOnDrawerSwipe(
     onOpen: () -> Unit,
 ): Modifier = pointerInput(panelWidth, sharesOpeningDirectionWithLeftDrawer) {
     val panelWidthPx = panelWidth.toPx()
-    val distanceThreshold = AnchoredDraggableDefaults.PositionalThreshold(panelWidthPx)
-    val velocityThreshold = DrawerSwipeFlingVelocity.toPx()
+    val distanceThreshold = panelWidthPx * RightDrawerPositionalThreshold
+    val velocityThreshold = RightDrawerVelocityThreshold.toPx()
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         // In RTL, Material's start drawer also opens leftward. Give each drawer half the surface.
@@ -742,6 +932,7 @@ private fun ChatPageContent(
     onToggleLeftDrawer: () -> Unit,
     rightBrowserPresentation: RightBrowserPresentation,
     onRightBrowserPresentationChange: (RightBrowserPresentation) -> Unit,
+    onRightDrawerActiveChange: (Boolean) -> Unit = {},
     rightBrowserWidthFraction: Float?,
     onRightBrowserWidthFractionChange: ((Float?) -> Float) -> Unit,
     conversation: Conversation,
@@ -831,20 +1022,52 @@ private fun ChatPageContent(
         openSideQuestion(entry, newlyCreated = true)
         vm.consumeOpenedSideQuestion()
     }
-    val previewProgress = rememberPreviewSwipeProgress(rightBrowserInPanel)
-    val currentPreviewMode by rememberUpdatedState(rightBrowserInPanel)
+    val currentRightBrowserOpen by rememberUpdatedState(rightBrowserOpen)
     val changeRightBrowserPresentation by rememberUpdatedState(onRightBrowserPresentationChange)
     val layoutDirection = LocalLayoutDirection.current
     val focusManager = LocalFocusManager.current
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val motionScheme = MaterialTheme.motionScheme
+    val rightDrawerOpenMotion = remember(motionScheme) { motionScheme.defaultSpatialSpec<Float>() }
+    val rightDrawerCloseMotion = remember(motionScheme) { motionScheme.fastEffectsSpec<Float>() }
+    val rightDrawerState = remember {
+        RightDrawerState(
+            initialValue = if (!bigScreen && rightBrowserOpen) DrawerValue.Open else DrawerValue.Closed,
+            initialMotionSpec = rightDrawerOpenMotion,
+            density = density,
+        )
+    }
+    SideEffect {
+        rightDrawerState.density = density
+        rightDrawerState.openMotionSpec = rightDrawerOpenMotion
+        rightDrawerState.closeMotionSpec = rightDrawerCloseMotion
+    }
     var attachmentDrawerOpen by remember(conversation.id) { mutableStateOf(false) }
-    LaunchedEffect(rightBrowserOpen) {
-        if (rightBrowserOpen) {
+    LaunchedEffect(rightBrowserOpen, rightDrawerState.targetValue) {
+        if (rightBrowserOpen || (!bigScreen && rightDrawerState.targetValue == DrawerValue.Open)) {
             attachmentDrawerOpen = false
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
         }
     }
+    // 搜索或模态抽屉占焦弹键盘时，主输入框不跟着 IME 顶起；待键盘收完或主输入框重新获焦再恢复。
+    val imeInsets = WindowInsets.ime
+    val navigationBars = WindowInsets.navigationBars
+    val composerSuppressedImeInsets = remember(imeInsets, navigationBars) {
+        imeInsets.exclude(navigationBars).only(WindowInsetsSides.Bottom)
+    }
+    val composerImeBlocked = searchActive || (!bigScreen && (drawerState.isOpen || rightBrowserOpen))
+    var keepSuppressingComposerIme by remember { mutableStateOf(false) }
+    LaunchedEffect(composerImeBlocked, imeInsets, density) {
+        if (composerImeBlocked) {
+            keepSuppressingComposerIme = true
+        } else {
+            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
+            keepSuppressingComposerIme = false
+        }
+    }
+    val suppressComposerIme = composerImeBlocked || keepSuppressingComposerIme
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
@@ -878,39 +1101,70 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
-    BackHandler((!bigScreen && rightBrowserOpen) || (bigScreen && rightBrowserFullscreen)) {
-        onRightBrowserPresentationChange(
-            if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
-        )
+    BackHandler(
+        (!bigScreen && (rightBrowserOpen || rightDrawerState.targetValue == DrawerValue.Open)) ||
+            (bigScreen && rightBrowserFullscreen),
+    ) {
+        if (!bigScreen && !rightBrowserOpen) {
+            scope.launch { rightDrawerState.close() }
+        } else {
+            onRightBrowserPresentationChange(
+                if (rightBrowserFullscreen) RightBrowserPresentation.PANEL else RightBrowserPresentation.CLOSED,
+            )
+        }
     }
 
-    val rightBrowserTransition = updateTransition(rightBrowserPresentation, label = "RightBrowser")
-    val canSwipeOpenRightBrowser = setting.enableRightBrowserSwipe && !rightBrowserOpen &&
-        drawerState.isClosed && drawerState.targetValue == DrawerValue.Closed
-    val density = LocalDensity.current
-    val systemGestureInset = WindowInsets.systemGestures.getRight(density, layoutDirection)
-    val swipeModifier = when {
-        canSwipeOpenRightBrowser && systemGestureInset > 0 -> {
-            val exclusionHeight = with(density) { RightBrowserBackExclusionHeight.toPx() }
-            // Android limits edge exclusions. Keep Back available above and below the middle strip.
-            Modifier.systemGestureExclusion { coordinates ->
-                val width = coordinates.size.width.toFloat()
-                val height = coordinates.size.height.toFloat()
-                val top = ((height - exclusionHeight) / 2).coerceAtLeast(0f)
-                Rect((width - systemGestureInset).coerceAtLeast(0f), top, width, height - top)
+    LaunchedEffect(bigScreen, rightBrowserOpen) {
+        if (bigScreen) return@LaunchedEffect
+        if (rightBrowserOpen) {
+            if (!rightDrawerState.isOpen) {
+                try {
+                    rightDrawerState.open()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+            }
+        } else {
+            if (!rightDrawerState.isClosed) {
+                try {
+                    rightDrawerState.close()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
             }
         }
+    }
+    LaunchedEffect(bigScreen, rightDrawerState) {
+        if (bigScreen) return@LaunchedEffect
+        snapshotFlow { rightDrawerState.currentValue }
+            .distinctUntilChanged()
+            .drop(1)
+            .collect { settled ->
+                when (settled) {
+                    DrawerValue.Open -> if (!currentRightBrowserOpen) {
+                        changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+                    }
+                    DrawerValue.Closed -> if (currentRightBrowserOpen) {
+                        changeRightBrowserPresentation(RightBrowserPresentation.CLOSED)
+                    }
+                }
+            }
+    }
 
-        !bigScreen && rightBrowserInPanel -> Modifier.previewSwipeGesture(
-            progress = previewProgress,
-            scope = scope,
-            layoutDirection = layoutDirection,
-            canEnterPreview = { false },
-            isPreviewMode = { currentPreviewMode },
-            onPreviewModeChange = { if (!it) changeRightBrowserPresentation(RightBrowserPresentation.CLOSED) },
-        )
-
-        else -> Modifier
+    val canSwipeOpenRightBrowser = setting.enableRightBrowserSwipe && !rightBrowserOpen &&
+        drawerState.isClosed && drawerState.targetValue == DrawerValue.Closed
+    val systemGestureInset = WindowInsets.systemGestures.getRight(density, layoutDirection)
+    val swipeModifier = if (canSwipeOpenRightBrowser && systemGestureInset > 0) {
+        val exclusionHeight = with(density) { RightBrowserBackExclusionHeight.toPx() }
+        // Android limits edge exclusions. Keep Back available above and below the middle strip.
+        Modifier.systemGestureExclusion { coordinates ->
+            val width = coordinates.size.width.toFloat()
+            val height = coordinates.size.height.toFloat()
+            val top = ((height - exclusionHeight) / 2).coerceAtLeast(0f)
+            Rect((width - systemGestureInset).coerceAtLeast(0f), top, width, height - top)
+        }
+    } else {
+        Modifier
     }
     Surface(
         color = MaterialTheme.colorScheme.background,
@@ -958,13 +1212,82 @@ private fun ChatPageContent(
                     drawerVm.collapseInlineSearch()
                 }
             }
+            var closingFromFullscreen by remember { mutableStateOf(false) }
+            LaunchedEffect(rightBrowserPresentation) {
+                if (rightBrowserPresentation == RightBrowserPresentation.FULLSCREEN) {
+                    closingFromFullscreen = true
+                } else if (rightBrowserPresentation == RightBrowserPresentation.PANEL) {
+                    closingFromFullscreen = false
+                }
+            }
+            val modalFullWidth = rightBrowserFullscreen ||
+                (!bigScreen && !rightBrowserOpen && closingFromFullscreen)
+            val modalSheetWidth = if (modalFullWidth) maxWidth else effectivePanelWidth
+            val closedAnchorPx = with(density) { modalSheetWidth.toPx() }
+            val latestClosedAnchorPx by rememberUpdatedState(closedAnchorPx)
+            SideEffect {
+                if (!bigScreen && closedAnchorPx > 0f) {
+                    val currentClosedAnchor =
+                        rightDrawerState.anchoredDraggableState.anchors.positionOf(DrawerValue.Closed)
+                    if (currentClosedAnchor != closedAnchorPx) {
+                        val target = if (rightBrowserOpen) DrawerValue.Open else DrawerValue.Closed
+                        rightDrawerState.anchoredDraggableState.updateAnchors(
+                            newAnchors = DraggableAnchors {
+                                DrawerValue.Open at 0f
+                                DrawerValue.Closed at closedAnchorPx
+                            },
+                            newTarget = target,
+                        )
+                    }
+                }
+            }
+            val rightDrawerVisiblyEngaged by remember(rightDrawerState) {
+                derivedStateOf {
+                    val offset = rightDrawerState.currentOffset
+                    val anchorPx = latestClosedAnchorPx
+                    val fraction = if (offset.isNaN() || anchorPx <= 0f) {
+                        0f
+                    } else {
+                        calculateDrawerFraction(anchorPx, 0f, offset)
+                    }
+                    fraction > 0f ||
+                        rightDrawerState.targetValue == DrawerValue.Open ||
+                        rightDrawerState.isAnimationRunning
+                }
+            }
+            val showModalRightDrawer = !bigScreen && (rightBrowserOpen || rightDrawerVisiblyEngaged)
+            LaunchedEffect(showModalRightDrawer, rightBrowserPresentation) {
+                onRightDrawerActiveChange(showModalRightDrawer)
+                if (!showModalRightDrawer && rightBrowserPresentation == RightBrowserPresentation.CLOSED) {
+                    closingFromFullscreen = false
+                }
+            }
+            LaunchedEffect(bigScreen, rightDrawerState) {
+                if (bigScreen) return@LaunchedEffect
+                snapshotFlow { rightDrawerVisiblyEngaged }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect { engaged ->
+                        if (!engaged && currentRightBrowserOpen && rightDrawerState.isClosed) {
+                            changeRightBrowserPresentation(RightBrowserPresentation.CLOSED)
+                        }
+                    }
+            }
             val openRightBrowserSwipe = if (canSwipeOpenRightBrowser && dockedPanelWidth > 0.dp) {
-                Modifier.openRightBrowserOnDrawerSwipe(
-                    panelWidth = dockedPanelWidth,
-                    sharesOpeningDirectionWithLeftDrawer =
-                        !bigScreen && setting.enableLeftDrawerSwipe && layoutDirection == LayoutDirection.Rtl,
-                ) {
-                    changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+                if (bigScreen) {
+                    Modifier.openRightBrowserOnDrawerSwipe(
+                        panelWidth = dockedPanelWidth,
+                        sharesOpeningDirectionWithLeftDrawer = false,
+                    ) {
+                        changeRightBrowserPresentation(RightBrowserPresentation.PANEL)
+                    }
+                } else {
+                    Modifier.openRightBrowserOnDrawerSwipe(
+                        rightDrawerState = rightDrawerState,
+                        scope = scope,
+                        sharesOpeningDirectionWithLeftDrawer =
+                            setting.enableLeftDrawerSwipe && layoutDirection == LayoutDirection.Rtl,
+                    )
                 }
             } else {
                 Modifier
@@ -1083,6 +1406,17 @@ private fun ChatPageContent(
                 val canStartVoiceMode = setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true
                 ChatInput(
                     hermesViewModel = vm,
+                    modifier = Modifier
+                        .onFocusChanged { focus ->
+                            if (focus.hasFocus) keepSuppressingComposerIme = false
+                        }
+                        .then(
+                            if (suppressComposerIme) {
+                                Modifier.consumeWindowInsets(composerSuppressedImeInsets)
+                            } else {
+                                Modifier
+                            },
+                        ),
                     attachmentDrawerOpen = attachmentDrawerOpen,
                     onAttachmentDrawerOpenChange = { attachmentDrawerOpen = it },
                     allowKeyboardRestore = !rightBrowserOpen,
@@ -1294,43 +1628,7 @@ private fun ChatPageContent(
         }
             }
 
-            AnimatedVisibility(
-                visible = !bigScreen && rightBrowserInPanel,
-                modifier = Modifier.matchParentSize(),
-                enter = fadeIn(tween(RightBrowserSlideMillis)),
-                exit = fadeOut(tween(RightBrowserSlideMillis)),
-                label = "RightBrowserDismissArea",
-            ) {
-                val closeLabel = stringResource(R.string.right_browser_close_panel)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f))
-                        .clickable(
-                            interactionSource = null,
-                            indication = null,
-                            role = Role.Button,
-                            onClickLabel = closeLabel,
-                            onClick = ::closeRightBrowser,
-                        )
-                        .semantics { contentDescription = closeLabel },
-                )
-            }
-
-            rightBrowserTransition.AnimatedVisibility(
-                visible = { it != RightBrowserPresentation.CLOSED },
-                modifier = Modifier.align(AbsoluteAlignment.CenterRight),
-                enter = if (bigScreen) EnterTransition.None else slideInHorizontally(
-                    animationSpec = tween(RightBrowserSlideMillis),
-                    initialOffsetX = { it },
-                ),
-                exit = if (bigScreen) ExitTransition.None else slideOutHorizontally(
-                    animationSpec = tween(RightBrowserSlideMillis),
-                    targetOffsetX = { it },
-                ),
-            ) {
-                val fullWidth = rightBrowserFullscreen ||
-                    (!rightBrowserOpen && rightBrowserTransition.currentState == RightBrowserPresentation.FULLSCREEN)
+            val renderRightBrowser: @Composable (Modifier) -> Unit = { sheetModifier ->
                 RightBrowserScreen(
                     conversation = conversation,
                     isHermes = isHermes,
@@ -1371,8 +1669,89 @@ private fun ChatPageContent(
                             closeRightBrowser()
                         }
                     },
-                    modifier = Modifier.width(if (fullWidth) maxWidth else effectivePanelWidth),
+                    modifier = sheetModifier,
                 )
+            }
+
+            if (bigScreen) {
+                if (rightBrowserOpen) {
+                    renderRightBrowser(
+                        Modifier
+                            .align(AbsoluteAlignment.CenterRight)
+                            .width(if (rightBrowserFullscreen) maxWidth else effectivePanelWidth),
+                    )
+                }
+            } else if (showModalRightDrawer) {
+                val closeLabel = stringResource(R.string.right_browser_close_panel)
+                val scrimColor = DrawerDefaults.scrimColor
+                val sheetContainerColor = DrawerDefaults.modalContainerColor
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .anchoredDraggable(
+                            state = rightDrawerState.anchoredDraggableState,
+                            orientation = Orientation.Horizontal,
+                            enabled = !rightBrowserFullscreen,
+                            reverseDirection = false,
+                        ),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawBehind {
+                                val fraction = calculateDrawerFraction(
+                                    closedAnchor = closedAnchorPx,
+                                    openAnchor = 0f,
+                                    pos = rightDrawerState.currentOffset,
+                                )
+                                if (fraction > 0f) {
+                                    drawRect(color = scrimColor, alpha = fraction)
+                                }
+                            }
+                            .then(
+                                if (rightBrowserInPanel) {
+                                    Modifier
+                                        .clickable(
+                                            interactionSource = null,
+                                            indication = null,
+                                            role = Role.Button,
+                                            onClickLabel = closeLabel,
+                                            onClick = ::closeRightBrowser,
+                                        )
+                                        .semantics { contentDescription = closeLabel }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .align(AbsoluteAlignment.CenterRight)
+                            .absoluteOffset {
+                                val offset = rightDrawerState.currentOffset
+                                val offsetX = when {
+                                    !offset.isNaN() -> offset.roundToInt()
+                                    rightBrowserOpen -> 0
+                                    else -> closedAnchorPx.roundToInt()
+                                }
+                                IntOffset(offsetX, 0)
+                            }
+                            .drawBehind {
+                                val offset = rightDrawerState.currentOffset
+                                if (!offset.isNaN() && offset < 0f) {
+                                    // DefaultSpatial 弹簧回弹略微越过 0f 时补齐右侧边缘，避免露缝
+                                    drawRect(
+                                        color = sheetContainerColor,
+                                        topLeft = Offset(size.width - 1f, 0f),
+                                        size = Size(-offset + 2f, size.height),
+                                    )
+                                }
+                            },
+                    ) {
+                        renderRightBrowser(Modifier.width(modalSheetWidth))
+                    }
+                }
             }
 
             if (showSplit) {
