@@ -231,11 +231,12 @@ fun ColumnScope.HermesTranscriptActionButtons(
     retrying: Boolean = false,
     onRetry: (() -> Unit)? = null,
 ) {
+    if (message.isHermesSystemHint) return
     val context = LocalContext.current
     val settings = LocalSettings.current
     val hasText = remember(message.parts) { message.toText().isNotBlank() }
-    val forkAction = onFork?.takeIf { hasText || message.parts.isNotEmpty() }
-    val retryAction = onRetry?.takeIf { showRetry }
+    val forkAction = onFork?.takeIf { message.isHermesBranchEligible && (hasText || message.parts.isNotEmpty()) }
+    val retryAction = onRetry?.takeIf { showRetry && (message.role != MessageRole.USER || message.isRealUserInput) }
     if (forkAction == null && retryAction == null && !hasText) return
 
     FlowRow(

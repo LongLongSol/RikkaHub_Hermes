@@ -64,6 +64,8 @@ import me.rerere.ai.provider.providers.hermes.HermesTodoState
 import me.rerere.ai.provider.providers.hermes.HermesTranscriptSnapshot
 import me.rerere.ai.provider.providers.hermes.decodeHermesHistoryRows
 import me.rerere.ai.provider.providers.hermes.normalizeHermesWorkspaceName
+import me.rerere.ai.ui.HERMES_DISPLAY_KIND_HIDDEN
+import me.rerere.ai.ui.HERMES_SYSTEM_HINT_DISPLAY_KINDS
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -945,6 +947,12 @@ class HermesSessionHub(
         return handle.refreshLatestRestTailNow(target, serverSessionId)
     }
 
+    fun refreshLatestRestTailAfterTurn(conversationId: Uuid, target: HermesTarget) {
+        val handle = getOrCreateHandle(conversationId)
+        handle.ensureTarget(target)
+        handle.refreshLatestRestTailAfterTurn(target)
+    }
+
     /**
      * 以指定消息为分叉点在 Hermes 服务端创建独立分支会话，注册本地绑定并返回新会话元数据行。
      *
@@ -971,6 +979,11 @@ class HermesSessionHub(
         }
         val targetNode = parentConversation.messageNodes[forkNodeIndex]
         val targetMessage = targetNode.messages.firstOrNull { it.id == messageId } ?: targetNode.currentMessage
+        // 断言：系统提示行（process_complete / async_delegation_complete / internal_notification /
+        // model_switch / failed_turn 等）不是真实用户输入，绝不能作为分支分叉点。
+        if (!targetMessage.isHermesBranchEligible) {
+            throw IOException("系统提示行不能作为分支分叉点")
+        }
         val parentBinding = registry.getByConversationId(conversationId)
         val handle = handles[conversationId]
         val parentServerId = handle?.currentServerSessionId()
@@ -1174,6 +1187,13 @@ class HermesSessionHub(
         val handle = getOrCreateHandle(conversationId)
         handle.ensureTarget(target)
         handle.clearError()
+
+        // 断言：服务端截断重试锚点必须是真实用户输入（isRealUserInput），禁止拿系统提示行截断历史。
+        if (!userMessage.isRealUserInput) {
+            val error = IOException("系统提示行不能作为重试锚点")
+            handle.recordError(error)
+            throw error
+        }
 
         val rawText = userMessage.parts
             .filterIsInstance<UIMessagePart.Text>()
@@ -1558,9 +1578,7 @@ class HermesSessionHub(
             val visibleCount = conversation.currentMessages
                 .take(forkNodeIndex + 1)
                 .count { msg ->
-                    (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
-                        !msg.isSynthetic &&
-                        !msg.isContextCheckpoint &&
+                    msg.isHermesBranchEligible &&
                         msg.toText().isNotBlank()
                 }
             visibleCount.takeIf { it > 0 }
@@ -1619,7 +1637,7 @@ class HermesSessionHub(
                 if (survivorUserRowIds != null) {
                     var userIdx = 0
                     return surviving.mapNotNull { msg ->
-                        if (msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint) {
+                        if (msg.isRealUserInput) {
                             val rebound = survivorUserRowIds.getOrNull(userIdx++)
                             if (rebound == null && dropUnmappedNulls) {
                                 null
@@ -2286,7 +2304,11 @@ private fun JsonObject.withReboundHermesRowId(newRowId: Long): JsonObject {
 private fun JsonObject.isVisibleHermesBranchRow(): Boolean {
     val role = (get("role") as? JsonPrimitive)?.contentOrNull
     if (role != "user" && role != "assistant") return false
-    if ((get("display_kind") as? JsonPrimitive)?.contentOrNull?.equals("hidden", ignoreCase = true) == true) {
+    val displayKind = (get("display_kind") as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+    if (displayKind == HERMES_DISPLAY_KIND_HIDDEN) {
+        return false
+    }
+    if (role == "user" && displayKind != null && displayKind in HERMES_SYSTEM_HINT_DISPLAY_KINDS) {
         return false
     }
     return hasNonBlankBranchText(get("display_content")) ||

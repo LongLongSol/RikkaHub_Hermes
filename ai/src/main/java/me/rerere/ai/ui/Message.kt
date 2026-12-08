@@ -13,6 +13,31 @@ import kotlin.math.roundToInt
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
+// Hermes 服务端 display_kind 常量（统一转小写比较）
+const val HERMES_DISPLAY_KIND_HIDDEN = "hidden"
+const val HERMES_DISPLAY_KIND_PROCESS_COMPLETE = "process_complete"
+const val HERMES_DISPLAY_KIND_ASYNC_DELEGATION_COMPLETE = "async_delegation_complete"
+const val HERMES_DISPLAY_KIND_INTERNAL_NOTIFICATION = "internal_notification"
+const val HERMES_DISPLAY_KIND_MODEL_SWITCH = "model_switch"
+const val HERMES_DISPLAY_KIND_FAILED_TURN = "failed_turn"
+const val HERMES_DISPLAY_KIND_STEER = "steer"
+
+/** role=user 时改画系统提示行、且禁止作为重试/分支锚点的 Hermes display_kind 集合。 */
+val HERMES_SYSTEM_HINT_DISPLAY_KINDS: Set<String> = setOf(
+    HERMES_DISPLAY_KIND_PROCESS_COMPLETE,
+    HERMES_DISPLAY_KIND_ASYNC_DELEGATION_COMPLETE,
+    HERMES_DISPLAY_KIND_INTERNAL_NOTIFICATION,
+    HERMES_DISPLAY_KIND_MODEL_SWITCH,
+    HERMES_DISPLAY_KIND_FAILED_TURN,
+)
+
+/** 已知的 Hermes user display_kind 集合；不在此集合中的非空值视为未知 kind，记 debug 日志并按普通用户消息兜底。 */
+val HERMES_KNOWN_USER_DISPLAY_KINDS: Set<String> =
+    HERMES_SYSTEM_HINT_DISPLAY_KINDS + setOf(
+        HERMES_DISPLAY_KIND_HIDDEN,
+        HERMES_DISPLAY_KIND_STEER,
+    )
+
 // 公共消息抽象, 具体的Provider实现会转换为API接口需要的DTO
 @Serializable
 data class UIMessage(
@@ -38,6 +63,9 @@ data class UIMessage(
     val isContextCheckpoint: Boolean = false,
     // Hermes 服务端持久化行 ID（仅 Hermes 会话有效，非 Hermes 会话保持 null）
     val serverRowId: Long? = null,
+    // Hermes 服务端消息展示类型（如 process_complete / async_delegation_complete /
+    // internal_notification / model_switch / failed_turn / steer）；普通消息与非 Hermes 会话保持 null
+    val displayKind: String? = null,
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,
@@ -65,6 +93,55 @@ data class UIMessage(
      */
     val isNoticeOnly: Boolean
         get() = parts.isNotEmpty() && parts.all { it is UIMessagePart.Notice }
+
+    /**
+     * Hermes 服务端以 `role=user` 持久化、但属于机器/系统通知的提示行
+     * （`process_complete` / `async_delegation_complete` / `internal_notification` /
+     * `model_switch` / `failed_turn`）。
+     *
+     * 判定规则（断言式约束）：
+     * - 仅作用于 `role == MessageRole.USER`；非 user 行（如 assistant/tool）不受影响。
+     * - `steer` 是轮次中用户追加的真实指令，返回 false，保持用户气泡。
+     * - 未知 kind 返回 false，按普通用户消息兜底展示，不静默丢弃。
+     */
+    val isHermesSystemHint: Boolean
+        get() {
+            if (role != MessageRole.USER) return false
+            val kind = displayKind?.trim()?.lowercase() ?: return false
+            return kind in HERMES_SYSTEM_HINT_DISPLAY_KINDS
+        }
+
+    /**
+     * 判断该消息是否为「真实用户输入」，用于重试截断锚点、深截断判定与行号重绑。
+     *
+     * 判定规则（断言式约束）：
+     * 1. `role == MessageRole.USER`；
+     * 2. 排除内存合成消息（`isSynthetic`）、压缩检查点（`isContextCheckpoint`）和纯运行时通知（`isNoticeOnly`）；
+     * 3. 排除 Hermes 系统通知行（`process_complete` / `async_delegation_complete` /
+     *    `internal_notification` / `model_switch` / `failed_turn`）以及 `hidden`；
+     * 4. `displayKind == null` / 空串、`"steer"`（用户追加指令）以及未知 kind（兜底按普通用户消息）均视为真实用户输入。
+     */
+    val isRealUserInput: Boolean
+        get() {
+            if (role != MessageRole.USER) return false
+            if (isSynthetic || isContextCheckpoint || isNoticeOnly) return false
+            val kind = displayKind?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return true
+            if (kind == HERMES_DISPLAY_KIND_HIDDEN) return false
+            return kind !in HERMES_SYSTEM_HINT_DISPLAY_KINDS
+        }
+
+    /**
+     * 判断该消息是否允许作为 Hermes 分支（fork）的分叉点：
+     * - 真实用户输入行（[isRealUserInput]）允许；
+     * - 非合成、非压缩检查点的助手回复允许；
+     * - 任何系统提示行（[isHermesSystemHint]）、`hidden`、合成消息、检查点或纯通知行一律禁止。
+     */
+    val isHermesBranchEligible: Boolean
+        get() = when (role) {
+            MessageRole.USER -> isRealUserInput
+            MessageRole.ASSISTANT -> !isSynthetic && !isContextCheckpoint
+            else -> false
+        }
 
     fun getTools() = parts.filterIsInstance<UIMessagePart.Tool>()
 

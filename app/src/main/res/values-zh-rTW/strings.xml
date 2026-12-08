@@ -2002,4 +2002,12 @@
   <string name="hermes_branch_in_progress">正在建立分支，請稍候…</string>
   <string name="hermes_branch_failed">建立分支失敗</string>
   <string name="hermes_branch_created">已建立分支對話</string>
+  <string name="hermes_branch_invalid_target">系統提示行不能作為分支分叉點</string>
+  <string name="hermes_retry_invalid_target">系統提示行不能作為重試錨點</string>
+  <string name="hermes_system_hint_model_switched">已切換到 %1$s</string>
+  <string name="hermes_system_hint_model_switched_generic">已切換模型</string>
+  <string name="hermes_system_hint_process_complete">背景程序已完成</string>
+  <string name="hermes_system_hint_async_delegation_complete">非同步子任務已完成</string>
+  <string name="hermes_system_hint_internal_notification">系統通知</string>
+  <string name="hermes_system_hint_failed_turn">輪次執行失敗</string>
 </resources>
