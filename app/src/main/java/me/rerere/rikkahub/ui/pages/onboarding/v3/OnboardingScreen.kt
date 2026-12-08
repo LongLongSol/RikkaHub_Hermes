@@ -263,6 +263,9 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedLandscape = maxWidth >= 720.dp && maxWidth > maxHeight
+        // 内层 lambda 里访问不到 BoxWithConstraintsScope，先在本作用域取出来
+        val scopeMaxWidth = maxWidth
+        val scopeMaxHeight = maxHeight
         val isCompactHeight = maxHeight < 500.dp
         val horizontalPadding = if (maxWidth >= 600.dp) 32.dp else 24.dp
         val topHeaderPadding = if (isCompactHeight) 14.dp else 24.dp
@@ -458,7 +461,7 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
                 val wordmarkOut = (1f - ((progress - 0.72f) / 0.12f).coerceIn(0f, 1f))
                 val wordmarkAlpha = wordmarkIn * wordmarkOut
                 if (wordmarkAlpha > 0.01f) {
-                    val wordmarkTopOffset = (min(maxWidth.value, maxHeight.value) * 0.56f)
+                    val wordmarkTopOffset = (min(scopeMaxWidth.value, scopeMaxHeight.value) * 0.56f)
                         .coerceIn(148f, 232f)
                         .dp
                     Column(
