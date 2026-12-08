@@ -40,19 +40,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemGestures
@@ -85,6 +80,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.currentWindowDpSize
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -107,7 +103,6 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -156,7 +151,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
@@ -283,6 +277,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val useCenterSearch = isBigScreen || LocalConfiguration.current.smallestScreenWidthDp >= 600
 
     val searchAnchors = remember { ChatSearchAnchors() }
+    val textInputOwner = remember { TextInputOwner() }
     val searchState = drawerVm.inlineSearchState.collectAsStateWithLifecycle()
     val searchExpanded by remember(searchState) { derivedStateOf { searchState.value.expanded } }
 
@@ -406,6 +401,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 searchState = searchState,
                 useCenterSearch = useCenterSearch,
                 drawerVm = drawerVm,
+                textInputOwner = textInputOwner,
                 onOpenResult = { conversationId, nodeId ->
                     if (!useCenterSearch) scope.launch { drawerState.close() }
                     navigateToChatPage(navController, chatId = conversationId, nodeId = nodeId)
@@ -416,6 +412,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     GlobalLoadingOverlay(priority = 0)
 
+    CompositionLocalProvider(LocalTextInputOwner provides textInputOwner) {
     when {
         isBigScreen -> {
             val density = LocalDensity.current
@@ -463,6 +460,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         bigScreen = true,
                         drawerVm = drawerVm,
                         searchAnchors = searchAnchors,
+                        textInputOwner = textInputOwner,
                         showCenterSearch = useCenterSearch,
                         searchActive = searchExpanded,
                         onToggleLeftDrawer = { leftDrawerVisible = !leftDrawerVisible },
@@ -568,6 +566,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         bigScreen = false,
                         drawerVm = drawerVm,
                         searchAnchors = searchAnchors,
+                        textInputOwner = textInputOwner,
                         showCenterSearch = useCenterSearch,
                         searchActive = searchExpanded,
                         onToggleLeftDrawer = { scope.launch { drawerState.open() } },
@@ -585,6 +584,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 searchOverlay()
             }
         }
+    }
     }
 
     titleEditState.EditStateContent { target, onUpdate ->
@@ -655,6 +655,7 @@ private fun BoxScope.ChatSearchOverlay(
     searchState: State<InlineSearchState>,
     useCenterSearch: Boolean,
     drawerVm: ChatDrawerVM,
+    textInputOwner: TextInputOwner,
     onOpenResult: (Uuid, Uuid?) -> Unit,
 ) {
     val state by searchState
@@ -690,12 +691,18 @@ private fun BoxScope.ChatSearchOverlay(
     val top = (tray.center.y - origin.y - buttonSize / 2f).roundToInt()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val ownsDrawerSearch = textInputOwner.owns(TextInputTarget.DrawerSearch)
+    val imeBottomInsets = rememberImeBottomInsets()
     val collapseSearch by rememberUpdatedState(
-        newValue = {
+        newValue = { clearFocus: Boolean ->
             if (drawerVm.inlineSearchState.value.expanded) {
                 drawerVm.collapseInlineSearch()
-                focusManager.clearFocus(force = true)
-                keyboardController?.hide()
+                if (clearFocus &&
+                    (textInputOwner.owns(TextInputTarget.DrawerSearch) || textInputOwner.active == TextInputTarget.None)
+                ) {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
             }
         },
     )
@@ -712,7 +719,7 @@ private fun BoxScope.ChatSearchOverlay(
                         val up = waitForUpOrCancellation()
                         if (up != null) {
                             up.consume()
-                            collapseSearch()
+                            collapseSearch(true)
                         }
                     }
                 },
@@ -723,19 +730,22 @@ private fun BoxScope.ChatSearchOverlay(
         modifier = Modifier
             .align(AbsoluteAlignment.TopLeft)
             .absoluteOffset { IntOffset(left, top) }
-            .width(with(density) { (right - left).toDp() }),
+            .width(with(density) { (right - left).toDp() })
+            .consumeWindowInsets(if (ownsDrawerSearch) ZeroWindowInsets else imeBottomInsets),
     ) {
         ChatSearchInline(
             state = state,
-            onCollapse = { collapseSearch() },
+            onCollapse = { collapseSearch(true) },
+            onFocusLost = { collapseSearch(false) },
             onQueryChange = { query ->
                 if (drawerVm.inlineSearchState.value.expanded) drawerVm.onInlineSearchQueryChange(query)
             },
             onSelectResult = { item ->
-                collapseSearch()
+                collapseSearch(true)
                 drawerVm.openInlineSearchResult(item, onOpenResult)
             },
             onSearchImmediate = drawerVm::searchInlineImmediately,
+            textInputOwner = textInputOwner,
         )
     }
 }
@@ -968,6 +978,7 @@ private fun ChatPageContent(
     bigScreen: Boolean,
     drawerVm: ChatDrawerVM,
     searchAnchors: ChatSearchAnchors,
+    textInputOwner: TextInputOwner,
     showCenterSearch: Boolean,
     searchActive: Boolean,
     onToggleLeftDrawer: () -> Unit,
@@ -1092,23 +1103,10 @@ private fun ChatPageContent(
             softwareKeyboardController?.hide()
         }
     }
-    // 搜索或模态抽屉占焦弹键盘时，主输入框不跟着 IME 顶起；待键盘收完或主输入框重新获焦再恢复。
-    val imeInsets = WindowInsets.ime
-    val navigationBars = WindowInsets.navigationBars
-    val composerSuppressedImeInsets = remember(imeInsets, navigationBars) {
-        imeInsets.exclude(navigationBars).only(WindowInsetsSides.Bottom)
-    }
-    val composerImeBlocked = searchActive || (!bigScreen && (drawerState.isOpen || rightBrowserOpen))
-    var keepSuppressingComposerIme by remember { mutableStateOf(false) }
-    LaunchedEffect(composerImeBlocked, imeInsets, density) {
-        if (composerImeBlocked) {
-            keepSuppressingComposerIme = true
-        } else {
-            snapshotFlow { imeInsets.getBottom(density) }.first { it == 0 }
-            keepSuppressingComposerIme = false
-        }
-    }
-    val suppressComposerIme = composerImeBlocked || keepSuppressingComposerIme
+    val imeOnlyBottomInsets = rememberImeOnlyBottomInsets()
+    val imeBottomInsets = rememberImeBottomInsets()
+    val mainComposerFocusToken = remember { Any() }
+    val ownsMainComposer = textInputOwner.owns(TextInputTarget.MainComposer)
     val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
@@ -1338,6 +1336,7 @@ private fun ChatPageContent(
                     .fillMaxSize()
                     .absolutePadding(right = centerRightInset)
                     .clipToBounds()
+                    .consumeWindowInsets(if (ownsMainComposer) ZeroWindowInsets else imeOnlyBottomInsets)
                     .then(openRightBrowserSwipe)
                     .then(if (centerObscured) Modifier.clearAndSetSemantics {} else Modifier),
             ) {
@@ -1448,17 +1447,14 @@ private fun ChatPageContent(
                 val canStartVoiceMode = setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true
                 ChatInput(
                     hermesViewModel = vm,
-                    modifier = Modifier
-                        .onFocusChanged { focus ->
-                            if (focus.hasFocus) keepSuppressingComposerIme = false
-                        }
-                        .then(
-                            if (suppressComposerIme) {
-                                Modifier.consumeWindowInsets(composerSuppressedImeInsets)
-                            } else {
-                                Modifier
-                            },
-                        ),
+                    imeEnabled = ownsMainComposer,
+                    onInputFocusChanged = { focused ->
+                        textInputOwner.onFocusChanged(
+                            target = TextInputTarget.MainComposer,
+                            focused = focused,
+                            token = mainComposerFocusToken,
+                        )
+                    },
                     attachmentDrawerOpen = attachmentDrawerOpen,
                     onAttachmentDrawerOpenChange = { attachmentDrawerOpen = it },
                     allowKeyboardRestore = !rightBrowserOpen,
@@ -1591,7 +1587,12 @@ private fun ChatPageContent(
             } else {
                 Modifier
             }
-            Box(modifier = Modifier.fillMaxSize().then(dismissDrawerOnTap)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .consumeWindowInsets(if (ownsMainComposer) ZeroWindowInsets else imeBottomInsets)
+                    .then(dismissDrawerOnTap),
+            ) {
                 ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
@@ -1670,6 +1671,7 @@ private fun ChatPageContent(
                 hermesHistoryState = hermesHistoryState,
                 chatListInitialized = vm.chatListInitialized,
                 onLoadOlderMessages = vm::loadOlderHermesMessages,
+                imeEnabled = ownsMainComposer,
             )
                 ChatEmptyGreeting(
                     visible = showEmptyGreeting,
@@ -1707,6 +1709,7 @@ private fun ChatPageContent(
                             entry = entry,
                             tabScope = vm.sideQuestionTabScope(tabId),
                             route = sideQuestionRoute?.takeIf { vm.routedSideQuestionTabId == tabId },
+                            textInputOwner = textInputOwner,
                         )
                     },
                     onStateChange = vm::updateRightBrowserState,

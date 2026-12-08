@@ -127,6 +127,7 @@ fun ChatList(
     hermesHistoryState: HermesHistoryState = HermesHistoryState(),
     chatListInitialized: Boolean = true,
     onLoadOlderMessages: (() -> Unit)? = null,
+    imeEnabled: Boolean = true,
 ) {
     ChatListNormal(
         innerPadding = innerPadding,
@@ -157,6 +158,7 @@ fun ChatList(
         hermesHistoryState = hermesHistoryState,
         chatListInitialized = chatListInitialized,
         onLoadOlderMessages = onLoadOlderMessages,
+        imeEnabled = imeEnabled,
     )
 }
 
@@ -224,6 +226,7 @@ private fun ChatListNormal(
     hermesHistoryState: HermesHistoryState = HermesHistoryState(),
     chatListInitialized: Boolean = true,
     onLoadOlderMessages: (() -> Unit)? = null,
+    imeEnabled: Boolean = true,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -268,8 +271,12 @@ private fun ChatListNormal(
     val selectedItems = selectionState.selectedItems
     var showExportSheet by remember { mutableStateOf(false) }
 
-    // 自动跟随键盘滚动
-    ImeLazyListAutoScroller(lazyListState = state, canScroll = scrollAnchor::allowsImeScroll)
+    // 自动跟随键盘滚动（仅在当前面板持有文本输入焦点时生效）
+    ImeLazyListAutoScroller(
+        lazyListState = state,
+        enabled = imeEnabled,
+        canScroll = scrollAnchor::allowsImeScroll,
+    )
 
     // 发送后用户消息置顶，最后一条消息把下面不够一屏的部分用空白补上
     val lastNodeMinHeight = scrollAnchor.rememberLastNodeMinHeight(

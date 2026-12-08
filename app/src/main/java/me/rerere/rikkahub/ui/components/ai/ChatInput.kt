@@ -184,6 +184,8 @@ fun ChatInput(
     sendBlocked: Boolean = false,
     onHermesDictationStatus: (String?) -> Unit = {},
     aboveInput: @Composable () -> Unit = {},
+    imeEnabled: Boolean = true,
+    onInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     val toaster = LocalToaster.current
     val containerColor = MaterialTheme.colorScheme.surfaceContainerLow
@@ -191,6 +193,12 @@ fun ChatInput(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     var hermesFieldFocused by remember { mutableStateOf(false) }
+    val latestOnInputFocusChanged by rememberUpdatedState(onInputFocusChanged)
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnInputFocusChanged(false)
+        }
+    }
     val suppressPalette = attachmentDrawerOpen || voiceState.isActive || sendBlocked
     val hasHermesTrigger = hermesPaletteExpected && state.hermesCompletionToken() != null
     val palette = if (hermesPaletteExpected) {
@@ -253,8 +261,15 @@ fun ChatInput(
     }
 
     // 输入栏底部 inset 仅跟随系统键盘与导航栏，不随加号弹层变化，保证输入框位置零跳动。
+    // 非归属面板由外层 consumeWindowInsets 消费 IME，此处仍以 union 计算以保留导航栏底边距。
     val bottomInsets = remember(imeInsets, navigationBars) {
         imeInsets.union(navigationBars).only(WindowInsetsSides.Bottom)
+    }
+    val scrimBottomInsets = remember(bottomInsets, navigationBars, imeEnabled) {
+        if (imeEnabled) bottomInsets else navigationBars.only(WindowInsetsSides.Bottom)
+    }
+    val popupImeInsets = remember(imeInsets, imeEnabled) {
+        if (imeEnabled) imeInsets else WindowInsets(0, 0, 0, 0)
     }
     fun finishInput() {
         dismissDrawer()
@@ -326,7 +341,7 @@ fun ChatInput(
     Surface(
         color = Color.Transparent,
         modifier = modifier.drawBehind {
-            val endY = (size.height - bottomInsets.getBottom(this)).coerceAtLeast(1f)
+            val endY = (size.height - scrimBottomInsets.getBottom(this)).coerceAtLeast(1f)
             drawRect(scrimBrushCache.get(endY))
         },
     ) {
@@ -412,6 +427,7 @@ fun ChatInput(
                                 .onFocusChanged { focus ->
                                     hermesFieldFocused = focus.isFocused
                                     palette?.onFocusChanged(focus.isFocused)
+                                    latestOnInputFocusChanged(focus.isFocused)
                                 }
                                 .then(
                                     if (palette != null && !suppressPalette) {
@@ -532,7 +548,7 @@ fun ChatInput(
                 if (attachmentDrawerOpen) {
                     AttachmentSheetPopup(
                         inputAnchorBoundsState = inputAnchorBoundsState,
-                        imeInsets = imeInsets,
+                        imeInsets = popupImeInsets,
                         navigationBars = navigationBars,
                         onDismissRequest = {
                             toggleGuard.lastOutsideDismissUptimeMs = SystemClock.uptimeMillis()

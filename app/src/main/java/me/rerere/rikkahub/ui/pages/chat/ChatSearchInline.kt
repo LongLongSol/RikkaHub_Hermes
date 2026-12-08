@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -41,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,6 +70,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -92,6 +93,7 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.flow.distinctUntilChanged
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.R
@@ -147,9 +149,12 @@ internal fun ChatSearchInline(
     onQueryChange: (String) -> Unit,
     onSelectResult: (InlineSearchResultItem) -> Unit,
     onSearchImmediate: () -> Unit,
+    onFocusLost: () -> Unit = onCollapse,
+    textInputOwner: TextInputOwner = LocalTextInputOwner.current,
 ) {
     val density = LocalDensity.current
-    val imeBottom = WindowInsets.ime.getBottom(density)
+    val imeInsets = WindowInsets.ime
+    val navigationBars = WindowInsets.navigationBars
     val wings = remember { Animatable(if (state.expanded) 1f else 0f) }
     val icon = remember { Animatable(if (state.expanded) 1f else 0f) }
 
@@ -168,7 +173,8 @@ internal fun ChatSearchInline(
 
     val inputReady = state.expanded && icon.value == 1f
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    var barBounds by remember { mutableStateOf(IntRect.Zero) }
+    val barBoundsState = remember { mutableStateOf(IntRect.Zero) }
+    val hasBarBounds by remember { derivedStateOf { barBoundsState.value.width > 0 } }
 
     Box(
         modifier = Modifier
@@ -178,12 +184,15 @@ internal fun ChatSearchInline(
                 val bounds = coordinates.boundsInWindow()
                 val leftPx = bounds.left.roundToInt()
                 val topPx = bounds.top.roundToInt()
-                barBounds = IntRect(
+                val next = IntRect(
                     left = leftPx,
                     top = topPx,
                     right = leftPx + coordinates.size.width,
                     bottom = topPx + coordinates.size.height,
                 )
+                if (barBoundsState.value != next) {
+                    barBoundsState.value = next
+                }
             }
             .drawBehind {
                 val progress = wings.value
@@ -233,8 +242,10 @@ internal fun ChatSearchInline(
         if (inputReady) {
             InlineSearchInput(
                 state = state,
-                imeVisible = imeBottom > 0,
+                imeInsets = imeInsets,
+                textInputOwner = textInputOwner,
                 onCollapse = onCollapse,
+                onFocusLost = onFocusLost,
                 onQueryChange = onQueryChange,
                 onSelectResult = onSelectResult,
                 onSearchImmediate = onSearchImmediate,
@@ -243,41 +254,66 @@ internal fun ChatSearchInline(
                     .height(ChatTopBarButtonSize)
                     .padding(start = 16.dp, end = ChatTopBarButtonSize),
             )
-            if (state.query.isNotBlank() && barBounds.width > 0) {
-                val windowHeight = LocalWindowInfo.current.containerSize.height
-                val bottomInset = maxOf(imeBottom, WindowInsets.navigationBars.getBottom(density))
-                val availableHeight = with(density) {
-                    (windowHeight - bottomInset - barBounds.bottom).toDp() -
-                        DROPDOWN_GAP - DROPDOWN_BOTTOM_MARGIN
+            if (state.query.isNotBlank() && hasBarBounds) {
+                val windowInfo = LocalWindowInfo.current
+                val gapPx = remember(density) { with(density) { DROPDOWN_GAP.roundToPx() } }
+                val bottomMarginPx = remember(density) { with(density) { DROPDOWN_BOTTOM_MARGIN.roundToPx() } }
+                val maxDropdownHeightPx = remember(density) {
+                    with(density) { INLINE_SEARCH_DROPDOWN_HEIGHT.roundToPx() }
                 }
-                if (availableHeight > 0.dp) {
-                    val gapPx = with(density) { DROPDOWN_GAP.roundToPx() }
-                    val positionProvider = remember(gapPx) {
-                        object : PopupPositionProvider {
-                            override fun calculatePosition(
-                                anchorBounds: IntRect,
-                                windowSize: IntSize,
-                                layoutDirection: LayoutDirection,
-                                popupContentSize: IntSize,
-                            ) = IntOffset(anchorBounds.left, anchorBounds.bottom + gapPx)
-                        }
+                val positionProvider = remember(gapPx) {
+                    object : PopupPositionProvider {
+                        override fun calculatePosition(
+                            anchorBounds: IntRect,
+                            windowSize: IntSize,
+                            layoutDirection: LayoutDirection,
+                            popupContentSize: IntSize,
+                        ) = IntOffset(anchorBounds.left, anchorBounds.bottom + gapPx)
                     }
-                    Popup(
-                        popupPositionProvider = positionProvider,
-                        properties = PopupProperties(
-                            focusable = false,
-                            dismissOnBackPress = false,
-                            dismissOnClickOutside = false,
-                            clippingEnabled = false,
-                        ),
-                    ) {
-                        InlineSearchResultsDropdown(
-                            state = state,
-                            dropdownHeight = INLINE_SEARCH_DROPDOWN_HEIGHT.coerceAtMost(availableHeight),
-                            onSelectResult = onSelectResult,
-                            modifier = Modifier.width(with(density) { barBounds.width.toDp() }),
-                        )
-                    }
+                }
+                Popup(
+                    popupPositionProvider = positionProvider,
+                    properties = PopupProperties(
+                        focusable = false,
+                        dismissOnBackPress = false,
+                        dismissOnClickOutside = false,
+                        clippingEnabled = false,
+                    ),
+                ) {
+                    InlineSearchResultsDropdown(
+                        state = state,
+                        onSelectResult = onSelectResult,
+                        modifier = Modifier.layout { measurable, constraints ->
+                            val bounds = barBoundsState.value
+                            val windowHeightPx = windowInfo.containerSize.height
+                            val imeBottomPx = if (textInputOwner.owns(TextInputTarget.DrawerSearch)) {
+                                imeInsets.getBottom(this)
+                            } else {
+                                0
+                            }
+                            val bottomInsetPx = maxOf(imeBottomPx, navigationBars.getBottom(this))
+                            val availableHeightPx = (
+                                windowHeightPx - bottomInsetPx - bounds.bottom - gapPx - bottomMarginPx
+                                ).coerceAtLeast(0)
+                            val targetWidthPx = bounds.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+                            if (availableHeightPx <= 0 || targetWidthPx <= 0) {
+                                return@layout layout(0, 0) {}
+                            }
+                            val targetHeightPx = minOf(maxDropdownHeightPx, availableHeightPx)
+                                .coerceIn(constraints.minHeight, constraints.maxHeight)
+                            val placeable = measurable.measure(
+                                constraints.copy(
+                                    minWidth = targetWidthPx,
+                                    maxWidth = targetWidthPx,
+                                    minHeight = targetHeightPx,
+                                    maxHeight = targetHeightPx,
+                                ),
+                            )
+                            layout(placeable.width, placeable.height) {
+                                placeable.placeRelative(0, 0)
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -304,8 +340,10 @@ internal fun ChatSearchInline(
 @Composable
 private fun InlineSearchInput(
     state: InlineSearchState,
-    imeVisible: Boolean,
+    imeInsets: WindowInsets,
+    textInputOwner: TextInputOwner,
     onCollapse: () -> Unit,
+    onFocusLost: () -> Unit,
     onQueryChange: (String) -> Unit,
     onSelectResult: (InlineSearchResultItem) -> Unit,
     onSearchImmediate: () -> Unit,
@@ -314,10 +352,13 @@ private fun InlineSearchInput(
     val textFieldState = remember { TextFieldState(initialText = state.query) }
     val latestState by rememberUpdatedState(state)
     val latestOnQueryChange by rememberUpdatedState(onQueryChange)
+    val latestOnCollapse by rememberUpdatedState(onCollapse)
+    val latestOnFocusLost by rememberUpdatedState(onFocusLost)
     val focusRequester = remember { FocusRequester() }
+    val focusToken = remember { Any() }
+    val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var hadFocus by remember { mutableStateOf(false) }
-    var imeSeenOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(textFieldState) {
         snapshotFlow { textFieldState.text.toString() }.collect { text ->
@@ -329,15 +370,30 @@ private fun InlineSearchInput(
         focusRequester.requestFocus()
         keyboardController?.show()
     }
-    LaunchedEffect(imeVisible, hadFocus) {
-        if (hadFocus && imeVisible) {
-            imeSeenOpen = true
-        } else if (hadFocus && imeSeenOpen) {
-            onCollapse()
-        }
+    LaunchedEffect(imeInsets, density) {
+        var imeSeenOpen = false
+        snapshotFlow { hadFocus to (imeInsets.getBottom(density) > 0) }
+            .distinctUntilChanged()
+            .collect { (focused, imeVisible) ->
+                if (!focused) {
+                    imeSeenOpen = false
+                } else if (imeVisible) {
+                    imeSeenOpen = true
+                } else if (imeSeenOpen) {
+                    imeSeenOpen = false
+                    latestOnCollapse()
+                }
+            }
     }
-    DisposableEffect(keyboardController) {
-        onDispose { keyboardController?.hide() }
+    DisposableEffect(keyboardController, textInputOwner) {
+        onDispose {
+            if (textInputOwner.active == TextInputTarget.DrawerSearch ||
+                textInputOwner.active == TextInputTarget.None
+            ) {
+                keyboardController?.hide()
+            }
+            textInputOwner.release(TextInputTarget.DrawerSearch, focusToken)
+        }
     }
 
     fun submitFirstResult() {
@@ -355,11 +411,16 @@ private fun InlineSearchInput(
         modifier = modifier
             .focusRequester(focusRequester)
             .onFocusChanged { focus ->
+                textInputOwner.onFocusChanged(
+                    target = TextInputTarget.DrawerSearch,
+                    focused = focus.isFocused,
+                    token = focusToken,
+                )
                 if (focus.isFocused) {
                     hadFocus = true
                 } else if (hadFocus) {
                     hadFocus = false
-                    onCollapse()
+                    latestOnFocusLost()
                 }
             }
             .onPreviewKeyEvent { event ->
@@ -398,7 +459,6 @@ private fun InlineSearchInput(
 @Composable
 private fun InlineSearchResultsDropdown(
     state: InlineSearchState,
-    dropdownHeight: Dp,
     onSelectResult: (InlineSearchResultItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -415,7 +475,7 @@ private fun InlineSearchResultsDropdown(
     val scrollbarTrackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
 
     Surface(
-        modifier = modifier.height(dropdownHeight),
+        modifier = modifier,
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
