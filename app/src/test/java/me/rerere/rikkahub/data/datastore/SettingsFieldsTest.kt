@@ -80,6 +80,7 @@ class SettingsFieldsTest {
         assertEquals(true, settings.enableLeftDrawerSwipe)
         assertEquals(false, settings.enableRightBrowserSwipe)
         assertEquals(8080, settings.webServerPort)
+        assertEquals(false, settings.onboardingCompleted)
     }
 
     @Test
@@ -224,6 +225,7 @@ private val SAMPLE = Settings(
     hermesBotChatSessions = mapOf("00000000-0000-0000-0000-000000000031|default" to "local-bot-1"),
     hermesFavoriteModels = mapOf("00000000-0000-0000-0000-000000000031|default" to listOf("alibaba-cn/deepseek-v4.1-flash-1017")),
     hermesFavoriteModelsDirty = setOf("00000000-0000-0000-0000-000000000031|default"),
+    onboardingCompleted = true,
 )
 
 private val STORED_KEYS = setOf(
@@ -284,4 +286,5 @@ private val STORED_KEYS = setOf(
     "hermes_bot_chat_sessions",
     "hermes_favorite_models",
     "hermes_favorite_models_dirty",
+    "onboarding_completed",
 )

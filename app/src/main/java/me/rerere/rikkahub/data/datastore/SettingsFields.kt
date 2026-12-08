@@ -223,6 +223,9 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
                     .orEmpty()
             },
         ),
+
+        // 首次安装引导
+        plain(ONBOARDING_COMPLETED, Settings::onboardingCompleted) { copy(onboardingCompleted = it) },
     )
 }
 

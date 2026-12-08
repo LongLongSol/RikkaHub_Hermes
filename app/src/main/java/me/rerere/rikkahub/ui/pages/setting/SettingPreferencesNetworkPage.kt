@@ -3,20 +3,28 @@ package me.rerere.rikkahub.ui.pages.setting
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -31,13 +39,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesAuthClient
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ui.toast.ToastType
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -45,14 +58,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.hermes.HermesConnectResult
+import me.rerere.rikkahub.data.hermes.HermesGatewayInput
+import me.rerere.rikkahub.data.hermes.completeHermesOnboarding
+import me.rerere.rikkahub.data.hermes.findPrimaryHermesProvider
+import me.rerere.rikkahub.data.hermes.localizedMessage
 import me.rerere.rikkahub.data.remote.toProxyOrNull
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
@@ -66,8 +87,35 @@ private const val PROXY_TEST_URL = "https://www.google.com/generate_204"
 
 @Composable
 fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
+    val context = LocalContext.current.applicationContext
     val httpClient = koinInject<OkHttpClient>()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val defaultHermesUrl = remember { ProviderSetting.Hermes().baseUrl }
+    val hermesProvider = remember(settings, credVersion) {
+        findPrimaryHermesProvider(settings, context)
+    }
+    val storedHermesCredential = remember(hermesProvider?.id, credVersion) {
+        hermesProvider?.let { HermesCredentialStore.forContext(context).load(it.id.toString()) }
+    }
+    var hermesServerUrl by remember(hermesProvider?.id, hermesProvider?.baseUrl) {
+        mutableStateOf(hermesProvider?.baseUrl?.takeIf { it.isNotBlank() } ?: defaultHermesUrl)
+    }
+    var hermesUsername by remember(hermesProvider?.id, storedHermesCredential?.username) {
+        mutableStateOf(storedHermesCredential?.username.orEmpty())
+    }
+    var hermesPassword by remember(hermesProvider?.id, storedHermesCredential?.password) {
+        mutableStateOf(storedHermesCredential?.password.orEmpty())
+    }
+    var hermesPasswordVisible by remember { mutableStateOf(false) }
+    var hermesConnecting by remember { mutableStateOf(false) }
+    var hermesConnectResult by remember { mutableStateOf<HermesConnectResult?>(null) }
+    val hermesServerUrlInvalid = hermesServerUrl.isNotBlank() && !HermesAuthClient.isValidServerUrl(hermesServerUrl)
+    val canConnectHermes = !hermesConnecting &&
+        hermesServerUrl.isNotBlank() &&
+        hermesUsername.isNotBlank() &&
+        hermesPassword.isNotEmpty()
+
     var userAgent by remember(settings.networkSetting.userAgent) {
         mutableStateOf(settings.networkSetting.userAgent)
     }
@@ -92,6 +140,29 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     val resources = LocalResources.current
     val toaster = LocalToaster.current
     var proxyTesting by remember { mutableStateOf(false) }
+
+    fun connectHermes() {
+        if (hermesConnecting) return
+        hermesConnecting = true
+        hermesConnectResult = null
+        scope.launch {
+            val result = completeHermesOnboarding(
+                HermesGatewayInput(
+                    serverUrl = hermesServerUrl,
+                    username = hermesUsername,
+                    password = hermesPassword,
+                )
+            )
+            hermesConnectResult = result
+            hermesConnecting = false
+            if (result is HermesConnectResult.Success) {
+                toaster.show(
+                    resources.getString(R.string.hermes_gateway_status_connected_user, result.username),
+                    type = ToastType.Success,
+                )
+            }
+        }
+    }
 
     fun updateUserAgent(value: String) {
         userAgent = value
@@ -276,6 +347,189 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            item(key = "hermesGateway") {
+                val failureResult = hermesConnectResult as? HermesConnectResult.Failure
+                val successResult = hermesConnectResult as? HermesConnectResult.Success
+                val connectedUsername = successResult?.username
+                    ?: storedHermesCredential?.username?.takeIf { it.isNotBlank() }
+                val hasLegacyToken = connectedUsername == null && hermesProvider?.apiKey?.isNotBlank() == true
+                val isConnected = !hermesConnecting && failureResult == null &&
+                    (connectedUsername != null || hasLegacyToken)
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CardGroup(
+                        title = {
+                            Text(stringResource(R.string.setting_page_preferences_network_hermes_gateway))
+                        },
+                    ) {
+                        item(
+                            leadingContent = {
+                                when {
+                                    hermesConnecting -> ContainedLoadingIndicator(modifier = Modifier.size(40.dp))
+                                    failureResult != null -> CardGroupIcon(
+                                        icon = HugeIcons.Alert01,
+                                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                    isConnected -> CardGroupIcon(
+                                        icon = HugeIcons.ServerStack01,
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    else -> CardGroupIcon(
+                                        icon = HugeIcons.ServerStack01,
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            headlineContent = {
+                                when {
+                                    hermesConnecting -> Text(stringResource(R.string.hermes_gateway_status_connecting))
+                                    failureResult != null -> Text(
+                                        text = stringResource(R.string.hermes_gateway_status_failed),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    connectedUsername != null -> Text(
+                                        stringResource(R.string.hermes_gateway_status_connected_user, connectedUsername)
+                                    )
+                                    hasLegacyToken -> Text(stringResource(R.string.hermes_gateway_status_connected))
+                                    else -> Text(stringResource(R.string.hermes_gateway_status_disconnected))
+                                }
+                            },
+                            supportingContent = {
+                                when {
+                                    hermesConnecting -> Text(
+                                        stringResource(R.string.hermes_gateway_status_connecting_desc)
+                                    )
+                                    failureResult != null -> Text(
+                                        text = failureResult.localizedMessage(),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    connectedUsername != null -> Text(
+                                        hermesProvider?.baseUrl?.takeIf { it.isNotBlank() }
+                                            ?: hermesServerUrl.trim()
+                                    )
+                                    hasLegacyToken -> Text(
+                                        stringResource(R.string.hermes_gateway_status_legacy_token)
+                                    )
+                                    else -> Text(
+                                        stringResource(R.string.hermes_gateway_status_disconnected_desc)
+                                    )
+                                }
+                            },
+                        )
+
+                        formItem(
+                            headlineContent = { Text(stringResource(R.string.hermes_server_url)) },
+                        ) {
+                            OutlinedTextField(
+                                value = hermesServerUrl,
+                                onValueChange = { hermesServerUrl = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !hermesConnecting,
+                                placeholder = { Text(defaultHermesUrl) },
+                                isError = hermesServerUrlInvalid,
+                                supportingText = if (hermesServerUrlInvalid) {
+                                    { Text(stringResource(R.string.hermes_gateway_error_invalid_url)) }
+                                } else null,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next,
+                                ),
+                                singleLine = true,
+                            )
+                        }
+
+                        formItem(
+                            headlineContent = { Text(stringResource(R.string.hermes_username)) },
+                        ) {
+                            OutlinedTextField(
+                                value = hermesUsername,
+                                onValueChange = { hermesUsername = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !hermesConnecting,
+                                placeholder = {
+                                    Text(stringResource(R.string.hermes_gateway_username_placeholder))
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                singleLine = true,
+                            )
+                        }
+
+                        formItem(
+                            headlineContent = { Text(stringResource(R.string.hermes_password)) },
+                        ) {
+                            OutlinedTextField(
+                                value = hermesPassword,
+                                onValueChange = { hermesPassword = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !hermesConnecting,
+                                placeholder = {
+                                    Text(stringResource(R.string.hermes_gateway_password_placeholder))
+                                },
+                                visualTransformation = if (hermesPasswordVisible) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = { hermesPasswordVisible = !hermesPasswordVisible },
+                                    ) {
+                                        Icon(
+                                            imageVector = if (hermesPasswordVisible) {
+                                                HugeIcons.ViewOff
+                                            } else {
+                                                HugeIcons.View
+                                            },
+                                            contentDescription = null,
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done,
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = {
+                                        if (canConnectHermes) connectHermes()
+                                    },
+                                ),
+                                singleLine = true,
+                            )
+                        }
+
+                        formItem {
+                            Button(
+                                onClick = ::connectHermes,
+                                enabled = canConnectHermes,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (hermesConnecting) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center,
+                                    ) {
+                                        LoadingIndicator(modifier = Modifier.size(20.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(stringResource(R.string.hermes_gateway_status_connecting))
+                                    }
+                                } else {
+                                    Text(stringResource(R.string.hermes_gateway_connect))
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.setting_page_preferences_network_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+            }
             item {
                 CardGroup {
                     switchItem(

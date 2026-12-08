@@ -67,10 +67,7 @@ import androidx.compose.ui.util.fastForEachIndexed
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.toast.ToastType
 import kotlin.uuid.Uuid
-import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
-import me.rerere.rikkahub.data.hermes.HermesAuthManager
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowRight01
@@ -80,7 +77,6 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Search01
-import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkahub.R
@@ -88,8 +84,6 @@ import me.rerere.rikkahub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.RECOMMENDED_PROVIDERS
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.model.isHermesAssistant
-import me.rerere.rikkahub.data.model.providersForAssistant
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
@@ -117,9 +111,10 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     var searchQuery by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ProviderSetting?>(null) }
     val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
-    val isHermesAssistant = remember(settings, currentAssistant) { settings.isHermesAssistant(currentAssistant) }
-    val scopedProviders = remember(settings, currentAssistant) { settings.providersForAssistant(currentAssistant) }
-    val hasHermesProvider = remember(settings.providers) { settings.providers.any { it is ProviderSetting.Hermes } }
+    // Hermes 网关配置已迁移至「网络」设置页；数据层继续保留 ProviderSetting.Hermes，仅从提供商列表移除展示。
+    val visibleProviders = remember(settings.providers) {
+        settings.providers.filter { it !is ProviderSetting.Hermes }
+    }
 
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
@@ -135,11 +130,11 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
         }
     }
 
-    val filteredProviders = remember(scopedProviders, searchQuery) {
+    val filteredProviders = remember(visibleProviders, searchQuery) {
         if (searchQuery.isBlank()) {
-            scopedProviders
+            visibleProviders
         } else {
-            scopedProviders.filter { provider ->
+            visibleProviders.filter { provider ->
                 provider.name.contains(searchQuery, ignoreCase = true)
             }
         }
@@ -177,23 +172,18 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                     BackButton()
                 },
                 actions = {
-                    if (!isHermesAssistant) {
-                        // 推荐提供商保留固定 id，读盘后才能按 id 补回不落盘的描述
-                        RecommendProviderButton(
-                            addedIds = settings.providers.map { it.id }.toSet(),
-                        ) { provider ->
-                            addProvider(provider.copyProvider())
-                        }
-                        ImportProviderButton {
-                            if (it !is ProviderSetting.Hermes) {
-                                addProvider(it.copyProvider(Uuid.random()))
-                            }
+                    // 推荐提供商保留固定 id，读盘后才能按 id 补回不落盘的描述
+                    RecommendProviderButton(
+                        addedIds = settings.providers.map { it.id }.toSet(),
+                    ) { provider ->
+                        addProvider(provider.copyProvider())
+                    }
+                    ImportProviderButton {
+                        if (it !is ProviderSetting.Hermes) {
+                            addProvider(it.copyProvider(Uuid.random()))
                         }
                     }
-                    AddButton(
-                        hermesOnly = isHermesAssistant,
-                        includeHermesOption = isHermesAssistant || !hasHermesProvider,
-                    ) { provider ->
+                    AddButton { provider ->
                         addProvider(provider)
                         navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
                     }
@@ -259,11 +249,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                                 .fillMaxWidth()
                                 .then(longPressReorder(isDragging, enabled = searchQuery.isBlank())),
                             provider = provider,
-                            enabledChatModelCount = if (provider is ProviderSetting.Hermes) {
-                                null
-                            } else {
-                                provider.models.count { it.id !in currentAssistant.disabledChatModelIds }
-                            },
+                            enabledChatModelCount = provider.models.count { it.id !in currentAssistant.disabledChatModelIds },
                             onClick = {
                                 navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
                             },
@@ -604,26 +590,17 @@ private fun handleImageQRCode(
 // 新建时只选类型，其余配置到详情页里填
 @Composable
 private fun AddButton(
-    hermesOnly: Boolean = false,
-    includeHermesOption: Boolean = true,
     onAdd: (ProviderSetting) -> Unit,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    val templates = remember(hermesOnly, includeHermesOption) {
-        if (hermesOnly) {
-            listOf<ProviderSetting>(ProviderSetting.Hermes())
-        } else {
-            buildList<ProviderSetting> {
-                add(ProviderSetting.OpenAI())
-                add(ProviderSetting.Google())
-                add(ProviderSetting.Claude())
-                add(ProviderSetting.ChatGPT())
-                add(ProviderSetting.Grok())
-                if (includeHermesOption) {
-                    add(ProviderSetting.Hermes())
-                }
-            }
-        }
+    val templates = remember {
+        listOf<ProviderSetting>(
+            ProviderSetting.OpenAI(),
+            ProviderSetting.Google(),
+            ProviderSetting.Claude(),
+            ProviderSetting.ChatGPT(),
+            ProviderSetting.Grok(),
+        )
     }
 
     IconButton(
@@ -657,15 +634,7 @@ private fun AddButton(
                         Surface(
                             onClick = {
                                 showSheet = false
-                                val created = if (template is ProviderSetting.Hermes) {
-                                    template.copyProvider(
-                                        id = Uuid.random(),
-                                        models = listOf(Model(modelId = "hermes", displayName = "Hermes")),
-                                    )
-                                } else {
-                                    template.copyProvider(Uuid.random())
-                                }
-                                onAdd(created)
+                                onAdd(template.copyProvider(Uuid.random()))
                             },
                             shape = cardGroupItemShape(index, templates.size),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -678,30 +647,15 @@ private fun AddButton(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 val typeName = template.typeName()
-                                if (template is ProviderSetting.Hermes) {
-                                    Icon(
-                                        imageVector = HugeIcons.ServerStack01,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(40.dp),
-                                    )
-                                } else {
-                                    AutoAIIcon(
-                                        name = typeName,
-                                        modifier = Modifier.size(40.dp)
-                                    )
-                                }
+                                AutoAIIcon(
+                                    name = typeName,
+                                    modifier = Modifier.size(40.dp)
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = typeName,
                                         style = MaterialTheme.typography.titleMediumEmphasized,
                                     )
-                                    if (template is ProviderSetting.Hermes) {
-                                        Text(
-                                            text = stringResource(R.string.setting_provider_hermes_desc),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
                                 }
                                 Icon(HugeIcons.ArrowRight01, contentDescription = null)
                             }
@@ -732,16 +686,6 @@ private fun ProviderItem(
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
-    val hermesConnection = remember(provider, credVersion) {
-        if (provider is ProviderSetting.Hermes) {
-            val cred = HermesCredentialStore.forContext(context).load(provider.id.toString())
-            HermesAuthManager.describeConnection(cred, provider.apiKey)
-        } else {
-            null
-        }
-    }
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),
@@ -759,18 +703,10 @@ private fun ProviderItem(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (provider is ProviderSetting.Hermes) {
-                Icon(
-                    imageVector = HugeIcons.ServerStack01,
-                    contentDescription = null,
-                    modifier = Modifier.size(40.dp),
-                )
-            } else {
-                AutoAIIcon(
-                    name = provider.name,
-                    modifier = Modifier.size(40.dp)
-                )
-            }
+            AutoAIIcon(
+                name = provider.name,
+                modifier = Modifier.size(40.dp)
+            )
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -783,11 +719,7 @@ private fun ProviderItem(
                 )
                 ProvideTextStyle(MaterialTheme.typography.labelSmall) {
                     CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
-                        if (provider is ProviderSetting.Hermes) {
-                            Text(stringResource(R.string.setting_provider_hermes_desc))
-                        } else {
-                            provider.shortDescription()
-                        }
+                        provider.shortDescription()
                     }
                 }
                 FlowRow(
@@ -797,29 +729,21 @@ private fun ProviderItem(
                     Tag(type = if (provider.enabled) TagType.SUCCESS else TagType.WARNING) {
                         Text(stringResource(if (provider.enabled) R.string.setting_provider_page_enabled else R.string.setting_provider_page_disabled))
                     }
-                    if (hermesConnection != null) {
-                        Tag(type = if (hermesConnection.connected) TagType.SUCCESS else TagType.WARNING) {
-                            val label = hermesConnection.accountLabel?.let { "${hermesConnection.statusLabel} · $it" }
-                                ?: hermesConnection.statusLabel
-                            Text(label)
-                        }
-                    } else {
-                        Tag(type = TagType.INFO) {
-                            Text(
-                                if (enabledChatModelCount != null && enabledChatModelCount != provider.models.size) {
-                                    stringResource(
-                                        R.string.setting_provider_page_model_selected_count,
-                                        enabledChatModelCount,
-                                        provider.models.size,
-                                    )
-                                } else {
-                                    stringResource(
-                                        R.string.setting_provider_page_model_count,
-                                        provider.models.size,
-                                    )
-                                }
-                            )
-                        }
+                    Tag(type = TagType.INFO) {
+                        Text(
+                            if (enabledChatModelCount != null && enabledChatModelCount != provider.models.size) {
+                                stringResource(
+                                    R.string.setting_provider_page_model_selected_count,
+                                    enabledChatModelCount,
+                                    provider.models.size,
+                                )
+                            } else {
+                                stringResource(
+                                    R.string.setting_provider_page_model_count,
+                                    provider.models.size,
+                                )
+                            }
+                        )
                     }
                     if (provider.name == "AiHubMix") {
                         Tag(type = TagType.INFO) {

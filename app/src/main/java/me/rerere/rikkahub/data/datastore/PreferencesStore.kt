@@ -199,6 +199,9 @@ class SettingsStore internal constructor(
         val HERMES_FAVORITE_MODELS = stringPreferencesKey("hermes_favorite_models")
         val HERMES_FAVORITE_MODELS_DIRTY = stringPreferencesKey("hermes_favorite_models_dirty")
 
+        // 首次安装引导完成标记
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
             require(!settings.init) { "Cannot restore uninitialized settings" }

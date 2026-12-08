@@ -71,6 +71,13 @@ data class HermesPasswordLoginResult(
 /** 服务端拒绝用户名或密码（HTTP 401/403）时抛出，提示用户检查账号密码，避免重连循环死刷登录接口。 */
 class HermesAuthException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
+/** 服务端返回非 401/403 的业务或 HTTP 错误（如 404/429/5xx 或响应缺少会话令牌）时抛出。 */
+class HermesServerException(
+    val statusCode: Int? = null,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 interface HermesSecretCipher {
     fun encrypt(plaintext: ByteArray): ByteArray
     fun decrypt(ciphertext: ByteArray): ByteArray
@@ -354,7 +361,7 @@ object HermesAuthClient {
                     ?: obj?.string("session_token")
                     ?: obj?.string("token")
                     ?: extractCookieValue(res.headers("Set-Cookie"), "hermes_session_at")
-                    ?: throw IOException("登录成功，但服务端未返回会话令牌")
+                    ?: throw HermesServerException(res.code, "登录成功，但服务端未返回会话令牌")
                 val resolvedUser = obj?.string("username")
                     ?: obj?.string("user_id")
                     ?: parseBasicTokenSub(sessionToken)
@@ -486,10 +493,10 @@ object HermesAuthClient {
         return when (code) {
             401 -> HermesAuthException("用户名或密码错误（HTTP 401）")
             403 -> HermesAuthException(detail ?: "服务端拒绝账号密码登录（HTTP 403）")
-            404 -> IOException("该服务器未启用账号密码登录（HTTP 404）")
-            429 -> IOException("登录尝试过于频繁，请稍后再试（HTTP 429）")
-            503 -> IOException("认证服务暂时不可达（HTTP 503）")
-            else -> IOException(detail?.let { "登录失败（HTTP $code）：$it" } ?: "登录失败：HTTP $code")
+            404 -> HermesServerException(code, "该服务器未启用账号密码登录（HTTP 404）")
+            429 -> HermesServerException(code, "登录尝试过于频繁，请稍后再试（HTTP 429）")
+            503 -> HermesServerException(code, "认证服务暂时不可达（HTTP 503）")
+            else -> HermesServerException(code, detail?.let { "登录失败（HTTP $code）：$it" } ?: "登录失败：HTTP $code")
         }
     }
 
@@ -508,6 +515,7 @@ object HermesAuthClient {
 
     private fun wrapNetworkError(prefix: String, e: IOException): IOException = when (e) {
         is HermesAuthException -> e
+        is HermesServerException -> e
         is SocketTimeoutException -> IOException("$prefix：连接超时，请检查服务器地址和网络", e)
         is UnknownHostException -> IOException("$prefix：无法解析服务器域名，请检查地址和网络", e)
         is ConnectException -> IOException("$prefix：服务器不可达或拒绝连接，请检查地址和网络", e)

@@ -343,6 +343,11 @@ class RouteActivity : ComponentActivity() {
             }
         )
 
+        // TODO(k30a): 首次安装引导页挂接点（欢迎页方案定稿后在此接入，当前不做跳转）：
+        //  1. 在 settings 加载完成后（!settings.init），调用 shouldShowOnboarding(settings) 判断是否需要展示两屏 Hermes 网关引导；
+        //  2. 将引导页挂载在首页之上（如在下方 Box 内覆盖或新增 Screen.Onboarding 路由并保证不破坏 pendingIntents）；
+        //  3. 引导页提交时调用 completeHermesOnboarding(HermesGatewayInput(serverUrl, username, password))，
+        //     成功后自动落盘 onboardingCompleted = true，shouldShowOnboarding(settings) 随即变为 false。
         val backStack = rememberNavBackStack(startScreen)
         SideEffect {
             navStack = backStack
