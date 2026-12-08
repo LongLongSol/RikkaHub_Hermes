@@ -1631,9 +1631,14 @@ class ChatService(
         val settings = settingsStore.awaitLoaded()
         val current = getConversation(conversationId)
         val hermesTarget = current?.let { settings.resolveHermesTarget(it) }
-        val resolvedTitle = if (hermesTarget != null && hermesSessionHub.isHermesBound(conversationId)) {
+        val sideQuestion = hermesSessionHub.sideQuestionFor(conversationId)
+        val resolvedTitle = if (hermesTarget != null && (hermesSessionHub.isHermesBound(conversationId) || sideQuestion != null)) {
             try {
-                hermesSessionHub.renameRemote(conversationId, hermesTarget, title)
+                if (sideQuestion != null) {
+                    hermesSessionHub.renameSideQuestion(sideQuestion, hermesTarget, title).title
+                } else {
+                    hermesSessionHub.renameRemote(conversationId, hermesTarget, title)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 addError(e, conversationId, title = "重命名 Hermes 会话失败")
@@ -1765,8 +1770,10 @@ class ChatService(
         val settings = settingsStore.awaitLoaded()
         val existing = getConversation(conversationId)
         val hermesTarget = existing?.let { settings.resolveHermesTarget(it) }
-        val isHermes = hermesTarget != null || hermesSessionHub.isHermesBound(conversationId)
-        if (hermesTarget != null && hermesSessionHub.isHermesBound(conversationId)) {
+        val sideQuestion = hermesSessionHub.sideQuestionFor(conversationId)
+        val hasRemoteHermes = hermesSessionHub.isHermesBound(conversationId) || sideQuestion != null
+        val isHermes = hermesTarget != null || hasRemoteHermes
+        if (hermesTarget != null && hasRemoteHermes) {
             stopGeneration(conversationId)
             try {
                 hermesSessionHub.deleteRemote(conversationId, hermesTarget)

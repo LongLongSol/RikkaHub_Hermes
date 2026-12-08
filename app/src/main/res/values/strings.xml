@@ -2042,6 +2042,10 @@
   <string name="right_browser_action_new_side_question">New side question</string>
   <string name="right_browser_side_question_tab_limit">You can open up to %1$d side question tabs at once. Close one first.</string>
   <string name="right_browser_btw_hermes_disconnected">Current conversation is not connected to Hermes</string>
+  <string name="right_browser_btw_empty">No side questions yet</string>
+  <string name="right_browser_btw_sync_failed_empty">Unable to fetch side questions (may not be up to date)</string>
+  <string name="right_browser_btw_stale_cache_notice">Sync failed; showing local cache (may not be up to date)</string>
+  <string name="right_browser_btw_retry">Retry</string>
   <string name="chat_empty_greeting_morning_1">Before the mist lifts, leave a mark.</string>
   <string name="chat_empty_greeting_morning_2">First light breaks; anything may begin.</string>
   <string name="chat_empty_greeting_morning_3">Fresh paper, cool air from afar.</string>

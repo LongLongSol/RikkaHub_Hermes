@@ -224,10 +224,14 @@ class ChatDrawerVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    // 侧问会话 ID 集合：随索引实时变化（新建/提升/删除都立即生效），左屏据此过滤。
-    private val sideQuestionConversationIds: Flow<Set<String>> =
+    // 侧问会话 ID 集合（同时按 serverSessionId 与本机 conversationId 过滤）：
+    // 随服务端 session.list 推导与本地操作实时变化，跨设备一致。
+    private val sideQuestionExclusions: Flow<Pair<Set<String>, Set<String>>> =
         hermesSessionHub.sideQuestions.all
-            .map { entries -> SideQuestionListFilter.excludedConversationIds(entries) }
+            .map { entries ->
+                SideQuestionListFilter.excludedConversationIds(entries) to
+                    SideQuestionListFilter.excludedServerSessionIds(entries)
+            }
             .distinctUntilChanged()
 
     private val hermesProjectsStore = HermesProjectsStore(context, settingsStore, httpClient)
@@ -401,6 +405,7 @@ class ChatDrawerVM(
 
     private data class DrawerFilterState(
         val sideQuestionIds: Set<String>,
+        val sideQuestionServerIds: Set<String>,
         val botIds: Set<String>,
         val hermesScoped: HermesScopedSessionFilter,
         val useServerProjects: Boolean,
@@ -409,14 +414,15 @@ class ChatDrawerVM(
     )
 
     private val drawerFilterState: Flow<DrawerFilterState> = combine(
-        sideQuestionConversationIds,
+        sideQuestionExclusions,
         botChatIds,
         hermesScopedSessionFilter,
         useHermesServerProjects,
         _hermesFlagsState,
-    ) { sideQuestionIds, botIds, hermesScoped, useServerProjects, flagsState ->
+    ) { (sideQuestionIds, sideQuestionServerIds), botIds, hermesScoped, useServerProjects, flagsState ->
         DrawerFilterState(
             sideQuestionIds = sideQuestionIds,
+            sideQuestionServerIds = sideQuestionServerIds,
             botIds = botIds,
             hermesScoped = hermesScoped,
             useServerProjects = useServerProjects,
@@ -465,7 +471,9 @@ class ChatDrawerVM(
                                     conversationId = conversation.id,
                                     scoped = filter.hermesScoped,
                                 )
-                            !isArchived && !isPinned && !isScopedToProject &&
+                            val isSideQuestionByServerId =
+                                binding != null && binding.serverSessionId in filter.sideQuestionServerIds
+                            !isArchived && !isPinned && !isScopedToProject && !isSideQuestionByServerId &&
                                 SideQuestionListFilter.isVisibleInConversationList(
                                     conversation.id.toString(),
                                     filter.sideQuestionIds,
