@@ -6,7 +6,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,6 +68,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -214,11 +217,17 @@ internal fun ChatSearchInline(
         contentAlignment = Alignment.CenterStart,
     ) {
         if (state.expanded) {
-            // 展开时拦截整条搜索胶囊的点击，避免左侧 16dp 留白穿透点到被覆盖的头像按钮。
+            // 展开时拦截整条搜索胶囊的点击，避免留白穿透到外层收起遮罩或被覆盖的按钮。
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clickable(interactionSource = null, indication = null, onClick = {}),
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            waitForUpOrCancellation()?.consume()
+                        }
+                    },
             )
         }
         if (inputReady) {

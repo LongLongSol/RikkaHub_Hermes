@@ -31,6 +31,7 @@ import androidx.compose.foundation.gestures.awaitHorizontalPointerSlopOrCancella
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -224,6 +225,8 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
@@ -279,8 +282,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         windowAdaptiveInfo.width > windowAdaptiveInfo.height && windowAdaptiveInfo.width >= 1100.dp
     val useCenterSearch = isBigScreen || LocalConfiguration.current.smallestScreenWidthDp >= 600
 
-    // Handle back press when drawer is open
-    BackHandler(enabled = drawerState.isOpen) {
+    val searchAnchors = remember { ChatSearchAnchors() }
+    val searchState = drawerVm.inlineSearchState.collectAsStateWithLifecycle()
+    val searchExpanded by remember(searchState) { derivedStateOf { searchState.value.expanded } }
+
+    // Handle back press when drawer is open (search collapse takes priority while expanded)
+    BackHandler(enabled = drawerState.isOpen && !searchExpanded) {
         scope.launch {
             drawerState.close()
         }
@@ -295,10 +302,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
             drawerVm.refreshHermes()
         }
     }
-
-    val searchAnchors = remember { ChatSearchAnchors() }
-    val searchState = drawerVm.inlineSearchState.collectAsStateWithLifecycle()
-    val searchExpanded by remember(searchState) { derivedStateOf { searchState.value.expanded } }
 
     var rightBrowserPresentation by rememberSaveable {
         mutableStateOf(
@@ -659,7 +662,7 @@ private fun BoxScope.ChatSearchOverlay(
     val leading = (if (useCenterSearch) anchors.hamburger else anchors.avatar) ?: return
     val tray = anchors.tray ?: return
     val leadingOnLeft = leading.center.x < tray.center.x
-    // 平板端保持外切于左右顶栏按钮；手机端从左锚点外缘延到右侧按钮外缘，覆盖两端按钮。
+    // 平板端保持外切于左右顶栏按钮；手机端从左锚点外缘延到最右侧切换按钮外缘，覆盖两端及中间按钮。
     val leftEdge = if (useCenterSearch) {
         if (leadingOnLeft) leading.right else tray.right
     } else {
@@ -670,13 +673,51 @@ private fun BoxScope.ChatSearchOverlay(
     } else {
         if (leadingOnLeft) tray.right else leading.right
     }
-    val left = (leftEdge - origin.x).roundToInt()
-    val right = (rightEdge - origin.x).roundToInt()
+    val left = if (useCenterSearch) {
+        (leftEdge - origin.x).roundToInt()
+    } else {
+        floor(leftEdge - origin.x).toInt()
+    }
+    val right = if (useCenterSearch) {
+        (rightEdge - origin.x).roundToInt()
+    } else {
+        ceil(rightEdge - origin.x).toInt()
+    }
     if (right <= left) return
 
     val density = LocalDensity.current
     val buttonSize = with(density) { ChatTopBarButtonSize.roundToPx() }
     val top = (tray.center.y - origin.y - buttonSize / 2f).roundToInt()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val collapseSearch by rememberUpdatedState(
+        newValue = {
+            if (drawerVm.inlineSearchState.value.expanded) {
+                drawerVm.collapseInlineSearch()
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
+        },
+    )
+
+    if (state.expanded) {
+        // 展开态拦截搜索条与预览窗之外的点击，优先收起搜索且不穿透触发底层动作。
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val up = waitForUpOrCancellation()
+                        if (up != null) {
+                            up.consume()
+                            collapseSearch()
+                        }
+                    }
+                },
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -686,12 +727,12 @@ private fun BoxScope.ChatSearchOverlay(
     ) {
         ChatSearchInline(
             state = state,
-            onCollapse = drawerVm::collapseInlineSearch,
+            onCollapse = { collapseSearch() },
             onQueryChange = { query ->
                 if (drawerVm.inlineSearchState.value.expanded) drawerVm.onInlineSearchQueryChange(query)
             },
             onSelectResult = { item ->
-                drawerVm.collapseInlineSearch()
+                collapseSearch()
                 drawerVm.openInlineSearchResult(item, onOpenResult)
             },
             onSearchImmediate = drawerVm::searchInlineImmediately,
@@ -1312,6 +1353,7 @@ private fun ChatPageContent(
                         hermesSessionMetrics = hermesSessionMetrics,
                         conversation = conversation,
                         centerSearchActive = showCenterSearch && searchActive,
+                        trayCovered = !showCenterSearch && searchActive,
                         searchAnchors = searchAnchors,
                         onToggleLeftDrawer = onToggleLeftDrawer,
                         hazeState = hazeState,
@@ -1922,6 +1964,7 @@ private fun TopBar(
     hermesSessionMetrics: HermesSessionMetrics?,
     conversation: Conversation,
     centerSearchActive: Boolean,
+    trayCovered: Boolean,
     searchAnchors: ChatSearchAnchors,
     onToggleLeftDrawer: () -> Unit,
     hazeState: HazeState,
@@ -2034,11 +2077,13 @@ private fun TopBar(
                 hazeState = hazeState,
                 displaySetting = settings.displaySetting,
                 showBackground = showCapsuleBackground,
-                modifier = Modifier.reportRootBounds { searchAnchors.tray = it },
+                modifier = Modifier
+                    .reportRootBounds { searchAnchors.tray = it }
+                    .alpha(if (trayCovered) 0f else 1f),
             ) {
                 ChatPageMenu(
                     enabled = conversation.messageNodes.isNotEmpty() || conversation.title.isNotBlank(),
-                    searchActive = centerSearchActive,
+                    searchActive = centerSearchActive || trayCovered,
                     onShowOverview = onShowOverview,
                     onToggleRightBrowser = onToggleRightBrowser,
                     onExport = onExport,
