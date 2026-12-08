@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -31,8 +30,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -40,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,7 +48,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
@@ -93,9 +90,9 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Search01
+import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.modifier.shimmer
 import kotlin.math.roundToInt
@@ -104,7 +101,7 @@ import kotlin.uuid.Uuid
 internal const val INLINE_SEARCH_MAX_RESULTS = 20
 private const val INLINE_SEARCH_VISIBLE_ROWS = 3
 private const val SEARCH_WINGS_DURATION_MS = 220
-private const val SEARCH_ICON_DURATION_MS = 40
+private const val SEARCH_ICON_DURATION_MS = 80
 
 internal val ChatTopBarButtonSize = 48.dp
 internal val ChatTopBarIconSize = 24.dp
@@ -142,6 +139,21 @@ data class InlineSearchState(
     val failed: Boolean = false,
 )
 
+@Stable
+internal class InlineSearchTransitionState(initialExpanded: Boolean = false) {
+    val wings = Animatable(if (initialExpanded) 1f else 0f)
+    val icon = Animatable(if (initialExpanded) 1f else 0f)
+
+    val wingsProgress: Float
+        get() = wings.value
+
+    val iconProgress: Float
+        get() = icon.value
+
+    val isVisible: Boolean
+        get() = wings.value > 0f || icon.value > 0f
+}
+
 @Composable
 internal fun ChatSearchInline(
     state: InlineSearchState,
@@ -151,27 +163,44 @@ internal fun ChatSearchInline(
     onSearchImmediate: () -> Unit,
     onFocusLost: () -> Unit = onCollapse,
     textInputOwner: TextInputOwner = LocalTextInputOwner.current,
+    transitionState: InlineSearchTransitionState = remember { InlineSearchTransitionState(state.expanded) },
 ) {
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
     val navigationBars = WindowInsets.navigationBars
-    val wings = remember { Animatable(if (state.expanded) 1f else 0f) }
-    val icon = remember { Animatable(if (state.expanded) 1f else 0f) }
 
-    LaunchedEffect(state.expanded) {
+    LaunchedEffect(state.expanded, transitionState) {
         val wingsSpec = tween<Float>(SEARCH_WINGS_DURATION_MS, easing = FastOutSlowInEasing)
         val iconSpec = tween<Float>(SEARCH_ICON_DURATION_MS, easing = FastOutSlowInEasing)
         if (state.expanded) {
-            if (wings.value < 1f) wings.animateTo(1f, wingsSpec)
-            if (icon.value < 1f) icon.animateTo(1f, iconSpec)
+            // 先把右侧 1 号按钮切为搜索图标，同时左右两翼从两端锚点内缘向中间合拢。
+            coroutineScope {
+                launch {
+                    if (transitionState.icon.value < 1f) {
+                        transitionState.icon.animateTo(1f, iconSpec)
+                    }
+                }
+                launch {
+                    if (transitionState.wings.value < 1f) {
+                        transitionState.wings.animateTo(1f, wingsSpec)
+                    }
+                }
+            }
         } else {
-            if (icon.value > 0f) icon.animateTo(0f, iconSpec)
-            if (wings.value > 0f) wings.animateTo(0f, wingsSpec)
+            // 收起时反向：搜索条从中间向两端缩短，随后 1 号按钮恢复原图标。
+            if (transitionState.wings.value > 0f) {
+                transitionState.wings.animateTo(0f, wingsSpec)
+            }
+            if (transitionState.icon.value > 0f) {
+                transitionState.icon.animateTo(0f, iconSpec)
+            }
         }
     }
     BackHandler(enabled = state.expanded, onBack = onCollapse)
 
-    val inputReady = state.expanded && icon.value == 1f
+    val inputReady by remember(state.expanded, transitionState) {
+        derivedStateOf { state.expanded && transitionState.wingsProgress == 1f && transitionState.iconProgress == 1f }
+    }
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
     val barBoundsState = remember { mutableStateOf(IntRect.Zero) }
     val hasBarBounds by remember { derivedStateOf { barBoundsState.value.width > 0 } }
@@ -195,11 +224,10 @@ internal fun ChatSearchInline(
                 }
             }
             .drawBehind {
-                val progress = wings.value
+                val progress = transitionState.wingsProgress
                 if (progress > 0f) {
                     val halfWidth = size.width / 2f
-                    val startWidth = ChatTopBarButtonSize.toPx().coerceAtMost(halfWidth)
-                    val wingWidth = lerp(startWidth, halfWidth, progress)
+                    val wingWidth = lerp(0f, halfWidth, progress)
                     val cornerRadius = CornerRadius(size.height / 2f)
                     val fillColor = containerColor.copy(alpha = (progress * 4f).coerceAtMost(1f))
                     if (progress >= 1f || wingWidth >= halfWidth) {
@@ -252,7 +280,7 @@ internal fun ChatSearchInline(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(ChatTopBarButtonSize)
-                    .padding(start = 16.dp, end = ChatTopBarButtonSize),
+                    .padding(horizontal = 16.dp),
             )
             if (state.query.isNotBlank() && hasBarBounds) {
                 val windowInfo = LocalWindowInfo.current
@@ -315,23 +343,6 @@ internal fun ChatSearchInline(
                         },
                     )
                 }
-            }
-        }
-        if (icon.value > 0f) {
-            IconButton(
-                onClick = onCollapse,
-                enabled = inputReady,
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .size(ChatTopBarButtonSize)
-                    .alpha(icon.value),
-            ) {
-                Icon(
-                    imageVector = HugeIcons.Search01,
-                    contentDescription = if (inputReady) stringResource(R.string.chat_page_search_close) else null,
-                    modifier = Modifier.size(ChatTopBarIconSize),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
             }
         }
     }
