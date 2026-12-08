@@ -26,11 +26,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import me.rerere.rikkahub.ui.pages.onboarding.v3.OnboardingScreen
+import me.rerere.rikkahub.data.hermes.shouldShowOnboarding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -316,6 +320,12 @@ class RouteActivity : ComponentActivity() {
     fun AppRoutes() {
         val toastState = rememberToasterState()
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+        // 首次安装：先接管 Hermes 网关，连上再进主界面。
+        var onboardingCleared by remember { mutableStateOf(false) }
+        if (!onboardingCleared && shouldShowOnboarding(settings)) {
+            OnboardingScreen(onCompleted = { onboardingCleared = true })
+            return
+        }
         val tts = rememberCustomTtsState()
         val asr = rememberCustomAsrState()
         val eventBus = koinInject<AppEventBus>()
