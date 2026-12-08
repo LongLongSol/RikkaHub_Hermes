@@ -100,6 +100,7 @@ private const val PROJECT_PREFS_NAME = "hermes_project_prefs_v1"
 private const val KEY_TARGET_PROJECT_OVERRIDE = "target_project_override"
 private const val SEARCH_BACKFILL_PAGE_SIZE = 100
 private const val HERMES_ATTACHMENT_WRITE_TIMEOUT_MS = 300_000L
+private const val SIDE_QUESTION_REFRESH_COOLDOWN_MS = 3_000L
 
 data class HermesProjectSelection(
     val assistantId: Uuid?,
@@ -187,6 +188,7 @@ class HermesSessionHub(
     private val profileSyncMutex = Mutex()
     private val sessionSyncMutex = Mutex()
     private val prependedTokenSeq = AtomicLong(1L)
+    private val lastSideQuestionRefreshAt = AtomicLong(0L)
 
     @Volatile
     private var callbacks: HermesConversationCallbacks? = null
@@ -335,6 +337,8 @@ class HermesSessionHub(
             sessionsPool.values.forEach { runCatching { it.sessions.close() } }
             sessionsPool.clear()
         }
+        lastSideQuestionRefreshAt.set(0L)
+        sideQuestions.resetSyncStateForCredentialChange()
     }
 
     // ---- 1. Profile -> 原生 Assistant 同步 + 会话列表 -> 原生 ConversationEntity 同步 ----
@@ -436,18 +440,22 @@ class HermesSessionHub(
             val target = settings.resolveHermesTarget(assistant) ?: return
             if (!hasCredentials(target.provider)) return
 
+            val scopeKey = sideQuestionScopeKey(target.provider.id, target.profileKey)
             val sessions = sessionsFor(target.provider)
-            val summaries = sessions.list(profile = target.profileName, limit = HERMES_SESSION_LIST_LIMIT)
+            val summaries = try {
+                sessions.list(profile = target.profileName, limit = HERMES_SESSION_LIST_LIMIT)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                sideQuestions.markSyncFailed(scopeKey, formatSyncError(e))
+                throw e
+            }
             val seenServerIds = HashSet<String>(summaries.size)
+            val serverNodes = ArrayList<ServerSessionNode>(summaries.size)
 
             val folderCache = HashMap<String, Uuid>()
             for (summary in summaries) {
                 seenServerIds.add(summary.id)
-                // 侧问会话同步到摘要时刷新其内容摘要，右屏搜索才能按内容命中（非侧问会话此处是空操作）。
-                sideQuestions.updateSnippet(
-                    summary.id,
-                    listOf(summary.title, summary.preview).filter { it.isNotBlank() }.joinToString(" "),
-                )
                 val workspaceName = normalizeHermesWorkspaceName(summary.workspace)
                 val previousBinding = registry.getByRemoteKey(
                     providerId = target.provider.id,
@@ -459,6 +467,20 @@ class HermesSessionHub(
                     profileKey = target.profileKey,
                     serverSessionId = summary.id,
                     syncedWorkspace = workspaceName,
+                )
+                val startedAtMillis = summary.startedAt
+                    .takeIf { it.isFinite() && it > 0.0 }
+                    ?.let { (it * 1000.0).toLong() }
+                    ?: 0L
+                serverNodes.add(
+                    ServerSessionNode(
+                        serverSessionId = summary.id,
+                        parentSessionId = summary.parentSessionId,
+                        conversationId = convId.toString(),
+                        title = summary.title,
+                        preview = summary.preview,
+                        startedAtMillis = startedAtMillis,
+                    ),
                 )
                 val folderId = workspaceName?.let { name ->
                     folderCache.getOrPut(name) {
@@ -482,8 +504,9 @@ class HermesSessionHub(
                 callbacks?.syncHermesConversationSummary(stub, syncFolder = syncFolder)
             }
 
+            val isCompleteList = summaries.size < HERMES_SESSION_LIST_LIMIT
             // 仅在返回数未触及单页上限时剪枝远端已删除的同步占位行，避免把超过 100 条的历史误当成已删除。
-            if (summaries.size < HERMES_SESSION_LIST_LIMIT) {
+            if (isCompleteList) {
                 val syncedBindings = registry.listSyncedBindings(target.provider.id, target.profileKey)
                 for (binding in syncedBindings) {
                     if (binding.serverSessionId in seenServerIds) continue
@@ -494,8 +517,40 @@ class HermesSessionHub(
                     conversationRepo.deleteMetadataOnly(convId)
                 }
             }
+
+            // 以服务端 session.list 的 parent_session_id 为准推导侧问列表与序号，并合并/迁移本地缓存。
+            sideQuestions.reconcileFromServer(
+                scopeKey = scopeKey,
+                nodes = serverNodes,
+                resolveExistingParentConversationId = { parentServerId ->
+                    registry.findConversationId(target.provider.id, target.profileKey, parentServerId)?.toString()
+                },
+                isCompleteList = isCompleteList,
+            )
+            lastSideQuestionRefreshAt.set(System.currentTimeMillis())
         }
     }
+
+    /**
+     * 刷新当前助手的侧问列表（通过 `session.list` 重新推导）。
+     * - [force] 为 false 且最近一次同步已成功且在冷却窗口内时跳过重复请求；
+     * - 尚未同步（冷启动）或上次同步失败时始终发起拉取。
+     */
+    suspend fun refreshSideQuestionsForCurrentAssistant(force: Boolean = false) {
+        val syncState = sideQuestions.syncState.value
+        val now = System.currentTimeMillis()
+        if (!force && syncState.isSynced && now - lastSideQuestionRefreshAt.get() in 0 until SIDE_QUESTION_REFRESH_COOLDOWN_MS) {
+            return
+        }
+        val settings = settingsStore.awaitLoaded()
+        val assistant = settings.getCurrentAssistant()
+        val target = settings.resolveHermesTarget(assistant) ?: return
+        if (!hasCredentials(target.provider)) return
+        syncSessionsForAssistant(assistant.id)
+    }
+
+    private fun sideQuestionScopeKey(providerId: Uuid, profileKey: String): String =
+        "$providerId|${hermesProfileKey(profileKey)}"
 
     // ---- 2. 单会话实时句柄（懒加载 + 连接状态 + 用量 + Todo + 流式发送） ----
 
@@ -549,6 +604,13 @@ class HermesSessionHub(
         if (!hasCredentials(target.provider)) return
         val handle = getOrCreateHandle(conversationId)
         handle.acquire(target)
+        if (sideQuestions.syncState.value.status == SideQuestionSyncStatus.INITIAL) {
+            hubScope.launch {
+                val assistantId = conversationRepo.getConversationById(conversationId)?.assistantId
+                    ?: settingsStore.awaitLoaded().getCurrentAssistant().id
+                runCatching { syncSessionsForAssistant(assistantId) }
+            }
+        }
     }
 
     fun detach(conversationId: Uuid) {
@@ -660,9 +722,16 @@ class HermesSessionHub(
     }
 
     suspend fun renameRemote(conversationId: Uuid, target: HermesTarget, title: String): String {
-        val binding = registry.getByConversationId(conversationId) ?: return title
+        val binding = registry.getByConversationId(conversationId)
+        val serverSessionId = binding?.serverSessionId
+            ?: sideQuestions.byConversationId(conversationId.toString())?.serverSessionId
+            ?: return title
         val sessions = sessionsFor(target.provider)
-        return sessions.rename(binding.serverSessionId, title, profile = target.profileName)
+        val renamed = sessions.rename(serverSessionId, title, profile = target.profileName)
+        if (sideQuestions.byServerId(serverSessionId) != null) {
+            sideQuestions.commitServerRename(serverSessionId, renamed)
+        }
+        return renamed
     }
 
     // ---- 侧问：快照式独立分支会话 ----
@@ -676,22 +745,19 @@ class HermesSessionHub(
         sideQuestions.byConversationId(conversationId.toString())
 
     /**
-     * 把侧问提升为普通主问：只从侧问索引里摘掉，会话本身（服务端分支 + 本机绑定）原样留着。
-     * 左屏分页流按索引实时过滤，摘掉后它立刻作为一条平等会话出现在「所有对话」里。
+     * 把侧问提升为普通主问：从侧问列表中摘除并在缓存持久化 `promoted = true`，
+     * 会话本身（服务端分支 + 本机绑定）原样留着，后续 `session.list` 同步也不会把它再吸回侧问。
      */
-    fun promoteSideQuestion(entry: HermesSideQuestion): Boolean {
-        if (sideQuestions.byServerId(entry.serverSessionId) == null) return false
-        sideQuestions.remove(entry.serverSessionId)
-        return true
-    }
+    fun promoteSideQuestion(entry: HermesSideQuestion): Boolean =
+        sideQuestions.markPromoted(entry.serverSessionId)
 
     /**
      * 新建侧问。
      *
      * 机制：服务端把主会话**此刻**整条活跃转录的行复制进一条新的独立会话（快照冻结），
-     * 之后父子各自追加消息、互不影响。子会话是服务端普通会话，因此 `prompt.submit` 天然多轮。
-     * 具体调哪个方法由连接类型决定（App 公网连接走 `session.branch_stored`，
-     * authority 连接走 `session.mutate operation=branch`），见 [HermesSessions.branch]。
+     * 并将父会话的 `parent_session_id` 写入服务端 `sessions` 表（`session.mutate operation=branch`
+     * 以父会话为 `session_id`；`session.branch_stored` 显式传 `parent_session_id`），
+     * 之后父子各自追加消息、互不影响。创建完成后先乐观加入列表，并在后台同步服务端列表以对齐 `started_at` 与跨设备序号。
      */
     suspend fun createSideQuestion(
         conversationId: Uuid,
@@ -706,8 +772,18 @@ class HermesSessionHub(
         val parentServerId = handles[conversationId]?.currentServerSessionId()
             ?: binding?.serverSessionId
             ?: throw IOException("当前对话还没有 Hermes 会话，先发一条消息再开侧问")
+        if (binding == null) {
+            registry.bind(
+                conversationId = conversationId,
+                providerId = target.provider.id,
+                profileKey = target.profileKey,
+                serverSessionId = parentServerId,
+                syncedFromServer = true,
+            )
+        }
         val parent = conversationRepo.getConversationById(conversationId)
-        val ordinal = sideQuestions.nextOrdinal(conversationId.toString())
+            ?: throw IOException("找不到当前对话")
+        val ordinal = sideQuestions.of(conversationId.toString()).size + 1
         val title = "侧问 #$ordinal"
         val childServerId = try {
             sessionsFor(target.provider).branch(parentServerId, title, profile = target.profileName)
@@ -721,7 +797,7 @@ class HermesSessionHub(
             syncedWorkspace = binding?.syncedWorkspace,
         )
         val now = java.time.Instant.now()
-        val stub = (parent ?: throw IOException("找不到当前对话")).copy(
+        val stub = parent.copy(
             id = childConversationId,
             title = title,
             messageNodes = emptyList(),
@@ -730,16 +806,22 @@ class HermesSessionHub(
             isPinned = false,
         )
         conversationRepo.upsertRemoteSummary(stub)
-        return sideQuestions.add(
-            HermesSideQuestion(
+        val created = sideQuestions.addOptimistic(
+            entry = HermesSideQuestion(
                 serverSessionId = childServerId,
                 conversationId = childConversationId.toString(),
                 parentConversationId = conversationId.toString(),
                 ordinal = ordinal,
                 title = title,
-                createdAtMillis = System.currentTimeMillis(),
+                createdAtMillis = now.toEpochMilli(),
+                parentServerSessionId = parentServerId,
             ),
+            scopeKey = sideQuestionScopeKey(target.provider.id, target.profileKey),
         )
+        hubScope.launch {
+            runCatching { syncSessionsForAssistantInternal(parent.assistantId) }
+        }
+        return created
     }
 
     /**
@@ -759,12 +841,9 @@ class HermesSessionHub(
     }
 
     /**
-     * 重命名侧问：先改服务端标题（canonical `session.mutate operation=rename`，带栅栏值），
-     * 成功后才改本地索引与会话标题。
-     *
-     * 顺序不能反过来：会话同步会用服务端标题覆盖本地标题
-     * （`syncSessionsForAssistantInternal → upsertRemoteSummary`），服务端没改成的话，
-     * 本地改名下一次同步就被盖回去。服务端失败时直接抛给调用方显示，不静默吞掉。
+     * 重命名侧问：本地先乐观更新界面与缓存，同时将新标题写入服务端
+     * （`session.mutate operation=rename`，不支持时回退 `session.resume` + `session.title`）；
+     * 服务端确认后落定缓存与本地会话标题；服务端失败时回滚乐观更新并向上抛错，不静默吞掉。
      */
     suspend fun renameSideQuestion(
         entry: HermesSideQuestion,
@@ -773,14 +852,26 @@ class HermesSessionHub(
     ): HermesSideQuestion {
         val clean = title.trim()
         if (clean.isEmpty()) return entry
-        try {
-            sessionsFor(target.provider).renameStored(entry.serverSessionId, clean, profile = target.profileName)
+        val rollbackToken = sideQuestions.beginOptimisticRename(entry.serverSessionId, clean)
+        val confirmedTitle = try {
+            sessionsFor(target.provider)
+                .renameStored(entry.serverSessionId, clean, profile = target.profileName)
+                .trim()
+                .ifEmpty { clean }
+        } catch (e: CancellationException) {
+            sideQuestions.rollbackOptimisticRename(rollbackToken)
+            throw e
         } catch (e: HermesRpcException) {
+            sideQuestions.rollbackOptimisticRename(rollbackToken)
             throw IOException(renameRefusalMessage(e.reason, e.message), e)
+        } catch (e: Throwable) {
+            sideQuestions.rollbackOptimisticRename(rollbackToken)
+            throw e
         }
-        val updated = sideQuestions.rename(entry.serverSessionId, clean) ?: entry
+        val updated = sideQuestions.commitServerRename(entry.serverSessionId, confirmedTitle)
+            ?: entry.copy(title = confirmedTitle)
         runCatching {
-            Uuid.parse(entry.conversationId).let { conversationRepo.updateTitle(it, clean) }
+            Uuid.parse(updated.conversationId).let { conversationRepo.updateTitle(it, confirmedTitle) }
         }
         return updated
     }
@@ -797,7 +888,7 @@ class HermesSessionHub(
 
     /**
      * 删除远端 Hermes 会话：
-     * - 未绑定远端会话 ID（本地尚未发送过）直接返回；
+     * - 未绑定远端会话 ID 且不在侧问列表中（本地尚未发送过）直接返回；
      * - 若本进程内存在活跃运行时句柄，先经共享通道关闭服务端运行时再删；
      * - 遇到 4023（活跃会话拒绝删除）时自动 `session.close` + 有界等待 + 重试一次；
      * - 服务端已不存在（4007 / not found）按幂等成功处理；
@@ -805,15 +896,21 @@ class HermesSessionHub(
      */
     suspend fun deleteRemote(conversationId: Uuid, target: HermesTarget) {
         val binding = registry.getByConversationId(conversationId)
-        if (binding == null) {
+        val serverSessionId = binding?.serverSessionId
+            ?: sideQuestions.byConversationId(conversationId.toString())?.serverSessionId
+        if (serverSessionId.isNullOrBlank()) {
             handles.remove(conversationId)?.dispose()
             return
         }
         val settings = settingsStore.awaitLoaded()
-        val effectiveTarget = resolveTargetForBinding(settings, binding, fallback = target) ?: target
+        val effectiveTarget = if (binding != null) {
+            resolveTargetForBinding(settings, binding, fallback = target) ?: target
+        } else {
+            target
+        }
         deleteRemoteByServerId(
             conversationId = conversationId,
-            serverSessionId = binding.serverSessionId,
+            serverSessionId = serverSessionId,
             target = effectiveTarget,
         )
     }
@@ -821,17 +918,15 @@ class HermesSessionHub(
     /**
      * 删除侧问的远端 Hermes 会话，并与普通对话删除共用同一套关闭运行时 + 4023 重试逻辑。
      *
-     * 前置强校验仅保留「侧问索引里该条目仍存在」；`binding` 缺失或 `providerId`/`profileKey`
-     * 不一致不再阻断删除：
-     * - `binding` 存在且 `serverSessionId` 与索引不一致：先校验不指向父对话且不与其他侧问冲突，
-     *   再以 `binding.serverSessionId` 为准并顺手修正 `SideQuestionIndex`；
-     * - `binding` 不存在：直接使用索引里的 `serverSessionId`（侧问定义即为服务端分支会话 ID）。
+     * 按 `serverSessionId` 优先定位当前侧问，经服务端 `session.delete` 删除后再清本地缓存，
+     * 并在后台刷新一次服务端列表让剩余侧问的跨设备序号（`#1`、`#2`…）立即对齐。
      */
     suspend fun deleteSideQuestionRemote(
         entry: HermesSideQuestion,
         fallbackTarget: HermesTarget? = null,
     ) {
-        val indexed = sideQuestions.byConversationId(entry.conversationId)
+        val indexed = sideQuestions.byServerId(entry.serverSessionId)
+            ?: sideQuestions.byConversationId(entry.conversationId)
         check(indexed != null) { "侧问列表中已不存在该条目" }
         val conversationId = Uuid.parse(indexed.conversationId)
         val settings = settingsStore.awaitLoaded()
@@ -842,9 +937,10 @@ class HermesSessionHub(
             binding.serverSessionId == indexed.serverSessionId -> binding.serverSessionId
             else -> {
                 val parentId = runCatching { Uuid.parse(indexed.parentConversationId) }.getOrNull()
-                val parentServerId = parentId?.let { pid ->
-                    handles[pid]?.currentServerSessionId() ?: registry.getByConversationId(pid)?.serverSessionId
-                }
+                val parentServerId = indexed.parentServerSessionId.takeIf { it.isNotBlank() }
+                    ?: parentId?.let { pid ->
+                        handles[pid]?.currentServerSessionId() ?: registry.getByConversationId(pid)?.serverSessionId
+                    }
                 val conflict = sideQuestions.byServerId(binding.serverSessionId)
                 check(
                     binding.conversationId == indexed.conversationId &&
@@ -859,12 +955,12 @@ class HermesSessionHub(
         }
         check(effectiveServerSessionId.isNotBlank()) { "侧问缺少服务端会话 ID" }
 
-        val conversationTarget = conversationRepo.getConversationById(conversationId)
-            ?.let { settings.resolveHermesTarget(it) }
-        val parentTarget = runCatching { Uuid.parse(indexed.parentConversationId) }
+        val conversation = conversationRepo.getConversationById(conversationId)
+        val conversationTarget = conversation?.let { settings.resolveHermesTarget(it) }
+        val parentConversation = runCatching { Uuid.parse(indexed.parentConversationId) }
             .getOrNull()
             ?.let { conversationRepo.getConversationById(it) }
-            ?.let { settings.resolveHermesTarget(it) }
+        val parentTarget = parentConversation?.let { settings.resolveHermesTarget(it) }
         val resolvedFallback = conversationTarget ?: fallbackTarget ?: parentTarget
         val target = if (binding != null) {
             resolveTargetForBinding(settings, binding, fallback = resolvedFallback)
@@ -878,6 +974,12 @@ class HermesSessionHub(
             serverSessionId = effectiveServerSessionId,
             target = target,
         )
+        val assistantId = parentConversation?.assistantId ?: conversation?.assistantId
+        if (assistantId != null) {
+            hubScope.launch {
+                runCatching { syncSessionsForAssistantInternal(assistantId) }
+            }
+        }
     }
 
     private fun resolveTargetForBinding(

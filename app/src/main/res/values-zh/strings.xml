@@ -2043,6 +2043,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="right_browser_action_new_side_question">新建侧问</string>
   <string name="right_browser_side_question_tab_limit">最多同时打开 %1$d 个侧问标签，请先关闭一个</string>
   <string name="right_browser_btw_hermes_disconnected">当前会话未连接 Hermes</string>
+  <string name="right_browser_btw_empty">还没有侧问</string>
+  <string name="right_browser_btw_sync_failed_empty">无法获取侧问列表（可能不是最新）</string>
+  <string name="right_browser_btw_stale_cache_notice">同步失败，当前显示本地缓存（可能不是最新）</string>
+  <string name="right_browser_btw_retry">重试</string>
   <string name="chat_empty_greeting_morning_1">晨雾未散，先落一笔</string>
   <string name="chat_empty_greeting_morning_2">天光初白，万事可起</string>
   <string name="chat_empty_greeting_morning_3">新纸尚凉，风从远处来</string>

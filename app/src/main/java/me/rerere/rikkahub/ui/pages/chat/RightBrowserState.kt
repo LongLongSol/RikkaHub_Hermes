@@ -119,14 +119,21 @@ internal data class RightBrowserState(
         get() = tabs.count { it.destination == RightBrowserDestination.SIDE_QUESTION } < MaxSideQuestionTabs
 
     fun openSideQuestion(entry: HermesSideQuestion): RightBrowserState? {
-        val existing = tabs.firstOrNull { it.sideQuestion?.conversationId == entry.conversationId }
+        val existing = tabs.firstOrNull { tab ->
+            val sq = tab.sideQuestion ?: return@firstOrNull false
+            (sq.serverSessionId.isNotEmpty() && sq.serverSessionId == entry.serverSessionId) ||
+                sq.conversationId == entry.conversationId
+        }
         if (existing != null) return selectTab(existing.id)
         if (!canOpenSideQuestionTab) return null
         return appendTab(RightBrowserDestination.SIDE_QUESTION, entry)
     }
 
     fun closeSideQuestionTab(conversationId: String): RightBrowserState {
-        val tab = tabs.firstOrNull { it.sideQuestion?.conversationId == conversationId } ?: return this
+        val tab = tabs.firstOrNull { tab ->
+            val sq = tab.sideQuestion ?: return@firstOrNull false
+            sq.conversationId == conversationId || sq.serverSessionId == conversationId
+        } ?: return this
         return closeTab(tab.id)
     }
 

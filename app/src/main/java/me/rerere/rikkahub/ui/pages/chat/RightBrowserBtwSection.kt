@@ -30,9 +30,11 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,16 +42,22 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
+import me.rerere.rikkahub.data.hermes.SideQuestionSyncState
 import me.rerere.ui.components.RikkaConfirmDialog
+import org.koin.compose.koinInject
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -74,7 +82,29 @@ internal fun RightBrowserBtwSection(
     deletingSideQuestionId: String?,
     onDismissError: () -> Unit,
     modifier: Modifier = Modifier,
+    syncState: SideQuestionSyncState? = null,
+    onRetrySync: (() -> Unit)? = null,
 ) {
+    val hermesSessionHub = koinInject<HermesSessionHub>()
+    val observedSyncState by hermesSessionHub.sideQuestions.syncState.collectAsStateWithLifecycle()
+    val effectiveSyncState = syncState ?: observedSyncState
+    val scope = rememberCoroutineScope()
+    val retrySync: () -> Unit = {
+        if (onRetrySync != null) {
+            onRetrySync()
+        } else {
+            scope.launch {
+                hermesSessionHub.refreshSideQuestionsForCurrentAssistant(force = true)
+            }
+        }
+    }
+
+    LaunchedEffect(isHermes) {
+        if (isHermes) {
+            hermesSessionHub.refreshSideQuestionsForCurrentAssistant(force = false)
+        }
+    }
+
     var renaming by remember { mutableStateOf<HermesSideQuestion?>(null) }
     var confirmingDelete by remember { mutableStateOf<HermesSideQuestion?>(null) }
 
@@ -111,6 +141,37 @@ internal fun RightBrowserBtwSection(
             }
         }
 
+        if (isHermes && effectiveSyncState.isStale && sideQuestions.isNotEmpty()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.right_browser_btw_stale_cache_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = retrySync) {
+                        Text(
+                            text = stringResource(R.string.right_browser_btw_retry),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+        }
+
         if (sideQuestions.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -129,11 +190,32 @@ internal fun RightBrowserBtwSection(
                         modifier = Modifier.size(28.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    val emptyText = when {
+                        !isHermes && !isSideQuestion -> stringResource(R.string.right_browser_btw_hermes_disconnected)
+                        effectiveSyncState.isStale -> stringResource(R.string.right_browser_btw_sync_failed_empty)
+                        else -> stringResource(R.string.right_browser_btw_empty)
+                    }
                     Text(
-                        text = if (!isHermes && !isSideQuestion) "当前会话未连接 Hermes" else "还没有侧问",
+                        text = emptyText,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
                     )
+                    if ((isHermes || isSideQuestion) && effectiveSyncState.isStale) {
+                        effectiveSyncState.lastError?.takeIf { it.isNotBlank() }?.let { reason ->
+                            Text(
+                                text = reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = retrySync) {
+                            Text(text = stringResource(R.string.right_browser_btw_retry))
+                        }
+                    }
                 }
             }
         } else {

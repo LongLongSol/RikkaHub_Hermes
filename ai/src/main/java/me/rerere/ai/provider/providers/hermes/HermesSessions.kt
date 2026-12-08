@@ -74,6 +74,7 @@ data class HermesSessionSummary(
     val kind: String = "",
     val cronJobId: String? = null,
     val workspace: String? = null,
+    val parentSessionId: String? = null,
 ) {
     val effectiveUpdatedAt: Double
         get() = lastActive.takeIf { it.isFinite() && it > 0.0 } ?: startedAt
@@ -166,6 +167,11 @@ fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
     val lastActive = (row["last_active"] as? JsonPrimitive)?.doubleOrNull
         ?: (row["updated_at"] as? JsonPrimitive)?.doubleOrNull
         ?: startedAt
+    val parentSessionId = (
+        row.string("parent_session_id")
+            ?: row.string("parentSessionId")
+            ?: (row["metadata"] as? JsonObject)?.string("parent_session_id")
+    )?.trim()?.takeIf { it.isNotEmpty() }
     return HermesSessionSummary(
         id = id,
         title = row.string("title").orEmpty(),
@@ -180,6 +186,7 @@ fun parseHermesSessionSummary(row: JsonObject): HermesSessionSummary? {
         kind = row.string("kind") ?: row.string("type").orEmpty(),
         cronJobId = row.string("cron_job_id") ?: row.string("job_id"),
         workspace = extractHermesWorkspaceName(row),
+        parentSessionId = parentSessionId,
     )
 }
 
