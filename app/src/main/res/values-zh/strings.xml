@@ -144,6 +144,18 @@
   <string name="assistant_page_top_p_warning">请不要修改此值, 除非你知道自己在做什么</string>
   <string name="assistant_page_use_assistant_avatar">使用助手头像</string>
   <string name="assistant_page_use_assistant_avatar_desc">在聊天中使用助手头像和名字而不是模型头像和名字</string>
+  <string name="assistant_sheet_close">关闭</string>
+  <string name="assistant_sheet_empty_desc">当前 Hermes 网关尚未返回可用的 Profile 或 Chat Bot</string>
+  <string name="assistant_sheet_empty_title">暂无 Hermes Profile</string>
+  <string name="assistant_sheet_error_title">获取 Hermes 列表失败</string>
+  <string name="assistant_sheet_goto_network">前往网络设置</string>
+  <string name="assistant_sheet_hermes_section_title">Hermes Profile 与 Chat Bot</string>
+  <string name="assistant_sheet_loading">正在从 Hermes 网关获取 Profile 与 Chat Bot…</string>
+  <string name="assistant_sheet_not_connected_desc">请先在「网络」设置中登录 Hermes 网关，即可读取真实的 Profile 与 Chat Bot 列表</string>
+  <string name="assistant_sheet_not_connected_title">尚未连接 Hermes 网关</string>
+  <string name="assistant_sheet_refresh">刷新</string>
+  <string name="assistant_sheet_selected">当前已选中</string>
+  <string name="assistant_sheet_settings_section_title">当前助手设置 · %1$s</string>
   <string name="audio">音频</string>
   <string name="avatar_cancel">取消</string>
   <string name="avatar_change_avatar">更换头像</string>
@@ -800,7 +812,7 @@
   <string name="setting_page_about">关于</string>
   <string name="setting_page_about_desc">关于本APP</string>
   <string name="setting_page_assistant">助手</string>
-  <string name="setting_page_assistant_desc">设置个性化助手 (智能体)</string>
+  <string name="setting_page_assistant_desc">设置你的 Hermes Profile 与 Chat Bot</string>
   <string name="setting_page_built_in_tools">内置工具</string>
   <string name="setting_page_built_in_tools_desc">选择模型支持的内置工具, 这些工具直接由API内置，无需APP提供，当前这个功能仅支持Gemini官方API。</string>
   <string name="setting_page_built_in_tools_image_generation">图像生成</string>

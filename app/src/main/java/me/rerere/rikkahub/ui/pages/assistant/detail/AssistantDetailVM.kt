@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -40,10 +41,16 @@ class AssistantDetailVM(
     private val skillManager: SkillManager,
     private val workspaceRepository: WorkspaceRepository,
 ) : ViewModel() {
-    private val assistantId = Uuid.parse(id)
+    private val assistantIdFlow = MutableStateFlow(Uuid.parse(id))
 
     private val _skills = MutableStateFlow<List<SkillMetadata>>(emptyList())
     val skills = _skills.asStateFlow()
+
+    fun bindAssistant(newId: Uuid) {
+        if (assistantIdFlow.value != newId) {
+            assistantIdFlow.value = newId
+        }
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -61,13 +68,14 @@ class AssistantDetailVM(
             scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
         )
 
-    val assistant: StateFlow<Assistant> = settingsStore
-        .settingsFlow
-        .map { settings ->
-            settings.assistants.find { it.id == assistantId } ?: Assistant()
-        }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
-        )
+    val assistant: StateFlow<Assistant> = combine(
+        settingsStore.settingsFlow,
+        assistantIdFlow,
+    ) { settings, targetId ->
+        settings.assistants.find { it.id == targetId } ?: Assistant(id = targetId)
+    }.stateIn(
+        scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
+    )
 
     val memories = assistant
         .flatMapLatest { currentAssistant ->
@@ -188,7 +196,7 @@ class AssistantDetailVM(
     private fun memoryIdOf(assistant: Assistant) = if (assistant.useGlobalMemory) {
         MemoryRepository.GLOBAL_MEMORY_ID
     } else {
-        assistantId.toString()
+        assistantIdFlow.value.toString()
     }
 
     /** 当前助手读写的记忆库 */

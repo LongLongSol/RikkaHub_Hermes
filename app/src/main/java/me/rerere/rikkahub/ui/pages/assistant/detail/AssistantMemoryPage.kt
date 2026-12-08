@@ -97,7 +97,6 @@ fun AssistantMemoryPage(id: String) {
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val pagerState = rememberPagerState { MemoryTab.entries.size }
-    val scope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
@@ -122,41 +121,73 @@ fun AssistantMemoryPage(id: String) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        Column(
+        AssistantMemoryContent(
+            assistant = assistant,
+            memories = memories,
+            consolidation = consolidation,
+            memoryId = vm.memoryId,
+            onOrganizeMemory = { vm.organizeMemory() },
+            onDeleteMemory = { vm.deleteMemory(it) },
+            onUpdateAssistant = { vm.update(it) },
+            innerPadding = innerPadding,
+            pagerState = pagerState,
+        )
+    }
+}
+
+@Composable
+internal fun AssistantMemoryContent(
+    assistant: Assistant,
+    memories: List<MemoryFile>,
+    consolidation: MemoryConsolidationStatus,
+    memoryId: String,
+    onOrganizeMemory: () -> Unit,
+    onDeleteMemory: (MemoryFile) -> Unit,
+    onUpdateAssistant: (Assistant) -> Unit,
+    innerPadding: PaddingValues = PaddingValues(0.dp),
+    onBeforeNavigate: () -> Unit = {},
+    pagerState: androidx.compose.foundation.pager.PagerState = rememberPagerState { MemoryTab.entries.size },
+) {
+    val navController = LocalNavController.current
+    val scope = rememberCoroutineScope()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(innerPadding)
+    ) {
+        PagerTabs(
+            pagerState = pagerState,
+            tabs = MemoryTab.entries,
+            modifier = Modifier.padding(bottom = 4.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp),
+        )
+
+        HorizontalPager(
+            state = pagerState,
             modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            PagerTabs(
-                pagerState = pagerState,
-                tabs = MemoryTab.entries,
-                modifier = Modifier.padding(bottom = 4.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-            )
+                .fillMaxWidth()
+                .weight(1f),
+        ) { page ->
+            when (MemoryTab.entries[page]) {
+                MemoryTab.FILES -> MemoryFilesTab(
+                    memories = memories,
+                    consolidation = consolidation.takeIf { assistant.enableMemory },
+                    onOrganizeMemory = onOrganizeMemory,
+                    onOpenMemory = { path ->
+                        onBeforeNavigate()
+                        navController.navigate(Screen.MemoryFile(memoryId, path))
+                    },
+                    onDeleteMemory = onDeleteMemory,
+                    onOpenSettings = {
+                        scope.launch { pagerState.animateScrollToPage(MemoryTab.SETTINGS.ordinal) }
+                    },
+                )
 
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            ) { page ->
-                when (MemoryTab.entries[page]) {
-                    MemoryTab.FILES -> MemoryFilesTab(
-                        memories = memories,
-                        consolidation = consolidation.takeIf { assistant.enableMemory },
-                        onOrganizeMemory = { vm.organizeMemory() },
-                        onOpenMemory = { path -> navController.navigate(Screen.MemoryFile(vm.memoryId, path)) },
-                        onDeleteMemory = { vm.deleteMemory(it) },
-                        onOpenSettings = {
-                            scope.launch { pagerState.animateScrollToPage(MemoryTab.SETTINGS.ordinal) }
-                        },
-                    )
-
-                    MemoryTab.SETTINGS -> MemorySettingsTab(
-                        assistant = assistant,
-                        onUpdateAssistant = { vm.update(it) },
-                    )
-                }
+                MemoryTab.SETTINGS -> MemorySettingsTab(
+                    assistant = assistant,
+                    onUpdateAssistant = onUpdateAssistant,
+                )
             }
         }
     }

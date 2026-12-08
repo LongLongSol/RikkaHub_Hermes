@@ -1,90 +1,142 @@
 package me.rerere.rikkahub.ui.pages.assistant
 
-import androidx.core.net.toUri
+import android.app.Application
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import me.rerere.rikkahub.AppScope
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.files.FilesManager
-import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.Avatar
-import me.rerere.rikkahub.data.repository.MemoryRepository
-import me.rerere.rikkahub.data.repository.memoryId
-import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
+import me.rerere.rikkahub.data.hermes.HermesProfileDataSource
+import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
+import me.rerere.rikkahub.data.hermes.HermesProfileFetchResult
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import okhttp3.OkHttpClient
+import kotlin.uuid.Uuid
+
+private const val TAG = "AssistantVM"
+
+sealed interface HermesProfilesUiState {
+    data object Loading : HermesProfilesUiState
+
+    data object NotConnected : HermesProfilesUiState
+
+    data class Empty(
+        val provider: ProviderSetting.Hermes,
+    ) : HermesProfilesUiState
+
+    data class Ready(
+        val provider: ProviderSetting.Hermes,
+        val profiles: List<HermesChatbotProfile>,
+        val source: HermesProfileDataSource,
+        val refreshing: Boolean = false,
+    ) : HermesProfilesUiState
+
+    data class Error(
+        val message: String,
+        val isAuthError: Boolean = false,
+    ) : HermesProfilesUiState
+}
 
 class AssistantVM(
+    private val context: Application,
     private val settingsStore: SettingsStore,
-    private val memoryRepository: MemoryRepository,
-    private val chatService: ChatService,
-    private val filesManager: FilesManager,
-    private val appScope: AppScope,
+    private val okHttpClient: OkHttpClient,
+    private val hermesSessionHub: HermesSessionHub,
 ) : ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = settingsStore.settingsFlow.value.takeUnless { it.init } ?: Settings.dummy(),
+        )
 
-    fun updateSettings(fn: (Settings) -> Settings) {
+    private val _profilesState = MutableStateFlow<HermesProfilesUiState>(HermesProfilesUiState.Loading)
+    val profilesState: StateFlow<HermesProfilesUiState> = _profilesState.asStateFlow()
+
+    private var fetchJob: Job? = null
+
+    init {
         viewModelScope.launch {
-            settingsStore.update(fn)
-        }
-    }
-
-    fun addAssistant(assistant: Assistant) {
-        viewModelScope.launch {
-            settingsStore.update { it.copy(assistants = it.assistants.plus(assistant)) }
-        }
-    }
-
-    fun removeAssistant(assistant: Assistant) {
-        // 助手从列表移除后用户无法再次触发清理，放到应用级作用域里，离开页面也要跑完
-        appScope.launch {
-            // 在同一次更新里按最新列表检查，连续删除时不会把最后一个助手也删掉
-            var removed: Assistant? = null
-            settingsStore.update { settings ->
-                val target = settings.assistants.find { it.id == assistant.id }
-                if (target == null || settings.assistants.size <= 1) return@update settings
-                removed = target
-                settings.copy(assistants = settings.assistants.filter { it.id != target.id })
+            HermesCredentialStore.version.collect {
+                refreshProfiles()
             }
-            // 只有真的删掉了才清理关联数据
-            val target = removed ?: return@launch
-            cleanupAssistantFiles(target)
-            memoryRepository.deleteFilesOfAssistant(target.id.toString())
-            chatService.deleteConversationsOfAssistant(target.id)
         }
     }
 
-    private fun cleanupAssistantFiles(assistant: Assistant) {
-        val uris = buildList {
-            (assistant.avatar as? Avatar.Image)?.let { add(it.url.toUri()) }
-            assistant.background?.let { add(it.toUri()) }
-        }
+    fun refreshProfiles() {
+        fetchJob?.cancel()
+        fetchJob = viewModelScope.launch {
+            val previous = _profilesState.value
+            _profilesState.value = if (previous is HermesProfilesUiState.Ready) {
+                previous.copy(refreshing = true)
+            } else {
+                HermesProfilesUiState.Loading
+            }
 
-        if (uris.isNotEmpty()) {
-            filesManager.deleteChatFiles(uris)
+            val latestSettings = settingsStore.awaitLoaded()
+            when (val result = HermesProfileDirectory.fetchProfiles(context, latestSettings, okHttpClient)) {
+                HermesProfileFetchResult.NotConnected -> {
+                    _profilesState.value = HermesProfilesUiState.NotConnected
+                }
+                is HermesProfileFetchResult.Error -> {
+                    _profilesState.value = HermesProfilesUiState.Error(
+                        message = result.message,
+                        isAuthError = result.isAuthError,
+                    )
+                }
+                is HermesProfileFetchResult.Success -> {
+                    _profilesState.value = if (result.profiles.isEmpty()) {
+                        HermesProfilesUiState.Empty(provider = result.provider)
+                    } else {
+                        HermesProfilesUiState.Ready(
+                            provider = result.provider,
+                            profiles = result.profiles,
+                            source = result.source,
+                            refreshing = false,
+                        )
+                    }
+                }
+            }
         }
     }
 
-    fun copyAssistant(assistant: Assistant, copyMemories: Boolean = false) {
+    fun selectHermesProfile(profile: HermesChatbotProfile) {
+        val current = _profilesState.value as? HermesProfilesUiState.Ready ?: return
         viewModelScope.launch {
-            val copiedAssistant = assistant.copy(
-                id = kotlin.uuid.Uuid.random(),
-                name = "${assistant.name} (Clone)",
-                avatar = if (assistant.avatar is Avatar.Image) Avatar.Dummy else assistant.avatar,
-            )
-            settingsStore.update { it.copy(assistants = it.assistants.plus(copiedAssistant)) }
-            if (copyMemories) {
-                memoryRepository.copyFiles(
-                    fromAssistantId = assistant.id.toString(),
-                    toAssistantId = copiedAssistant.id.toString(),
+            var targetAssistantId: Uuid? = null
+            settingsStore.update { old ->
+                val switched = HermesProfileDirectory.switchToProfile(
+                    settings = old,
+                    provider = current.provider,
+                    target = profile,
+                    allProfiles = current.profiles,
                 )
+                if (switched != null) {
+                    targetAssistantId = switched.second
+                    switched.first
+                } else {
+                    old
+                }
+            }
+            val assistantId = targetAssistantId ?: return@launch
+            try {
+                hermesSessionHub.syncSessionsForAssistant(assistantId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failed to sync Hermes sessions after profile switch to ${profile.profileName}", e)
             }
         }
     }
-
-    fun getMemories(assistant: Assistant) = memoryRepository.getFilesFlow(assistant.memoryId)
 }
