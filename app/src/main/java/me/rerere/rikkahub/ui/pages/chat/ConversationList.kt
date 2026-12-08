@@ -65,6 +65,8 @@ import me.rerere.rikkahub.ui.theme.extendColors
 
 internal val DrawerTrailingButtonSize = ChatTopBarButtonSize
 internal val DrawerTrailingIconSize = ChatTopBarIconSize
+// MessageAdd01 是满框聊天气泡，视觉面积比同列的加号/三点/搜索更大，字形略收小以对齐视觉大小
+private val DrawerNewChatIconSize = 20.dp
 internal val DrawerTrailingEndPadding = 8.dp
 internal val DrawerContainerOuterPadding = 4.dp
 internal val DrawerContainerInnerPadding = DrawerTrailingEndPadding - DrawerContainerOuterPadding
@@ -109,7 +111,7 @@ internal fun ColumnScope.ConversationList(
                         Icon(
                             imageVector = HugeIcons.MessageAdd01,
                             contentDescription = stringResource(R.string.chat_page_drawer_new_chat),
-                            modifier = Modifier.size(DrawerTrailingIconSize),
+                            modifier = Modifier.size(DrawerNewChatIconSize),
                         )
                     }
                 }
@@ -139,7 +141,7 @@ internal fun DrawerCategoryTitle(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = if (action != null) DrawerTrailingButtonSize else 32.dp)
+            .heightIn(min = DrawerTrailingButtonSize)
             .padding(start = 16.dp, end = DrawerTrailingEndPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -147,7 +149,9 @@ internal fun DrawerCategoryTitle(
             text = stringResource(label),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .align(Alignment.Bottom),
         )
         action?.invoke()
     }
