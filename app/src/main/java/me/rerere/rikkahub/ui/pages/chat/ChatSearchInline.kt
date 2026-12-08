@@ -6,6 +6,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -212,6 +213,14 @@ internal fun ChatSearchInline(
             },
         contentAlignment = Alignment.CenterStart,
     ) {
+        if (state.expanded) {
+            // 展开时拦截整条搜索胶囊的点击，避免左侧 16dp 留白穿透点到被覆盖的头像按钮。
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(interactionSource = null, indication = null, onClick = {}),
+            )
+        }
         if (inputReady) {
             InlineSearchInput(
                 state = state,
