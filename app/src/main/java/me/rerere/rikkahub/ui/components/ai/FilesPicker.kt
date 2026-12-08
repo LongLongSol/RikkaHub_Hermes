@@ -17,10 +17,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
@@ -215,12 +215,14 @@ internal fun FilesPicker(
             )
 
             // 矮屏上放不下时可以滚动，避免底部的压缩对话等入口被挤出屏幕
+            // 外层 AttachmentSheetPopup 已有 top = 8.dp，统一 horizontal/bottom = 8.dp 保证四边留白一致，
+            // 与外层 24.dp 弹窗圆角配合卡片 16.dp 圆角同心对齐（24 - 8 = 16）
             FilesPickerPage.MAIN -> Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 16.dp),
+                    .padding(horizontal = 8.dp)
+                    .padding(bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 AttachmentGrid(
@@ -611,6 +613,10 @@ private class AttachmentAction(
     val onClick: () -> Unit,
 )
 
+private val AttachmentTileHeight = 72.dp
+private val AttachmentTileShape = RoundedCornerShape(16.dp)
+private val AttachmentTilePressedShape = RoundedCornerShape(12.dp)
+
 // 附件入口：一行最多四个，再多就均分成两行
 @Composable
 private fun AttachmentGrid(
@@ -626,6 +632,7 @@ private fun AttachmentGrid(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 row.fastForEach { action ->
                     AttachmentTile(
@@ -645,17 +652,17 @@ private fun AttachmentTile(
 ) {
     FilledTonalButton(
         onClick = action.onClick,
-        // 按下时圆角收紧
+        // 与外层 24.dp 弹窗（8.dp 边距）同心对齐并融入输入框/附件条圆角体系，按下时收紧
         shapes = ButtonDefaults.shapes(
-            shape = MaterialTheme.shapes.extraLarge,
-            pressedShape = MaterialTheme.shapes.medium,
+            shape = AttachmentTileShape,
+            pressedShape = AttachmentTilePressedShape,
         ),
-        modifier = modifier.heightIn(min = 88.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 16.dp),
+        modifier = modifier.height(AttachmentTileHeight),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Icon(
                 imageVector = action.icon,
