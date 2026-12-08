@@ -27,7 +27,6 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,8 +70,8 @@ internal val DrawerTrailingIconSize = ChatTopBarIconSize
 private val DrawerNewChatIconSize = 20.dp
 // 分类标题行统一高度（置顶 / 项目 / 全部对话一致），避免 48dp 按钮撑高行高留下大块顶空
 private val DrawerCategoryTitleMinHeight = 40.dp
-// 文字与右侧按钮共用底部留白；配合 16sp 行高使 48dp 按钮落在 [0, 48dp]，吃满下方 8dp 行间距且不侵入下一行
-private val DrawerCategoryTitleBottomPadding = 8.dp
+// 文字与右侧按钮共用底部留白（0dp 贴行底，依靠 LazyColumn 的 8dp 行间距与下一行留白）
+private val DrawerCategoryTitleBottomPadding = 0.dp
 private val DrawerCategoryTitleFallbackBandHeight = 16.dp
 internal val DrawerTrailingEndPadding = 8.dp
 internal val DrawerContainerOuterPadding = 4.dp
@@ -210,7 +209,7 @@ internal fun ConversationItem(
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
     val backgroundColor = if (selected) {
-        MaterialTheme.colorScheme.surfaceColorAtElevation(8.dp)
+        MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
         Color.Transparent
     }
