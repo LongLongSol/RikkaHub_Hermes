@@ -16,7 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
@@ -40,17 +39,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
 internal const val INTRO_TOTAL_DURATION_MS = 2250
-internal const val INTRO_SKIP_COLLAPSE_MS = 280
 
 internal enum class EmblemVisualState {
-    STEP_ONE,
-    STEP_TWO,
+    IDLE,
+    AUTHORIZING,
+    VERIFIED,
     CONNECTING,
     ERROR,
     SUCCESS,
@@ -96,7 +94,6 @@ internal fun ArchitecturalBlueprintBackground(
         val h = size.height
         val cell = 28.dp.toPx()
 
-        // 顶部/左侧极克制的仪表面板微光，不破坏纯黑 AMOLED 背景的深邃感
         val glowCenter = if (isExpandedLandscape) {
             Offset(w * 0.22f, h * 0.45f)
         } else {
@@ -127,7 +124,6 @@ internal fun ArchitecturalBlueprintBackground(
             center = secondaryCenter,
         )
 
-        // 测绘基准点阵：每 4 格在交点绘制微十字标尺
         val cols = (w / cell).toInt() + 1
         val rows = (h / cell).toInt() + 1
         val dotRadius = 0.85.dp.toPx()
@@ -173,7 +169,6 @@ internal fun ArchitecturalBlueprintBackground(
                 end = Offset(splitX, h * 0.5f + halfSpan),
                 strokeWidth = 1.dp.toPx(),
             )
-            // 分割线中点铆标
             val markerSize = 4.dp.toPx() * lineAlpha
             drawDiamond(
                 center = Offset(splitX, h * 0.5f),
@@ -186,9 +181,7 @@ internal fun ArchitecturalBlueprintBackground(
 }
 
 /**
- * 开场「结构生长 → 坍缩成界」连续矢量画布。
- *
- * 时间轴（0f..1f 对应 0.00s..2.25s）：
+ * 开场「结构生长 → 坍缩成界」连续矢量画布（2.25s，不可跳过）：
  * - 起 (0.00..0.20)：原点锁点 + 四向基准轴高速射出与刻度点亮
  * - 承 (0.20..0.51)：外框四角围合 + 斜撑与内菱形桁架生长 + 八节点顺时针铆合
  * - 转 (0.51..0.73)：Hermes H 双柱门拱立起 + 15°→0° 精密校平 + 扫描定格呼吸
@@ -214,7 +207,6 @@ internal fun StructuralIntroCanvas(
         val w = size.width
         val h = size.height
 
-        // 各阶段标准化曲线
         val originT = ArchitecturalDecel.transform(segment(progress, 0.00f, 0.09f))
         val axisT = ArchitecturalDecel.transform(segment(progress, 0.04f, 0.21f))
         val frameT = StructuralSnap.transform(segment(progress, 0.20f, 0.39f))
@@ -225,12 +217,11 @@ internal fun StructuralIntroCanvas(
         val sweepT = CrispInOut.transform(segment(progress, 0.64f, 0.74f))
         val collapseT = StructuralSnap.transform(segment(progress, 0.73f, 0.97f))
 
-        // 坍缩阶段起止中心与尺度
         val startCenter = Offset(w * 0.5f, h * 0.45f)
         val startRadius = min(w, h) * if (isExpandedLandscape) 0.20f else 0.24f
 
         val endCenter = if (isExpandedLandscape) {
-            Offset(w * 0.21f, h * 0.43f)
+            Offset(w * 0.21f, h * 0.44f)
         } else {
             targetPortraitCenter
         }
@@ -245,18 +236,15 @@ internal fun StructuralIntroCanvas(
             y = lerpF(startCenter.y, endCenter.y, collapseT),
         )
         val currentRadius = lerpF(startRadius, endRadius, collapseT)
-
-        // 坍缩末段淡出以便无缝交接给常驻 Live Emblem
         val fadeOutToLive = 1f - segment(progress, 0.94f, 1.00f)
 
-        // 1. 起：全屏基准轴线（坍缩时演变为页眉/工作区结构基准线）
+        // 1. 起：全屏基准轴线
         if (axisT > 0f && fadeOutToLive > 0f) {
             val hSpan = w * 0.42f * axisT * (1f - collapseT * 0.35f)
             val vSpan = h * 0.34f * axisT * (1f - collapseT)
             val axisAlpha = lerpF(0.45f, 0.16f, collapseT) * fadeOutToLive
             val axisStroke = 1.dp.toPx()
 
-            // 水平基准轴（坍缩时向下落位为界面水平标尺）
             val hAxisY = if (isExpandedLandscape) {
                 currentCenter.y
             } else {
@@ -271,7 +259,6 @@ internal fun StructuralIntroCanvas(
                 strokeWidth = axisStroke,
             )
 
-            // 垂直基准轴（坍缩时向中心收束消失）
             if (vSpan > 1f) {
                 drawLine(
                     color = outline.copy(alpha = axisAlpha * (1f - collapseT)),
@@ -281,7 +268,6 @@ internal fun StructuralIntroCanvas(
                 )
             }
 
-            // 轴线测绘刻度（沿主轴向外逐格浮现）
             val tickAlpha = (1f - collapseT) * 0.55f * fadeOutToLive
             if (tickAlpha > 0.01f) {
                 val tickStep = currentRadius * 0.35f
@@ -320,7 +306,7 @@ internal fun StructuralIntroCanvas(
             }
         }
 
-        // 2. 坍缩期四角工作区定位准星（从结构四角向外撑开界定出表单边界）
+        // 2. 坍缩期四角工作区定位准星
         if (collapseT > 0.02f && fadeOutToLive > 0f) {
             val bracketAlpha = sin(collapseT * PI).toFloat().coerceIn(0f, 1f) * 0.55f * fadeOutToLive
             if (bracketAlpha > 0.01f) {
@@ -341,7 +327,7 @@ internal fun StructuralIntroCanvas(
             }
         }
 
-        // 3. 原点锁点微脉冲环（仅在“起”阶段闪现）
+        // 3. 原点锁点微脉冲环
         if (originT > 0f && progress < 0.28f) {
             val pulseAlpha = (1f - segment(progress, 0.08f, 0.26f)).coerceIn(0f, 1f)
             val pulseRadius = lerpF(4.dp.toPx(), currentRadius * 0.42f, originT)
@@ -359,7 +345,7 @@ internal fun StructuralIntroCanvas(
             )
         }
 
-        // 4. 主建筑结构组装（承 + 转 + 落）
+        // 4. 主建筑结构组装
         if (fadeOutToLive > 0f) {
             drawHermesArchitectureRig(
                 center = currentCenter,
@@ -382,7 +368,7 @@ internal fun StructuralIntroCanvas(
 }
 
 /**
- * 常驻活体几何徽标：坍缩完成后接管开场几何结构，并实时响应步骤切换、连接握手、出错与锁定成功。
+ * 常驻活体几何徽标：坍缩完成后接管开场几何结构，实时响应授权等待、凭据就绪、连接握手、出错与成功。
  */
 @Composable
 internal fun HermesStructuralEmblem(
@@ -413,11 +399,11 @@ internal fun HermesStructuralEmblem(
         label = "idle_breath",
     )
 
-    // 步骤二切换时内菱形旋转 45° 锁定，连接中叠加节奏性校平旋转
-    val stepRotation by animateFloatAsState(
+    val targetRotation by animateFloatAsState(
         targetValue = when (visualState) {
-            EmblemVisualState.STEP_ONE -> 0f
-            EmblemVisualState.STEP_TWO -> 45f
+            EmblemVisualState.IDLE -> 0f
+            EmblemVisualState.AUTHORIZING -> 22.5f
+            EmblemVisualState.VERIFIED -> 45f
             EmblemVisualState.CONNECTING -> 45f
             EmblemVisualState.ERROR -> 45f
             EmblemVisualState.SUCCESS -> 0f
@@ -426,21 +412,18 @@ internal fun HermesStructuralEmblem(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMediumLow,
         ),
-        label = "step_rotation",
+        label = "emblem_rotation",
     )
 
     val accentColor by animateColorAsState(
         targetValue = when (visualState) {
             EmblemVisualState.ERROR -> colorScheme.error
-            EmblemVisualState.SUCCESS -> colorScheme.primary
-            EmblemVisualState.CONNECTING -> colorScheme.primary
             else -> colorScheme.primary
         },
         animationSpec = tween(durationMillis = 240),
         label = "accent_color",
     )
 
-    // 出错时执行克制的阻尼水平微震
     val errorShake = remember { Animatable(0f) }
     LaunchedEffect(visualState) {
         if (visualState == EmblemVisualState.ERROR) {
@@ -457,7 +440,6 @@ internal fun HermesStructuralEmblem(
         }
     }
 
-    // 成功时绘制矢量勾选 + 方形共振波
     val successProgress = remember { Animatable(0f) }
     LaunchedEffect(visualState) {
         if (visualState == EmblemVisualState.SUCCESS) {
@@ -482,17 +464,17 @@ internal fun HermesStructuralEmblem(
         val center = Offset(this.size.width * 0.5f + shakePx, this.size.height * 0.5f)
         val strokeScale = (radius / 64.dp.toPx()).coerceIn(0.68f, 1.15f)
 
-        // 连接中的脉冲相位旋转：每次半拍加速、半拍停顿，有机械校准节拍而非匀速转圈
-        val kineticDeltaDeg = if (visualState == EmblemVisualState.CONNECTING) {
-            val beat = (connectPhase * 2f) % 1f
-            val stepped = StructuralSnap.transform(beat.coerceAtMost(0.7f) / 0.7f)
-            val halfIndex = if (connectPhase >= 0.5f) 1f else 0f
-            (halfIndex + stepped) * 90f
-        } else {
-            0f
+        val kineticDeltaDeg = when (visualState) {
+            EmblemVisualState.CONNECTING -> {
+                val beat = (connectPhase * 2f) % 1f
+                val stepped = StructuralSnap.transform(beat.coerceAtMost(0.7f) / 0.7f)
+                val halfIndex = if (connectPhase >= 0.5f) 1f else 0f
+                (halfIndex + stepped) * 90f
+            }
+            EmblemVisualState.AUTHORIZING -> sin(connectPhase * 2f * PI).toFloat() * 8f
+            else -> 0f
         }
 
-        // 成功共振外框波纹
         if (visualState == EmblemVisualState.SUCCESS && successProgress.value > 0f) {
             val wave = successProgress.value
             val waveRadius = radius * lerpF(0.95f, 1.28f, wave)
@@ -505,7 +487,6 @@ internal fun HermesStructuralEmblem(
             )
         }
 
-        // 绘制主体几何网关结构
         drawHermesArchitectureRig(
             center = center,
             radius = radius,
@@ -513,19 +494,22 @@ internal fun HermesStructuralEmblem(
             trussProgress = 1f,
             rivetProgress = 1f,
             portalProgress = if (visualState == EmblemVisualState.SUCCESS) {
-                (1f - segment(successProgress.value, 0f, 0.35f))
+                1f - segment(successProgress.value, 0f, 0.35f)
             } else {
                 1f
             },
-            trussRotationDeg = stepRotation + kineticDeltaDeg,
+            trussRotationDeg = targetRotation + kineticDeltaDeg,
             sweepProgress = 0f,
             primaryColor = accentColor,
             structuralColor = structuralColor,
             secondaryLineColor = secondaryLineColor,
             fillTint = fillTint,
             accentNodeColor = accentColor.copy(
-                alpha = if (visualState == EmblemVisualState.CONNECTING) {
-                    0.65f + 0.35f * sin(connectPhase * 2f * PI).toFloat()
+                alpha = if (
+                    visualState == EmblemVisualState.CONNECTING ||
+                    visualState == EmblemVisualState.AUTHORIZING
+                ) {
+                    0.62f + 0.38f * sin(connectPhase * 2f * PI).toFloat()
                 } else {
                     0.78f + 0.22f * idleBreath
                 },
@@ -533,7 +517,6 @@ internal fun HermesStructuralEmblem(
             strokeScale = strokeScale,
         )
 
-        // 连接中：四向轴线向中心汇聚的信号脉冲粒子
         if (visualState == EmblemVisualState.CONNECTING) {
             val p = connectPhase
             val travelDist = lerpF(radius * 1.12f, radius * 0.22f, ArchitecturalDecel.transform(p))
@@ -554,7 +537,6 @@ internal fun HermesStructuralEmblem(
             }
         }
 
-        // 成功：中心实心菱形 + 利落的矢量勾选路径
         if (visualState == EmblemVisualState.SUCCESS && successProgress.value > 0.15f) {
             val checkT = StructuralSnap.transform(segment(successProgress.value, 0.18f, 0.85f))
             val badgeR = radius * 0.42f * StructuralSnap.transform(segment(successProgress.value, 0.10f, 0.45f))
@@ -592,107 +574,79 @@ internal fun HermesStructuralEmblem(
 }
 
 /**
- * 12 格精密建筑脉冲遥测条：替代传统旋转进度圈，用于连接握手中。
+ * 登录按钮内置的分段式金色连接进度条（替代独立进度框）：
+ * 按当前连接阶段平滑推进已点亮段数，前沿活跃段附带呼吸脉冲，就绪时全段锁定满亮。
  */
 @Composable
-internal fun StructuralTelemetryBar(
+internal fun SegmentedLoginProgressTrack(
+    progress: Float,
+    isReady: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val infinite = rememberInfiniteTransition(label = "telemetry_bar")
-    val waveHead by infinite.animateFloat(
-        initialValue = -0.25f,
-        targetValue = 1.25f,
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 360, easing = ArchitecturalDecel),
+        label = "login_bar_progress",
+    )
+    val infinite = rememberInfiniteTransition(label = "login_bar_pulse")
+    val pulse by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1250, easing = CrispInOut),
-            repeatMode = RepeatMode.Restart,
+            animation = tween(durationMillis = 820, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
         ),
-        label = "wave_head",
+        label = "login_active_pulse",
     )
 
     val activeColor = colorScheme.primary
-    val baseColor = colorScheme.outlineVariant.copy(alpha = 0.45f)
+    val inactiveColor = colorScheme.outlineVariant.copy(alpha = 0.42f)
 
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(10.dp),
-    ) {
-        val count = 16
+    Canvas(modifier = modifier.height(12.dp)) {
+        val segmentCount = 10
         val gap = 4.dp.toPx()
-        val segWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
-        val baseHeight = 4.dp.toPx()
-        val maxHeight = size.height
+        val segWidth = ((size.width - gap * (segmentCount - 1)) / segmentCount).coerceAtLeast(3f)
+        val radius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+        val filledFloat = animatedProgress * segmentCount
+        val activeIndex = filledFloat.toInt().coerceIn(0, segmentCount - 1)
 
-        for (i in 0 until count) {
-            val norm = i.toFloat() / (count - 1).coerceAtLeast(1)
-            val dist = abs(norm - waveHead)
-            val intensity = (1f - (dist / 0.28f)).coerceIn(0f, 1f)
-            val barHeight = lerpF(baseHeight, maxHeight, intensity * intensity)
+        for (i in 0 until segmentCount) {
             val left = i * (segWidth + gap)
-            val top = (size.height - barHeight) * 0.5f
+            val fill = (filledFloat - i).coerceIn(0f, 1f)
 
+            // 底层未点亮槽位
             drawRoundRect(
-                color = if (intensity > 0.05f) {
-                    activeColor.copy(alpha = lerpF(0.28f, 1f, intensity))
-                } else {
-                    baseColor
-                },
-                topLeft = Offset(left, top),
-                size = Size(segWidth, barHeight),
-                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx()),
+                color = inactiveColor,
+                topLeft = Offset(left, 1.dp.toPx()),
+                size = Size(segWidth, size.height - 2.dp.toPx()),
+                cornerRadius = radius,
             )
+
+            // 已点亮金色段落
+            if (fill > 0.01f) {
+                val isLeading = !isReady && i == activeIndex
+                val segAlpha = if (isLeading) lerpF(0.62f, 1f, pulse) else 1f
+                val extraH = if (isLeading) lerpF(0f, 1.dp.toPx(), pulse) else 0.5.dp.toPx()
+                drawRoundRect(
+                    color = activeColor.copy(alpha = segAlpha),
+                    topLeft = Offset(left, 1.dp.toPx() - extraH),
+                    size = Size(segWidth * fill, (size.height - 2.dp.toPx()) + extraH * 2f),
+                    cornerRadius = radius,
+                )
+            } else if (!isReady && i == activeIndex) {
+                // 前沿准备中的微光段
+                drawRoundRect(
+                    color = activeColor.copy(alpha = lerpF(0.18f, 0.5f, pulse)),
+                    topLeft = Offset(left, 1.dp.toPx()),
+                    size = Size(segWidth, size.height - 2.dp.toPx()),
+                    cornerRadius = radius,
+                )
+            }
         }
     }
 }
 
-/**
- * 主按钮内部三柱几何脉冲指示器（与 H 门拱语言呼应）。
- */
-@Composable
-internal fun StructuralButtonPulse(
-    color: Color,
-    modifier: Modifier = Modifier,
-) {
-    val infinite = rememberInfiniteTransition(label = "btn_pulse")
-    val phase by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 960, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "btn_phase",
-    )
-
-    Canvas(modifier = modifier.size(width = 18.dp, height = 14.dp)) {
-        val barWidth = 2.6.dp.toPx()
-        val gap = (size.width - barWidth * 3f) / 2f
-        val minH = size.height * 0.34f
-        val maxH = size.height
-
-        for (i in 0 until 3) {
-            val wave = (sin(phase - i * 0.95f) * 0.5f + 0.5f)
-            val h = lerpF(minH, maxH, wave)
-            val left = i * (barWidth + gap)
-            val top = (size.height - h) * 0.5f
-            drawRect(
-                color = color.copy(alpha = lerpF(0.45f, 1f, wave)),
-                topLeft = Offset(left, top),
-                size = Size(barWidth, h),
-            )
-        }
-    }
-}
-
-/**
- * 绘制完整的 Hermes 建筑几何骨架：
- * 1) 外切角工程框架（从四角向中点生长围合）
- * 2) 四向斜撑与内层 45° 菱形桁架
- * 3) 八个结构交点铆钉
- * 4) 中央 Hermes 抽象「H」双柱门拱 + 核心菱形
- * 5) 可选的定格斜向扫光
- */
 private fun DrawScope.drawHermesArchitectureRig(
     center: Offset,
     radius: Float,
@@ -713,12 +667,10 @@ private fun DrawScope.drawHermesArchitectureRig(
     val hairlineStroke = 1.05.dp.toPx() * strokeScale
     val portalStroke = 2.8.dp.toPx() * strokeScale
 
-    // 1. 外围工程框架（四角向中点生长围合）
     if (frameProgress > 0f) {
         val half = radius
         val chamfer = radius * 0.18f
 
-        // 极浅结构底面填充
         if (frameProgress > 0.4f) {
             val fillAlpha = ((frameProgress - 0.4f) / 0.6f).coerceIn(0f, 1f)
             val bgPath = buildChamferedOctagon(center, half, chamfer)
@@ -728,19 +680,14 @@ private fun DrawScope.drawHermesArchitectureRig(
             )
         }
 
-        // 四角向四边中点生长的 L 形结构梁
         val span = (half - chamfer) * frameProgress
         val corners = listOf(
-            // 左上
             Pair(Offset(center.x - half + chamfer, center.y - half), Offset(1f, 0f)),
             Pair(Offset(center.x - half, center.y - half + chamfer), Offset(0f, 1f)),
-            // 右上
             Pair(Offset(center.x + half - chamfer, center.y - half), Offset(-1f, 0f)),
             Pair(Offset(center.x + half, center.y - half + chamfer), Offset(0f, 1f)),
-            // 右下
             Pair(Offset(center.x + half - chamfer, center.y + half), Offset(-1f, 0f)),
             Pair(Offset(center.x + half, center.y + half - chamfer), Offset(0f, -1f)),
-            // 左下
             Pair(Offset(center.x - half + chamfer, center.y + half), Offset(1f, 0f)),
             Pair(Offset(center.x - half, center.y + half - chamfer), Offset(0f, -1f)),
         )
@@ -754,7 +701,6 @@ private fun DrawScope.drawHermesArchitectureRig(
             )
         }
 
-        // 四个 45° 切角斜边
         val bevelT = segment(frameProgress, 0.35f, 1f)
         if (bevelT > 0f) {
             val bevelPairs = listOf(
@@ -778,7 +724,6 @@ private fun DrawScope.drawHermesArchitectureRig(
             }
         }
 
-        // 外缘四个独立角标刻度（Corner Ticks）
         val tickOut = radius * 1.13f
         val tickArm = radius * 0.12f * frameProgress
         drawCornerBrackets(
@@ -791,11 +736,9 @@ private fun DrawScope.drawHermesArchitectureRig(
         )
     }
 
-    // 2. 内层斜撑与旋转 45° 菱形桁架
     if (trussProgress > 0f) {
         val innerR = radius * 0.72f
         rotate(degrees = trussRotationDeg, pivot = center) {
-            // 四条从中心顶出的对角斜撑
             val strutLen = innerR * trussProgress
             val diag = strutLen * 0.7071f
             val strutAlpha = secondaryLineColor.alpha * 0.65f
@@ -812,7 +755,6 @@ private fun DrawScope.drawHermesArchitectureRig(
                 strokeWidth = hairlineStroke,
             )
 
-            // 菱形桁架四边同步绘制
             val top = Offset(center.x, center.y - innerR)
             val right = Offset(center.x + innerR, center.y)
             val bottom = Offset(center.x, center.y + innerR)
@@ -830,7 +772,6 @@ private fun DrawScope.drawHermesArchitectureRig(
         }
     }
 
-    // 3. 八个结构节点铆钉（顺时针依次咬合点亮）
     if (rivetProgress > 0f) {
         val nodeRadius = 2.1.dp.toPx() * strokeScale
         val innerR = radius * 0.72f
@@ -870,14 +811,12 @@ private fun DrawScope.drawHermesArchitectureRig(
         }
     }
 
-    // 4. 中央 Hermes 抽象「H」双柱门拱 + 核心菱形
     if (portalProgress > 0f) {
         val pillarT = segment(portalProgress, 0.0f, 0.68f)
         val beamT = segment(portalProgress, 0.42f, 1.0f)
         val pillarOffsetX = radius * 0.26f
         val pillarHalfH = radius * 0.36f * pillarT
 
-        // 左柱（自下而上立起）
         drawLine(
             color = primaryColor,
             start = Offset(center.x - pillarOffsetX, center.y + radius * 0.36f),
@@ -885,7 +824,6 @@ private fun DrawScope.drawHermesArchitectureRig(
             strokeWidth = portalStroke,
             cap = StrokeCap.Square,
         )
-        // 右柱（自上而下立起）
         drawLine(
             color = primaryColor,
             start = Offset(center.x + pillarOffsetX, center.y - radius * 0.36f),
@@ -893,7 +831,6 @@ private fun DrawScope.drawHermesArchitectureRig(
             strokeWidth = portalStroke,
             cap = StrokeCap.Square,
         )
-        // 中央横梁（从两侧向中点合龙）
         if (beamT > 0f) {
             val halfSpan = pillarOffsetX * beamT
             drawLine(
@@ -910,7 +847,6 @@ private fun DrawScope.drawHermesArchitectureRig(
                 strokeWidth = portalStroke * 0.88f,
                 cap = StrokeCap.Square,
             )
-            // 核心菱形锚点
             drawDiamond(
                 center = center,
                 radius = radius * 0.115f * beamT,
@@ -920,7 +856,6 @@ private fun DrawScope.drawHermesArchitectureRig(
         }
     }
 
-    // 5. 定格瞬间的一束克制斜向扫光
     if (sweepProgress > 0.01f && sweepProgress < 0.99f) {
         val sweepOffset = lerpF(-radius * 1.4f, radius * 1.4f, sweepProgress)
         val sweepAlpha = sin(sweepProgress * PI).toFloat() * 0.28f
@@ -987,16 +922,12 @@ private fun DrawScope.drawCornerBrackets(
     val t = center.y - halfHeight
     val b = center.y + halfHeight
 
-    // 左上
     drawLine(color, Offset(l, t), Offset(l + armLength, t), strokeWidth)
     drawLine(color, Offset(l, t), Offset(l, t + armLength), strokeWidth)
-    // 右上
     drawLine(color, Offset(r, t), Offset(r - armLength, t), strokeWidth)
     drawLine(color, Offset(r, t), Offset(r, t + armLength), strokeWidth)
-    // 右下
     drawLine(color, Offset(r, b), Offset(r - armLength, b), strokeWidth)
     drawLine(color, Offset(r, b), Offset(r, b - armLength), strokeWidth)
-    // 左下
     drawLine(color, Offset(l, b), Offset(l + armLength, b), strokeWidth)
     drawLine(color, Offset(l, b), Offset(l, b - armLength), strokeWidth)
 }

@@ -46,6 +46,20 @@
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.HOME" />
     </intent>
+    <!-- RFC 8252 浏览器授权：查询 Custom Tabs 与系统浏览器 -->
+    <intent>
+      <action android:name="android.support.customtabs.action.CustomTabsService" />
+    </intent>
+    <intent>
+      <action android:name="android.intent.action.VIEW" />
+      <category android:name="android.intent.category.BROWSABLE" />
+      <data android:scheme="https" />
+    </intent>
+    <intent>
+      <action android:name="android.intent.action.VIEW" />
+      <category android:name="android.intent.category.BROWSABLE" />
+      <data android:scheme="http" />
+    </intent>
   </queries>
 
   <application
