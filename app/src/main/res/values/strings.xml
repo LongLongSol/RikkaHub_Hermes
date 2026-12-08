@@ -2160,4 +2160,13 @@
   <string name="loading_mcp_servers">Syncing MCP servers…</string>
   <string name="loading_web_server_starting">Starting web server…</string>
   <string name="loading_web_server_stopping">Stopping web server…</string>
+  <string name="hermes_retry_missing_user_message">Cannot find the corresponding user message to retry.</string>
+  <string name="hermes_retry_missing_row_id">Message is not synced with the Hermes server yet. Refresh and try again.</string>
+  <string name="hermes_retry_deep_truncate_confirm_required">Retrying an earlier turn requires confirmation because later turns will be removed.</string>
+  <string name="hermes_retry_deep_truncate_title">Retry earlier turn?</string>
+  <string name="hermes_retry_deep_truncate_message">Retrying this turn will delete all subsequent turns in this conversation on the server. Continue?</string>
+  <string name="hermes_retry_deep_truncate_confirm">Retry</string>
+  <string name="hermes_branch_in_progress">Creating branch, please wait…</string>
+  <string name="hermes_branch_failed">Failed to create branch.</string>
+  <string name="hermes_branch_created">Branch created</string>
 </resources>

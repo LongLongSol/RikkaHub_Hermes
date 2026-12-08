@@ -1979,4 +1979,13 @@
   <string name="setting_display_page_panel_gestures">側邊面板手勢</string>
   <string name="setting_display_page_left_drawer_swipe">滑動開啟左側抽屜</string>
   <string name="setting_display_page_right_browser_swipe">滑動開啟右側面板</string>
+  <string name="hermes_retry_missing_user_message">找不到對應的使用者輸入，無法重試</string>
+  <string name="hermes_retry_missing_row_id">訊息尚未同步到 Hermes 伺服器，請重新整理對話後重試</string>
+  <string name="hermes_retry_deep_truncate_confirm_required">重試中間輪次會刪除後續對話，請先確認</string>
+  <string name="hermes_retry_deep_truncate_title">確認重試此輪對話？</string>
+  <string name="hermes_retry_deep_truncate_message">從這一輪重試會刪除伺服器上該輪之後的全部後續對話，且目前回覆會重新生成。確定繼續嗎？</string>
+  <string name="hermes_retry_deep_truncate_confirm">繼續重試</string>
+  <string name="hermes_branch_in_progress">正在建立分支，請稍候…</string>
+  <string name="hermes_branch_failed">建立分支失敗</string>
+  <string name="hermes_branch_created">已建立分支對話</string>
 </resources>

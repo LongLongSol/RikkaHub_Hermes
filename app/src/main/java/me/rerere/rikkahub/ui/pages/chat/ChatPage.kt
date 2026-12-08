@@ -1613,8 +1613,10 @@ private fun ChatPageContent(
                     }
                 },
                 onRegenerate = {
-                    chatScrollAnchor.anchorTurnOf(conversation.messageNodes, it.id)
-                    vm.regenerateAtMessage(it)
+                    if (!vm.needsHermesDeepTruncateConfirm(it)) {
+                        chatScrollAnchor.anchorTurnOf(conversation.messageNodes, it.id)
+                    }
+                    vm.requestRegenerateAtMessage(it)
                 },
                 onEdit = {
                     inputState.editingMessage = it.id
@@ -1622,8 +1624,18 @@ private fun ChatPageContent(
                 },
                 onForkMessage = {
                     scope.launch {
-                        val fork = vm.forkMessage(message = it)
-                        navigateToChatPage(navController, chatId = fork.id)
+                        vm.forkMessageResult(message = it)
+                            .onSuccess { fork ->
+                                toaster.show(context.getString(R.string.hermes_branch_created), type = ToastType.Success)
+                                navigateToChatPage(navController, chatId = fork.id)
+                            }
+                            .onFailure { error ->
+                                val detail = error.message?.takeIf { msg -> msg.isNotBlank() }
+                                toaster.show(
+                                    detail ?: context.getString(R.string.hermes_branch_failed),
+                                    type = ToastType.Error,
+                                )
+                            }
                     }
                 },
                 onDelete = {
@@ -1894,6 +1906,22 @@ private fun ChatPageContent(
             },
             onDismiss = { showDeleteConfirm = false },
             text = { Text(stringResource(R.string.chat_page_delete_conversation_confirm)) },
+        )
+
+        val pendingDeepTruncateMessage = vm.pendingHermesDeepTruncateMessage
+        RikkaConfirmDialog(
+            show = pendingDeepTruncateMessage != null,
+            title = stringResource(R.string.hermes_retry_deep_truncate_title),
+            confirmText = stringResource(R.string.hermes_retry_deep_truncate_confirm),
+            dismissText = stringResource(R.string.cancel),
+            onConfirm = {
+                pendingDeepTruncateMessage?.let { msg ->
+                    chatScrollAnchor.anchorTurnOf(conversation.messageNodes, msg.id)
+                }
+                vm.confirmHermesDeepTruncate()
+            },
+            onDismiss = vm::dismissHermesDeepTruncate,
+            text = { Text(stringResource(R.string.hermes_retry_deep_truncate_message)) },
         )
 
         if (showBackgroundTasksSheet) {

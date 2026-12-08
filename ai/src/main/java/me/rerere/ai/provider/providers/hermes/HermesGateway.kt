@@ -283,10 +283,27 @@ data class HermesPromptSubmitResult(
     val forwarded: Boolean? = null,
 )
 
+/** `message.complete` 事件附带的持久化行回执（对应服务端 `PersistedTurn`）。 */
+data class HermesPersistedTurn(
+    val rowIds: List<Long> = emptyList(),
+    val complete: Boolean = false,
+    val userRowId: Long? = null,
+    val finalAssistantRowId: Long? = null,
+    val userRowIds: List<Long>? = null,
+)
+
+/** 带提交回执与 `message.complete` 持久化行回执的实时流式轮次。 */
+data class HermesLiveTurn(
+    val chunks: Flow<StreamChunk>,
+    val awaitSubmitResult: suspend () -> HermesPromptSubmitResult? = { null },
+    val awaitPersistedTurn: suspend () -> HermesPersistedTurn? = { null },
+)
+
 /** 带服务端截断回执（用于重绑 `rowId`）的流式轮次。 */
 data class HermesTruncatedTurn(
     val chunks: Flow<StreamChunk>,
     val submitResult: HermesPromptSubmitResult,
+    val awaitPersistedTurn: suspend () -> HermesPersistedTurn? = { null },
 )
 
 /** `session.branch` / `session.branch_whole` / `session.branch_stored` / `session.mutate(branch)` 的分支结果。 */
@@ -1191,20 +1208,41 @@ class HermesGateway internal constructor(
 
         private fun parsePromptSubmitResult(result: JsonObject): HermesPromptSubmitResult {
             val survivorUserRowIds = (result["survivor_user_row_ids"] as? JsonArray)?.map { element ->
-                (element as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull
+                (element as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull?.takeIf { it > 0L }
             }
             val survivorRowIdMap = (result["survivor_row_id_map"] as? JsonObject)?.mapValues { (_, value) ->
-                (value as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull
+                (value as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull?.takeIf { it > 0L }
             }
             return HermesPromptSubmitResult(
                 status = result.string("status"),
                 voiceStopped = (result["voice_stopped"] as? JsonPrimitive)?.booleanOrNull,
-                userRowId = (result["user_row_id"] as? JsonPrimitive)?.longOrNull,
+                userRowId = (result["user_row_id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L },
                 survivorUserRowIds = survivorUserRowIds,
                 survivorRowIdMap = survivorRowIdMap,
                 turnIsolation = (result["turn_isolation"] as? JsonPrimitive)?.booleanOrNull,
                 admissionId = result.string("admission_id"),
                 forwarded = (result["forwarded"] as? JsonPrimitive)?.booleanOrNull,
+            )
+        }
+
+        private fun parsePersistedTurn(raw: JsonObject?): HermesPersistedTurn? {
+            if (raw == null) return null
+            val rowIds = (raw["row_ids"] as? JsonArray).orEmpty()
+                .mapNotNull { (it as? JsonPrimitive)?.longOrNull?.takeIf { id -> id > 0L } }
+            val userRowIds = (raw["user_row_ids"] as? JsonArray)?.mapNotNull {
+                (it as? JsonPrimitive)?.longOrNull?.takeIf { id -> id > 0L }
+            }
+            val userRowId = (raw["user_row_id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+                ?: userRowIds?.lastOrNull()
+            val finalAssistantRowId = (raw["final_assistant_row_id"] as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
+            val complete = (raw["complete"] as? JsonPrimitive)?.booleanOrNull == true
+            if (rowIds.isEmpty() && userRowId == null && finalAssistantRowId == null && userRowIds == null) return null
+            return HermesPersistedTurn(
+                rowIds = rowIds,
+                complete = complete,
+                userRowId = userRowId,
+                finalAssistantRowId = finalAssistantRowId,
+                userRowIds = userRowIds,
             )
         }
 
@@ -1414,9 +1452,11 @@ class HermesGateway internal constructor(
         val chunks: Flow<StreamChunk>,
         private val onCancelBeforeCollect: suspend () -> Unit,
         private val onAbandonBeforeCollect: (Throwable) -> Unit,
+        private val onAwaitPersistedTurn: suspend () -> HermesPersistedTurn? = { null },
     ) {
         suspend fun cancelBeforeCollect() = onCancelBeforeCollect()
         fun abandonBeforeCollect(cause: Throwable) = onAbandonBeforeCollect(cause)
+        suspend fun awaitPersistedTurn(): HermesPersistedTurn? = onAwaitPersistedTurn()
     }
 
     private var connection: Connection? = null
@@ -2831,13 +2871,16 @@ class HermesGateway internal constructor(
                         )
                         turn?.submitAck?.completeExceptionally(failure)
                         turn?.submitReply?.completeExceptionally(failure)
+                        turn?.submitResultDeferred?.complete(null)
                         failTurn(failure)
                         if (error.isInvalidSessionError()) {
                             disconnect(failure)
                         }
                     } else {
+                        val replyObj = result ?: buildJsonObject {}
                         turn?.submitAck?.complete(Unit)
-                        turn?.submitReply?.complete(result ?: buildJsonObject {})
+                        turn?.submitReply?.complete(replyObj)
+                        turn?.submitResultDeferred?.complete(parsePromptSubmitResult(replyObj))
                     }
                 }
             }
@@ -2937,6 +2980,7 @@ class HermesGateway internal constructor(
                         chunks = resumed.events.receiveAsFlow(),
                         onCancelBeforeCollect = { interruptIfActive(resumed) },
                         onAbandonBeforeCollect = { cause -> failTurnIfActive(resumed, cause) },
+                        onAwaitPersistedTurn = { resumed.persistedTurnDeferred.await() },
                     ),
                 ),
             )
@@ -3200,6 +3244,7 @@ class HermesGateway internal constructor(
                     val text = payload?.string("text")
                     val status = payload?.string("status")?.lowercase()
                     val errorMsg = payload?.string("error") ?: payload?.string("failure_reason")
+                    val persistedTurn = parsePersistedTurn(payload?.get("persisted_turn") as? JsonObject)
                     if (status == "error" && text.isNullOrEmpty() && !errorMsg.isNullOrBlank()) {
                         sawLiveEventDuringResume = true
                         justFinishedTurn = true
@@ -3210,13 +3255,13 @@ class HermesGateway internal constructor(
                         sawLiveEventDuringResume = true
                         justFinishedTurn = true
                         lastTurnEnded = true
-                        finishTurn(text)
+                        finishTurn(text, persistedTurn)
                     } else if (!text.isNullOrEmpty() && !justFinishedTurn && !lastTurnEnded && !ephemeral) {
                         sawLiveEventDuringResume = true
                         ensureResumedTurn()
                         justFinishedTurn = true
                         lastTurnEnded = true
-                        finishTurn(text)
+                        finishTurn(text, persistedTurn)
                     } else {
                         justFinishedTurn = true
                         lastTurnEnded = true
@@ -3296,6 +3341,7 @@ class HermesGateway internal constructor(
             }
             turn?.takeIf { it.submitConnection === this }?.submitAck?.completeExceptionally(cause)
             turn?.takeIf { it.submitConnection === this }?.submitReply?.completeExceptionally(cause)
+            turn?.takeIf { it.submitConnection === this }?.submitResultDeferred?.complete(null)
             if (ephemeral) failTurn(cause)
             ready.completeExceptionally(cause)
             disconnected.complete(Unit)
@@ -3466,6 +3512,9 @@ class HermesGateway internal constructor(
             val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
             val fallbackParent = synchronized(stateLock) { storedSessionId ?: sessionId }
             if (sessionAuthority) {
+                if (!whole && throughMessageId == null) {
+                    throw IOException("缺少目标消息的服务端行 ID，无法在该位置创建分支")
+                }
                 try {
                     val mutated = mutateOnConnection(
                         operation = "branch",
@@ -3485,6 +3534,9 @@ class HermesGateway internal constructor(
                 }
             }
             val useWhole = whole && count == null
+            if (!useWhole && count == null) {
+                throw IOException("较早历史尚未加载完整，无法在该消息处创建分支，请先向上加载全部历史")
+            }
             val method = if (useWhole) "session.branch_whole" else "session.branch"
             val result = checkedRpc(
                 method = method,
@@ -3591,7 +3643,21 @@ class HermesGateway internal constructor(
             ack: CompletableDeferred<Unit>? = null,
             truncation: HermesPromptTruncation? = null,
             reply: CompletableDeferred<JsonObject>? = null,
-        ): Flow<StreamChunk> {
+        ): Flow<StreamChunk> = submitTurn(
+            text = text,
+            images = images,
+            ack = ack,
+            truncation = truncation,
+            reply = reply,
+        ).chunks
+
+        fun submitTurn(
+            text: String,
+            images: List<JsonObject> = emptyList(),
+            ack: CompletableDeferred<Unit>? = null,
+            truncation: HermesPromptTruncation? = null,
+            reply: CompletableDeferred<JsonObject>? = null,
+        ): HermesLiveTurn {
             checkCanSubmit()
             clearExpiredCardsForConversation()
             justFinishedTurn = false
@@ -3628,7 +3694,11 @@ class HermesGateway internal constructor(
                 failTurn(e)
                 throw e
             }
-            return current.events.receiveAsFlow()
+            return HermesLiveTurn(
+                chunks = current.events.receiveAsFlow(),
+                awaitSubmitResult = { current.submitResultDeferred.await() },
+                awaitPersistedTurn = { current.persistedTurnDeferred.await() },
+            )
         }
 
         fun clearRequests(summary: String) {
@@ -3746,6 +3816,8 @@ class HermesGateway internal constructor(
     ) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
         val finished = CompletableDeferred<Unit>()
+        val submitResultDeferred = CompletableDeferred<HermesPromptSubmitResult?>()
+        val persistedTurnDeferred = CompletableDeferred<HermesPersistedTurn?>()
         private val requestToolCallIds = mutableMapOf<JsonPrimitive, String>()
         private val openRequests = mutableMapOf<String, Set<JsonPrimitive>>()
         private val toolIds = mutableSetOf<String>()
@@ -4398,14 +4470,16 @@ class HermesGateway internal constructor(
         attachmentQueueAttempts.remove(runtime)
     }
 
-    suspend fun submit(text: String): Flow<StreamChunk> = submissionMutex.withLock {
+    suspend fun submit(text: String): Flow<StreamChunk> = submitLive(text).chunks
+
+    suspend fun submitLive(text: String): HermesLiveTurn = submissionMutex.withLock {
         val current = synchronized(stateLock) {
             (connection ?: throw IOException("网关未连接")).also { it.checkCanSubmit() }
         }
         withContext(Dispatchers.IO) { current.checkAttachmentQueue(hasImage = false) }
         synchronized(stateLock) {
             if (connection !== current) throw IOException("发送期间 Hermes 连接已断开")
-            current.submit(text)
+            current.submitTurn(text)
         }
     }
 
@@ -4422,9 +4496,8 @@ class HermesGateway internal constructor(
         text: String,
         truncation: HermesPromptTruncation,
     ): HermesTruncatedTurn = submissionMutex.withLock {
-        val current = synchronized(stateLock) {
-            (connection ?: throw IOException("网关未连接")).also { it.checkCanSubmit() }
-        }
+        val current = connectIfNeeded() ?: throw IOException("网关未连接")
+        synchronized(stateLock) { current.checkCanSubmit() }
         withContext(Dispatchers.IO) { current.checkAttachmentQueue(hasImage = false) }
         var rewindApplied = false
         if (current.isSessionAuthority) {
@@ -4441,9 +4514,9 @@ class HermesGateway internal constructor(
             }
         }
         val submitReply = CompletableDeferred<JsonObject>()
-        val chunks = synchronized(stateLock) {
+        val liveTurn = synchronized(stateLock) {
             if (connection !== current) throw IOException("发送期间 Hermes 连接已断开")
-            current.submit(
+            current.submitTurn(
                 text = text,
                 truncation = if (rewindApplied) null else truncation,
                 reply = submitReply,
@@ -4455,8 +4528,9 @@ class HermesGateway internal constructor(
             throw timeout
         }
         HermesTruncatedTurn(
-            chunks = chunks,
+            chunks = liveTurn.chunks,
             submitResult = parsePromptSubmitResult(replyObj),
+            awaitPersistedTurn = liveTurn.awaitPersistedTurn,
         )
     }
 
@@ -4490,7 +4564,13 @@ class HermesGateway internal constructor(
         text: String,
         attachments: List<HermesAttachment>,
         remembered: (String, UIMessagePart) -> Unit,
-    ): Flow<StreamChunk> = withContext(Dispatchers.IO) {
+    ): Flow<StreamChunk> = submitAttachmentsLive(text, attachments, remembered).chunks
+
+    suspend fun submitAttachmentsLive(
+        text: String,
+        attachments: List<HermesAttachment>,
+        remembered: (String, UIMessagePart) -> Unit,
+    ): HermesLiveTurn = withContext(Dispatchers.IO) {
         submissionMutex.withLock { submitAttachmentsLocked(text, attachments, remembered) }
     }
 
@@ -4498,7 +4578,7 @@ class HermesGateway internal constructor(
         text: String,
         attachments: List<HermesAttachment>,
         remembered: (String, UIMessagePart) -> Unit,
-    ): Flow<StreamChunk> {
+    ): HermesLiveTurn {
         if (attachments.count(HermesAttachment::isImage) > 10) {
             throw IOException("Hermes 每条消息最多支持 10 张图片。")
         }
@@ -4564,9 +4644,9 @@ class HermesGateway internal constructor(
             val prompt = (listOf(
                 text.ifBlank { if (images.isNotEmpty() || queuedPaths.isNotEmpty()) "请查看附件图片。" else "" },
             ) + refs).filter(String::isNotBlank).joinToString("\n")
-            val chunks = synchronized(stateLock) {
+            val liveTurn = synchronized(stateLock) {
                 if (connection !== current) throw IOException("上传期间 Hermes 连接已断开")
-                current.submit(prompt, images, ack)
+                current.submitTurn(prompt, images, ack)
             }
             withTimeoutOrNull(ATTACHMENT_SUBMIT_ACK_TIMEOUT_MS) { ack.await() } ?: run {
                 val hasImages = images.isNotEmpty() || queuedPaths.isNotEmpty()
@@ -4578,7 +4658,7 @@ class HermesGateway internal constructor(
             }
             verifyQueueRuntime?.let(::clearAttachmentQueueUncertain)
             localParts.forEach(remembered)
-            chunks
+            liveTurn
         } catch (e: Exception) {
             val failedPaths = withContext(NonCancellable) {
                 queuedPaths.asReversed().filter { path ->
@@ -4731,11 +4811,13 @@ class HermesGateway internal constructor(
         }
     }
 
-    private fun finishTurn(text: String?) {
+    private fun finishTurn(text: String?, persistedTurn: HermesPersistedTurn? = null) {
         val active = turn
         connection?.clearRequests("本轮已结束")
         active?.submitAck?.complete(Unit)
         active?.submitReply?.complete(buildJsonObject {})
+        active?.submitResultDeferred?.complete(null)
+        active?.persistedTurnDeferred?.complete(persistedTurn)
         active?.finish(text)
         active?.finished?.complete(Unit)
         turn = null
@@ -4746,6 +4828,8 @@ class HermesGateway internal constructor(
             val active = turn ?: return
             active.submitAck?.completeExceptionally(cause)
             active.submitReply?.completeExceptionally(cause)
+            active.submitResultDeferred?.complete(null)
+            active.persistedTurnDeferred?.complete(null)
             active.events.close(cause)
             active.finished.complete(Unit)
             turn = null

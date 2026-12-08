@@ -37,6 +37,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesGateway
+import me.rerere.ai.provider.providers.hermes.HermesPromptSubmitResult
+import me.rerere.ai.provider.providers.hermes.HermesPromptTruncation
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -64,6 +66,7 @@ import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesConversationCallbacks
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
@@ -74,6 +77,7 @@ import me.rerere.rikkahub.data.model.deleteMessage
 import me.rerere.rikkahub.data.model.editMessage
 import me.rerere.rikkahub.data.model.fillModelSnapshots
 import me.rerere.rikkahub.data.model.fork
+import me.rerere.rikkahub.data.model.forkConversationTitle
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
@@ -95,6 +99,7 @@ import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import okhttp3.OkHttpClient
+import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -703,8 +708,12 @@ class ChatService(
 
     // ---- 重新生成消息 ----
 
-    /** 重新生成用户消息时去掉它之后的节点再回复；重新生成助手消息时在它的节点上新开一个分支 */
-    fun regenerateAtMessage(conversationId: Uuid, messageId: Uuid) {
+    /** 重新生成用户消息时去掉它之后的节点再回复；重新生成助手消息时在它的节点上新开一个分支；Hermes 会话走服务端截断重发。 */
+    fun regenerateAtMessage(
+        conversationId: Uuid,
+        messageId: Uuid,
+        confirmDeepTruncate: Boolean = false,
+    ) {
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
             val previousJob = session.getJob()
@@ -713,6 +722,19 @@ class ChatService(
                     previousJob?.join()
                     session.replyMessageId.value = null
                     ensureInitialized(session)
+                    val settings = settingsStore.awaitLoaded()
+                    val hermesTarget = settings.resolveHermesTarget(session.state.value)
+                    if (hermesTarget != null) {
+                        runHermesRegenerateTurn(
+                            session = session,
+                            hermesTarget = hermesTarget,
+                            messageId = messageId,
+                            confirmDeepTruncate = confirmDeepTruncate,
+                        )
+                        _generationDoneFlow.emit(conversationId)
+                        return@launchGenerationJob
+                    }
+
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
                         ?: return@launchGenerationJob
 
@@ -736,6 +758,185 @@ class ChatService(
             }
 
             session.setJob(job)
+        }
+    }
+
+    private suspend fun runHermesRegenerateTurn(
+        session: ConversationSession,
+        hermesTarget: HermesTarget,
+        messageId: Uuid,
+        confirmDeepTruncate: Boolean,
+    ): TurnResult {
+        val conversationId = session.id
+        val turnIncarnation = session.incarnation
+        session.replyMessageId.value = null
+        var senderName = ""
+        try {
+            val settings = settingsStore.awaitLoaded()
+            var conversation = session.state.value
+            val turn = requestFactory.createContext(settings, conversation)
+            senderName = if (turn.assistant.useAssistantAvatar) {
+                turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+            } else {
+                turn.model.displayName
+            }
+
+            fun resolveAnchor(conv: Conversation): Pair<Int, UIMessage>? {
+                val nodes = conv.messageNodes
+                val clickedIdx = nodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+                if (clickedIdx < 0) return null
+                val anchorIdx = if (nodes[clickedIdx].role == MessageRole.USER) {
+                    clickedIdx
+                } else {
+                    (clickedIdx - 1 downTo 0).firstOrNull { idx ->
+                        val msg = nodes[idx].currentMessage
+                        msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+                    } ?: return null
+                }
+                return anchorIdx to nodes[anchorIdx].currentMessage
+            }
+
+            val resolved = resolveAnchor(conversation)
+                ?: throw IOException(context.getString(R.string.hermes_retry_missing_user_message))
+            var anchorUserIndex = resolved.first
+            var anchorUserMessage = resolved.second
+
+            if (anchorUserMessage.serverRowId == null) {
+                val originalAnchorText = anchorUserMessage.toText()
+                val originalUserOrdinal = conversation.currentMessages
+                    .take(anchorUserIndex)
+                    .count { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint }
+                if (hermesSessionHub.refreshHistoryForRowIds(conversationId, hermesTarget)) {
+                    conversation = session.state.value
+                    val refreshed = resolveAnchor(conversation)
+                        ?: conversation.messageNodes.withIndex()
+                            .filter { (_, node) ->
+                                val msg = node.currentMessage
+                                msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+                            }
+                            .let { userNodes ->
+                                userNodes.getOrNull(originalUserOrdinal)
+                                    ?: userNodes.lastOrNull { (_, node) -> node.currentMessage.toText() == originalAnchorText }
+                            }
+                            ?.let { (idx, node) -> idx to node.currentMessage }
+                    if (refreshed != null) {
+                        anchorUserIndex = refreshed.first
+                        anchorUserMessage = refreshed.second
+                    }
+                }
+            }
+
+            val truncateBeforeRowId = anchorUserMessage.serverRowId?.takeIf { it > 0L }
+                ?: throw IOException(context.getString(R.string.hermes_retry_missing_row_id))
+
+            val currentMessages = conversation.currentMessages
+            val hasLaterUserTurns = currentMessages.drop(anchorUserIndex + 1).any {
+                it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint
+            }
+            if (hasLaterUserTurns && !confirmDeepTruncate) {
+                throw IOException(context.getString(R.string.hermes_retry_deep_truncate_confirm_required))
+            }
+            val hasEarlierUserTurns = currentMessages.take(anchorUserIndex).any {
+                it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint
+            } || hermesSessionHub.hasMoreOlderHistory(conversationId)
+            val rebindSurvivorRowIds = currentMessages
+                .take(anchorUserIndex)
+                .mapNotNull { it.serverRowId?.takeIf { id -> id > 0L } }
+                .distinct()
+                .takeIf { it.isNotEmpty() }
+
+            val truncation = HermesPromptTruncation(
+                truncateBeforeRowId = truncateBeforeRowId,
+                confirmTruncate = true,
+                confirmEmptyTruncate = if (!hasEarlierUserTurns) true else null,
+                confirmDeepTruncate = if (hasLaterUserTurns) true else null,
+                rebindSurvivorRowIds = rebindSurvivorRowIds,
+            )
+
+            val anchorUserNodeId = conversation.messageNodes[anchorUserIndex].id
+            val anchorUserMessageId = anchorUserMessage.id
+            val replyNodeId = Uuid.random()
+            var finishReason: AgentFinishReason? = null
+            var hermesTools = emptyList<UIMessagePart.ServerTool>()
+            var truncationApplied = false
+
+            try {
+                val events = hermesSessionHub.streamTruncatedTurn(
+                    conversationId = conversationId,
+                    target = hermesTarget,
+                    userMessage = anchorUserMessage,
+                    truncation = truncation,
+                    onTruncationAccepted = { submitResult ->
+                        if (session.incarnation == turnIncarnation) {
+                            session.update { latest ->
+                                latest.applyHermesTruncation(
+                                    anchorUserNodeId = anchorUserNodeId,
+                                    anchorUserMessageId = anchorUserMessageId,
+                                    submitResult = submitResult,
+                                )
+                            }
+                            session.flush()
+                            truncationApplied = true
+                        }
+                    },
+                    onUserRowIdConfirmed = { newUserRowId ->
+                        if (session.incarnation == turnIncarnation) {
+                            session.tryUpdate { latest ->
+                                latest.withMessageServerRowId(anchorUserMessageId, newUserRowId)
+                            }
+                        }
+                    },
+                )
+                events.flowOn(Dispatchers.IO).collect { event ->
+                    when (event) {
+                        is AgentEvent.MessageUpdated -> {
+                            session.processingStatus.value = null
+                            session.update { it.upsertMessage(replyNodeId, event.message) }
+                            session.replyMessageId.value = event.message.id
+                            appEventBus.tryEmit(
+                                AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName),
+                            )
+                            val tools = event.message.parts.filterIsInstance<UIMessagePart.ServerTool>()
+                            if (tools != hermesTools) {
+                                hermesTools = tools
+                                saveTurnCheckpoint(session)
+                            }
+                        }
+
+                        is AgentEvent.Retrying -> {
+                            logRetry(event.attempt)
+                            session.processingStatus.value = retryStatus(event.attempt)
+                        }
+
+                        is AgentEvent.Finished -> {
+                            Log.i(TAG, "runHermesRegenerateTurn: finished (${event.reason})")
+                            finishReason = event.reason
+                        }
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    session.processingStatus.value = null
+                    if (truncationApplied) {
+                        val finished = session.finishGeneration()
+                        appEventBus.emit(
+                            AppEvent.ChatGenerationEnded(
+                                conversationId = conversationId,
+                                senderName = senderName,
+                                contentPreview = finished.currentMessages.lastOrNull()
+                                    ?.toText()?.take(50)?.trim() ?: "",
+                            ),
+                        )
+                    } else {
+                        appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+                    }
+                }
+            }
+
+            return TurnResult.Finished(checkNotNull(finishReason))
+        } catch (e: CancellationException) {
+            appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+            throw e
         }
     }
 
@@ -857,7 +1058,20 @@ class ChatService(
                     val replyNodeId = target.nodeId
                     val freshReply = afterCompression
                     val events = if (hermesInput != null && hermesTarget != null) {
-                        hermesSessionHub.streamTurn(conversationId, hermesTarget, hermesInput)
+                        val turnIncarnation = session.incarnation
+                        val hermesUserMessageId = hermesInput.id
+                        hermesSessionHub.streamTurn(
+                            conversationId = conversationId,
+                            target = hermesTarget,
+                            userMessage = hermesInput,
+                            onUserRowIdConfirmed = { userRowId ->
+                                if (session.incarnation == turnIncarnation) {
+                                    session.tryUpdate { latest ->
+                                        latest.withMessageServerRowId(hermesUserMessageId, userRowId)
+                                    }
+                                }
+                            },
+                        )
                     } else {
                         val (request, hooks) = requestFactory.createAgent(
                             turn = turn,
@@ -1711,6 +1925,23 @@ class ChatService(
                                 saveTurnCheckpoint(session)
                             }
                         }
+                        val persisted = resumed.awaitPersistedTurn()
+                        val persistedAssistantRowId = persisted?.finalAssistantRowId
+                        if (persistedAssistantRowId != null && reply.serverRowId != persistedAssistantRowId) {
+                            reply = reply.copy(serverRowId = persistedAssistantRowId)
+                            session.update { it.upsertMessage(replyNodeId, reply) }
+                        }
+                        val persistedUserRowId = persisted?.userRowId
+                        if (persistedUserRowId != null) {
+                            session.tryUpdate { latest ->
+                                val replyIdx = latest.messageNodes.indexOfFirst { it.id == replyNodeId }
+                                val prefix = if (replyIdx > 0) latest.messageNodes.take(replyIdx) else latest.messageNodes
+                                val userMsg = prefix.lastOrNull { it.role == MessageRole.USER }
+                                    ?.currentMessage
+                                    ?.takeIf { it.serverRowId == null }
+                                if (userMsg != null) latest.withMessageServerRowId(userMsg.id, persistedUserRowId) else null
+                            }
+                        }
                     } finally {
                         withContext(NonCancellable) {
                             session.processingStatus.value = null
@@ -1748,7 +1979,21 @@ class ChatService(
         messageId: Uuid
     ): Conversation {
         val source = withLoadedSession(conversationId) { it.state.value }
+        val settings = settingsStore.awaitLoaded()
+        val hermesTarget = settings.resolveHermesTarget(source)
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)
+        if (hermesTarget != null) {
+            val fallbackTitle = source.title
+                .takeIf { it.isNotBlank() }
+                ?.let { forkConversationTitle(it, existingTitles) }
+            return hermesSessionHub.branchAtMessage(
+                conversationId = conversationId,
+                target = hermesTarget,
+                parentConversation = source,
+                messageId = messageId,
+                fallbackTitle = fallbackTitle,
+            )
+        }
         val fork = source.fork(messageId, existingTitles, copyFile = ::copyChatFile)
             ?: throw NotFoundException("Message not found")
         // 新会话直接落库，打开时再从数据库加载
@@ -1828,4 +2073,82 @@ private fun UIMessage.endsWithExecutedTool(): Boolean = when (val part = parts.l
     is UIMessagePart.Tool -> part.isExecuted
     is UIMessagePart.ServerTool -> part.isFinished
     else -> false
+}
+
+private fun Conversation.withMessageServerRowId(messageId: Uuid, rowId: Long): Conversation? {
+    if (rowId <= 0L) return null
+    var changed = false
+    val updatedNodes = messageNodes.map { node ->
+        if (node.messages.none { it.id == messageId }) {
+            node
+        } else {
+            node.copy(
+                messages = node.messages.map { msg ->
+                    if (msg.id == messageId && msg.serverRowId != rowId) {
+                        changed = true
+                        msg.copy(serverRowId = rowId)
+                    } else {
+                        msg
+                    }
+                },
+            )
+        }
+    }
+    return if (changed) copy(messageNodes = updatedNodes) else null
+}
+
+private fun Conversation.applyHermesTruncation(
+    anchorUserNodeId: Uuid,
+    anchorUserMessageId: Uuid,
+    submitResult: HermesPromptSubmitResult,
+): Conversation {
+    val anchorIdx = messageNodes.indexOfFirst { it.id == anchorUserNodeId }
+    if (anchorIdx < 0) return this
+    val rowIdMap = submitResult.survivorRowIdMap
+    val survivorUserRowIds = submitResult.survivorUserRowIds
+    var userOrdinal = 0
+
+    val keptNodes = messageNodes.take(anchorIdx + 1).mapIndexed { idx, node ->
+        if (idx == anchorIdx) {
+            node.copy(
+                messages = node.messages.map { msg ->
+                    if (msg.id == anchorUserMessageId) {
+                        msg.copy(serverRowId = submitResult.userRowId)
+                    } else {
+                        msg
+                    }
+                },
+            )
+        } else {
+            node.copy(
+                messages = node.messages.mapIndexed { msgIdx, msg ->
+                    when {
+                        rowIdMap != null -> {
+                            val oldId = msg.serverRowId
+                            if (oldId != null && oldId.toString() in rowIdMap) {
+                                msg.copy(serverRowId = rowIdMap[oldId.toString()])
+                            } else {
+                                msg
+                            }
+                        }
+
+                        survivorUserRowIds != null &&
+                            msgIdx == node.selectIndex &&
+                            msg.role == MessageRole.USER &&
+                            !msg.isSynthetic &&
+                            !msg.isContextCheckpoint -> {
+                            val rebound = survivorUserRowIds.getOrNull(userOrdinal++)
+                            msg.copy(serverRowId = rebound)
+                        }
+
+                        else -> msg
+                    }
+                },
+            )
+        }
+    }
+    return copy(
+        messageNodes = keptNodes,
+        chatSuggestions = emptyList(),
+    )
 }

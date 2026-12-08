@@ -72,7 +72,7 @@ fun decodeHermesHistoryRows(
         return candidate
     }
 
-    fun appendAssistant(parts: List<UIMessagePart>, time: Instant, anchor: String?) {
+    fun appendAssistant(parts: List<UIMessagePart>, time: Instant, anchor: String?, rowId: Long?) {
         if (parts.isEmpty()) return
         val date = time.toLocalDateTime(TimeZone.currentSystemDefault())
         val last = messages.lastOrNull()
@@ -97,7 +97,16 @@ fun decodeHermesHistoryRows(
                     )
                 }
             }
-            messages[messages.lastIndex] = last.copy(parts = merged, finishedAt = date)
+            val mergedRowId = when {
+                rowId == null -> last.serverRowId
+                last.serverRowId == null -> rowId
+                else -> maxOf(last.serverRowId, rowId)
+            }
+            messages[messages.lastIndex] = last.copy(
+                parts = merged,
+                finishedAt = date,
+                serverRowId = mergedRowId,
+            )
         } else {
             messages.add(
                 UIMessage(
@@ -106,6 +115,7 @@ fun decodeHermesHistoryRows(
                     parts = parts,
                     createdAt = date,
                     finishedAt = date,
+                    serverRowId = rowId,
                 ),
             )
         }
@@ -115,7 +125,9 @@ fun decodeHermesHistoryRows(
         if (row.string("display_kind")?.lowercase() == "hidden") continue
         val time = (row["timestamp"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it > 0 }
             ?.let { Instant.fromEpochMilliseconds((it * 1000).toLong()) } ?: Clock.System.now()
+        val rowId = row.extractServerRowId()
         val rowAnchor = (row["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: (row["row_id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: row.string("message_uid")
             ?: row.string("tool_call_id")
             ?: "${(row["timestamp"] as? JsonPrimitive)?.contentOrNull.orEmpty()}:$rowIndex"
@@ -132,6 +144,7 @@ fun decodeHermesHistoryRows(
                             role = MessageRole.USER,
                             parts = parts,
                             createdAt = time.toLocalDateTime(TimeZone.currentSystemDefault()),
+                            serverRowId = rowId,
                         ),
                     )
                 }
@@ -171,6 +184,7 @@ fun decodeHermesHistoryRows(
                     },
                     time,
                     rowAnchor,
+                    rowId,
                 )
             }
 
@@ -223,12 +237,14 @@ fun decodeHermesHistoryRows(
                     ),
                     time,
                     rowAnchor,
+                    rowId,
                 )
             }
         }
     }
     if (running) {
         val user = inflight?.string("user")
+        val inflightUserRowId = (inflight?.get("user_row_id") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
         val lastUser = messages.lastOrNull { it.role == MessageRole.USER }
         if (user != null) {
             val parts = userHistoryParts(null, user, null, localAttachment)
@@ -236,7 +252,15 @@ fun decodeHermesHistoryRows(
             if (lastUser == null || (lastUser.parts != parts &&
                     (inflightText.isEmpty() || lastUser.parts.filterIsInstance<UIMessagePart.Text>() != inflightText))
             ) {
-                if (parts.isNotEmpty()) messages.add(UIMessage(role = MessageRole.USER, parts = parts))
+                if (parts.isNotEmpty()) {
+                    messages.add(
+                        UIMessage(
+                            role = MessageRole.USER,
+                            parts = parts,
+                            serverRowId = inflightUserRowId,
+                        ),
+                    )
+                }
             }
         }
         val partial = inflight?.string("assistant") ?: partialText
@@ -270,6 +294,12 @@ fun decodeHermesHistoryRows(
     }
     return messages
 }
+
+private fun JsonObject.extractServerRowId(): Long? =
+    ((get("row_id") as? JsonPrimitive)?.longOrNull
+        ?: (get("_row_id") as? JsonPrimitive)?.longOrNull
+        ?: (get("id") as? JsonPrimitive)?.longOrNull)
+        ?.takeIf { it > 0L }
 
 private fun stableHermesUuid(seed: String): Uuid =
     Uuid.parse(UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString())

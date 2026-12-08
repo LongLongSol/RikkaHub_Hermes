@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesGateway
@@ -117,6 +118,12 @@ class ChatVM(
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()
+
+    /** Hermes 中间轮次截断重试确认框待确认消息（非空时在 ChatPage 弹出确认）。 */
+    var pendingHermesDeepTruncateMessage by mutableStateOf<UIMessage?>(null)
+        private set
+
+    private var forkingMessage = false
 
     // 草稿恢复完成前不保存，否则空输入框会覆盖掉磁盘上的草稿；值为是否恢复出了草稿
     private val draftRestored = CompletableDeferred<Boolean>()
@@ -569,7 +576,24 @@ class ChatVM(
     }
 
     suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
+        if (forkingMessage) {
+            throw IllegalStateException(context.getString(R.string.hermes_branch_in_progress))
+        }
+        forkingMessage = true
+        return try {
+            chatService.forkConversationAtMessage(_conversationId, message.id)
+        } finally {
+            forkingMessage = false
+        }
+    }
+
+    suspend fun forkMessageResult(message: UIMessage): Result<Conversation> = try {
+        Result.success(forkMessage(message))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Log.w(TAG, "forkMessageResult failed for $_conversationId", e)
+        Result.failure(e)
     }
 
     fun deleteMessage(message: UIMessage) {
@@ -586,7 +610,44 @@ class ChatVM(
         )
     }
 
-    fun regenerateAtMessage(message: UIMessage) {
+    fun needsHermesDeepTruncateConfirm(message: UIMessage): Boolean {
+        if (hermesTarget.value == null) return false
+        val nodes = conversation.value.messageNodes
+        val clickedIndex = nodes.indexOfFirst { node -> node.messages.any { it.id == message.id } }
+        if (clickedIndex < 0) return false
+        val anchorUserIndex = if (nodes[clickedIndex].role == MessageRole.USER) {
+            clickedIndex
+        } else {
+            (clickedIndex - 1 downTo 0).firstOrNull { idx ->
+                val msg = nodes[idx].currentMessage
+                msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+            } ?: return false
+        }
+        return nodes.drop(anchorUserIndex + 1).any { node ->
+            val msg = node.currentMessage
+            msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+        }
+    }
+
+    fun requestRegenerateAtMessage(message: UIMessage) {
+        if (needsHermesDeepTruncateConfirm(message)) {
+            pendingHermesDeepTruncateMessage = message
+        } else {
+            regenerateAtMessage(message, confirmDeepTruncate = false)
+        }
+    }
+
+    fun confirmHermesDeepTruncate() {
+        val target = pendingHermesDeepTruncateMessage ?: return
+        pendingHermesDeepTruncateMessage = null
+        regenerateAtMessage(target, confirmDeepTruncate = true)
+    }
+
+    fun dismissHermesDeepTruncate() {
+        pendingHermesDeepTruncateMessage = null
+    }
+
+    fun regenerateAtMessage(message: UIMessage, confirmDeepTruncate: Boolean = false) {
         analytics.logEvent("ai_regenerate_at_message", null)
         hermesSessionHub.clearError(_conversationId)
         errors.value
@@ -596,7 +657,7 @@ class ChatVM(
         if (inbox.paused && inbox.items.isEmpty()) {
             chatService.resumeInbox(_conversationId)
         }
-        chatService.regenerateAtMessage(_conversationId, message.id)
+        chatService.regenerateAtMessage(_conversationId, message.id, confirmDeepTruncate = confirmDeepTruncate)
     }
 
     /** 失败消息重试入口：复用既有重新生成链路，运行中忽略重复点击。 */

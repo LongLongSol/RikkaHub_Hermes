@@ -34,6 +34,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -45,11 +47,14 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAttachmentQueueException
 import me.rerere.ai.provider.providers.hermes.HermesAuthException
+import me.rerere.ai.provider.providers.hermes.HermesBranchResult
 import me.rerere.ai.provider.providers.hermes.HermesConnectionState
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesProcess
 import me.rerere.ai.provider.providers.hermes.HermesProcessStatus
+import me.rerere.ai.provider.providers.hermes.HermesPromptSubmitResult
+import me.rerere.ai.provider.providers.hermes.HermesPromptTruncation
 import me.rerere.ai.provider.providers.hermes.HermesProvider
 import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
@@ -928,6 +933,126 @@ class HermesSessionHub(
         sideQuestions.removeByConversationId(conversationId.toString())
     }
 
+    fun hasMoreOlderHistory(conversationId: Uuid): Boolean =
+        handles[conversationId]?.historyState?.value?.hasMoreOlder == true
+
+    suspend fun refreshHistoryForRowIds(conversationId: Uuid, target: HermesTarget): Boolean {
+        val handle = getOrCreateHandle(conversationId)
+        handle.ensureTarget(target)
+        val serverSessionId = handle.currentServerSessionId()
+            ?: registry.getByConversationId(conversationId)?.serverSessionId
+            ?: return false
+        return handle.refreshLatestRestTailNow(target, serverSessionId)
+    }
+
+    /**
+     * 以指定消息为分叉点在 Hermes 服务端创建独立分支会话，注册本地绑定并返回新会话元数据行。
+     *
+     * - 分叉点是最后一条消息（整会话分支）：若当前网关已连接优先走 `session.mutate(branch)` / `session.branch_whole`，
+     *   否则走 `HermesGateway.branchStoredSession`（`session.mutate(branch)` / `session.branch_stored`）。
+     * - 分叉点是中间消息：走活跃网关 `branchSession`（`session_authority` 带 `through_message_id`，
+     *   旧 `tui_gateway` 带 `count` 走 `session.branch`）。
+     */
+    suspend fun branchAtMessage(
+        conversationId: Uuid,
+        target: HermesTarget,
+        parentConversation: Conversation,
+        messageId: Uuid,
+        fallbackTitle: String?,
+    ): Conversation {
+        if (!hasCredentials(target.provider)) {
+            throw IOException("Hermes 尚未登录或凭据已失效")
+        }
+        val forkNodeIndex = parentConversation.messageNodes.indexOfFirst { node ->
+            node.messages.any { it.id == messageId }
+        }
+        if (forkNodeIndex < 0) {
+            throw IOException("找不到要分支的消息")
+        }
+        val targetNode = parentConversation.messageNodes[forkNodeIndex]
+        val targetMessage = targetNode.messages.firstOrNull { it.id == messageId } ?: targetNode.currentMessage
+        val parentBinding = registry.getByConversationId(conversationId)
+        val handle = handles[conversationId]
+        val parentServerId = handle?.currentServerSessionId()
+            ?: parentBinding?.serverSessionId
+            ?: throw IOException("当前对话还没有关联到 Hermes 服务端会话，请先发送一条消息")
+
+        val isWholeHistory = forkNodeIndex == parentConversation.messageNodes.lastIndex
+        var throughMessageId = targetMessage.serverRowId?.takeIf { it > 0L }
+            ?: handle?.resolveCachedRowId(targetMessage.id)
+        if (!isWholeHistory && throughMessageId == null) {
+            refreshHistoryForRowIds(conversationId, target)
+            throughMessageId = handles[conversationId]?.resolveCachedRowId(targetMessage.id)
+        }
+        val cleanTitle = fallbackTitle?.trim()?.takeIf { it.isNotEmpty() }
+
+        val branchResult: HermesBranchResult = try {
+            if (isWholeHistory) {
+                if (handle?.isGatewayConnected() == true) {
+                    handle.branchLiveSession(
+                        target = target,
+                        name = cleanTitle,
+                        count = null,
+                        whole = true,
+                        throughMessageId = throughMessageId,
+                    )
+                } else {
+                    HermesGateway.branchStoredSession(
+                        context = context,
+                        provider = target.provider,
+                        client = hermesUploadAwareClient,
+                        parentSessionId = parentServerId,
+                        profile = target.profileName,
+                        title = cleanTitle,
+                        throughMessageId = throughMessageId,
+                    )
+                }
+            } else {
+                val activeHandle = getOrCreateHandle(conversationId).also { it.ensureTarget(target) }
+                val visibleCount = activeHandle.computeVisibleBranchCount(
+                    conversation = parentConversation,
+                    forkNodeIndex = forkNodeIndex,
+                    throughMessageId = throughMessageId,
+                )
+                activeHandle.branchLiveSession(
+                    target = target,
+                    name = cleanTitle,
+                    count = visibleCount,
+                    whole = false,
+                    throughMessageId = throughMessageId,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: HermesRpcException) {
+            throw IOException(formatBranchError(e), e)
+        }
+
+        val childConversationId = registry.resolveOrRegisterSynced(
+            providerId = target.provider.id,
+            profileKey = target.profileKey,
+            serverSessionId = branchResult.storedSessionId,
+            syncedWorkspace = parentBinding?.syncedWorkspace,
+        )
+        val now = java.time.Instant.now()
+        val finalTitle = branchResult.title?.takeIf { it.isNotBlank() }
+            ?: cleanTitle
+            ?: parentConversation.title
+        val stub = parentConversation.copy(
+            id = childConversationId,
+            title = finalTitle,
+            messageNodes = emptyList(),
+            createAt = now,
+            updateAt = now,
+            isPinned = false,
+        )
+        conversationRepo.upsertRemoteSummary(stub, syncFolder = true)
+        hubScope.launch {
+            runCatching { syncSessionsForAssistantInternal(parentConversation.assistantId) }
+        }
+        return stub
+    }
+
     /**
      * 通过官方 `ChatService.runTurn` 发起一轮 Hermes 流式对话（完整支持文本、图片、PDF/文件附件与多 profile）。
      */
@@ -935,6 +1060,7 @@ class HermesSessionHub(
         conversationId: Uuid,
         target: HermesTarget,
         userMessage: UIMessage,
+        onUserRowIdConfirmed: (suspend (Long) -> Unit)? = null,
     ): Flow<AgentEvent> = flow {
         val handle = getOrCreateHandle(conversationId)
         handle.ensureTarget(target)
@@ -955,15 +1081,16 @@ class HermesSessionHub(
         val sessions = sessionsFor(target.provider)
         val gateway = handle.ensureGatewayForTurn(target)
         val handler = StreamChunkHandler(target.model)
+        var confirmedUserRowId: Long? = userMessage.serverRowId
 
         handle.turnMutex.withLock {
             gateway.ensureConnected()
             currentCoroutineContext().ensureActive()
-            val chunks = try {
+            val liveTurn = try {
                 if (attachmentParts.isEmpty()) {
-                    gateway.submit(text)
+                    gateway.submitLive(text)
                 } else {
-                    gateway.submitAttachments(text, attachmentParts.map { it.hermesAttachment() }) { ref, part ->
+                    gateway.submitAttachmentsLive(text, attachmentParts.map { it.hermesAttachment() }) { ref, part ->
                         val sid = gateway.currentStoredSessionId ?: "local:$conversationId"
                         sessions.rememberAttachment(sid, ref, part, profile = target.profileName)
                     }
@@ -978,14 +1105,34 @@ class HermesSessionHub(
             try {
                 coroutineScope {
                     val reconnect = launch { gateway.watchConnection(retryLimit = 8) }
+                    val receiptWatcher = launch {
+                        val submitResult = liveTurn.awaitSubmitResult()
+                        val rowId = submitResult?.userRowId
+                        if (rowId != null) {
+                            confirmedUserRowId = rowId
+                            onUserRowIdConfirmed?.invoke(rowId)
+                        }
+                    }
                     try {
-                        chunks.collect { chunk ->
+                        liveTurn.chunks.collect { chunk ->
                             reply = handler.handle(listOf(reply), chunk).single()
                             emit(AgentEvent.MessageUpdated(reply))
                         }
                     } finally {
+                        receiptWatcher.cancelAndJoin()
                         reconnect.cancelAndJoin()
                     }
+                }
+                val persisted = liveTurn.awaitPersistedTurn()
+                val persistedUserRowId = persisted?.userRowId
+                if (persistedUserRowId != null && confirmedUserRowId != persistedUserRowId) {
+                    confirmedUserRowId = persistedUserRowId
+                    onUserRowIdConfirmed?.invoke(persistedUserRowId)
+                }
+                val persistedAssistantRowId = persisted?.finalAssistantRowId
+                if (persistedAssistantRowId != null && reply.serverRowId != persistedAssistantRowId) {
+                    reply = reply.copy(serverRowId = persistedAssistantRowId)
+                    emit(AgentEvent.MessageUpdated(reply))
                 }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) { gateway.interrupt() }
@@ -999,6 +1146,9 @@ class HermesSessionHub(
 
         emit(AgentEvent.Finished(reply, AgentFinishReason.Completed))
         handle.ensurePersistentWatchAfterTurn(target)
+        if (confirmedUserRowId == null || reply.serverRowId == null) {
+            handle.refreshLatestRestTailAfterTurn(target)
+        }
         hubScope.launch {
             // 对话结束后刷新一次列表摘要，让服务端自动生成的标题实时同步到顶栏和抽屉。
             val assistantId = settingsStore.awaitLoaded().let { settings ->
@@ -1007,6 +1157,158 @@ class HermesSessionHub(
             }
             runCatching { syncSessionsForAssistantInternal(assistantId) }
         }
+    }
+
+    /**
+     * 服务端截断重发（重试）：向 `prompt.submit` 传入 `confirm_truncate = true` 与 `truncate_before_row_id`，
+     * 服务端确认后再截断本地历史并按 `survivor_row_id_map` 重绑保留消息的 `serverRowId`。
+     */
+    fun streamTruncatedTurn(
+        conversationId: Uuid,
+        target: HermesTarget,
+        userMessage: UIMessage,
+        truncation: HermesPromptTruncation,
+        onTruncationAccepted: suspend (HermesPromptSubmitResult) -> Unit,
+        onUserRowIdConfirmed: (suspend (Long) -> Unit)? = null,
+    ): Flow<AgentEvent> = flow {
+        val handle = getOrCreateHandle(conversationId)
+        handle.ensureTarget(target)
+        handle.clearError()
+
+        val rawText = userMessage.parts
+            .filterIsInstance<UIMessagePart.Text>()
+            .joinToString("") { it.originalUserText ?: it.text }
+        val promptText = if (rawText.isBlank() && userMessage.parts.any { it is UIMessagePart.Image }) {
+            "请查看附件图片。"
+        } else {
+            rawText
+        }
+        if (promptText.isBlank()) {
+            val error = IOException("该消息没有可重试的文本内容")
+            handle.recordError(error)
+            throw error
+        }
+
+        var reply = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = target.model.id)
+        val gateway = handle.ensureGatewayForTurn(target)
+        val handler = StreamChunkHandler(target.model)
+        var confirmedUserRowId: Long? = null
+
+        handle.turnMutex.withLock {
+            gateway.ensureConnected()
+            currentCoroutineContext().ensureActive()
+            val truncatedTurn = try {
+                gateway.submitWithTruncation(
+                    text = promptText,
+                    truncation = truncation,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesRpcException) {
+                val mapped = IOException(formatTruncationError(e), e)
+                handle.recordError(mapped)
+                throw mapped
+            } catch (e: Exception) {
+                handle.recordError(e)
+                throw e
+            }
+
+            confirmedUserRowId = truncatedTurn.submitResult.userRowId
+            handle.applyTruncationReceipt(
+                anchorRowId = truncation.truncateBeforeRowId,
+                submitResult = truncatedTurn.submitResult,
+            )
+            onTruncationAccepted(truncatedTurn.submitResult)
+
+            try {
+                coroutineScope {
+                    val reconnect = launch { gateway.watchConnection(retryLimit = 8) }
+                    try {
+                        truncatedTurn.chunks.collect { chunk ->
+                            reply = handler.handle(listOf(reply), chunk).single()
+                            emit(AgentEvent.MessageUpdated(reply))
+                        }
+                    } finally {
+                        reconnect.cancelAndJoin()
+                    }
+                }
+                val persisted = truncatedTurn.awaitPersistedTurn()
+                val persistedUserRowId = persisted?.userRowId
+                if (persistedUserRowId != null && confirmedUserRowId != persistedUserRowId) {
+                    confirmedUserRowId = persistedUserRowId
+                    onUserRowIdConfirmed?.invoke(persistedUserRowId)
+                }
+                val persistedAssistantRowId = persisted?.finalAssistantRowId
+                if (persistedAssistantRowId != null && reply.serverRowId != persistedAssistantRowId) {
+                    reply = reply.copy(serverRowId = persistedAssistantRowId)
+                    emit(AgentEvent.MessageUpdated(reply))
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { gateway.interrupt() }
+                throw e
+            } catch (e: Exception) {
+                gateway.failTurn(e)
+                handle.recordError(e)
+                throw e
+            }
+        }
+
+        emit(AgentEvent.Finished(reply, AgentFinishReason.Completed))
+        handle.ensurePersistentWatchAfterTurn(target)
+        if (confirmedUserRowId == null || reply.serverRowId == null) {
+            handle.refreshLatestRestTailAfterTurn(target)
+        }
+        hubScope.launch {
+            val assistantId = settingsStore.awaitLoaded().let { settings ->
+                conversationRepo.getConversationById(conversationId)?.assistantId
+                    ?: settings.getCurrentAssistant().id
+            }
+            runCatching { syncSessionsForAssistantInternal(assistantId) }
+        }
+    }
+
+    private fun formatTruncationError(error: HermesRpcException): String = when {
+        error.code == 4009L || error.reason in setOf("session_busy", "busy", "turn_running") ->
+            "当前会话正在运行中，请等待本轮结束后再重试"
+        error.code == 4018L ->
+            "目标消息已失效或已被压缩，请刷新会话后再重试"
+        error.code == 4028L ->
+            "重试将清空整条会话历史，服务端拒绝了本次截断"
+        error.code == 4029L ->
+            "服务端要求显式确认截断，重试失败"
+        error.code == 4030L ->
+            "消息位置与服务端不一致，请刷新会话后再重试"
+        error.code == 4033L ->
+            "截断将删除后续多轮对话，请确认后再重试"
+        error.code == 4090L ->
+            "会话当前由其他客户端占用，请稍后再重试"
+        error.code == 4004L ->
+            error.message?.takeIf { it.isNotBlank() }?.let { "服务端拒绝重试参数：$it" }
+                ?: "服务端拒绝重试参数"
+        else ->
+            error.message?.takeIf { it.isNotBlank() }?.let { "重试失败：$it" } ?: "重试失败"
+    }
+
+    private fun formatBranchError(error: HermesRpcException): String = when {
+        error.code == 4008L ->
+            "当前会话暂无可分支的消息"
+        error.code == 4007L || error.reason == "not_found" ->
+            "服务端找不到当前会话，请刷新后重试"
+        error.code == 4009L || error.reason in setOf("session_busy", "busy", "turn_running") ->
+            "当前会话正在运行，请等待本轮结束后再创建分支"
+        error.code == 4023L ->
+            "当前会话仍处于活跃状态，请稍后重试"
+        error.reason == "invalid_params" ->
+            "分支参数无效，目标消息可能已过期，请刷新会话后重试"
+        error.reason == "permission_denied" ->
+            "服务端不允许当前账号创建分支会话"
+        error.reason == "runtime_coordination_required" ->
+            "当前会话尚未就绪，请先发送一条消息后再创建分支"
+        else ->
+            listOfNotNull(error.reason?.takeIf { it.isNotBlank() }, error.message?.takeIf { it.isNotBlank() })
+                .joinToString("：")
+                .ifBlank { "创建分支失败" }
+                .let { if (it.startsWith("创建分支失败")) it else "创建分支失败：$it" }
     }
 
     private fun getOrCreateHandle(conversationId: Uuid): LiveHandle =
@@ -1214,6 +1516,175 @@ class HermesSessionHub(
         fun currentServerSessionId(): String? =
             registry.getByConversationId(conversationId)?.serverSessionId
                 ?: synchronized(attachLock) { gateway?.currentStoredSessionId }
+
+        fun isGatewayConnected(): Boolean =
+            synchronized(attachLock) { gateway?.connectionState?.value == HermesConnectionState.CONNECTED }
+
+        suspend fun branchLiveSession(
+            target: HermesTarget,
+            name: String?,
+            count: Int?,
+            whole: Boolean,
+            throughMessageId: Long?,
+        ): HermesBranchResult {
+            val gw = ensureGatewayForTurn(target)
+            return gw.branchSession(
+                name = name,
+                count = count,
+                whole = whole,
+                throughMessageId = throughMessageId,
+            )
+        }
+
+        suspend fun resolveCachedRowId(messageId: Uuid): Long? = historyMutex.withLock {
+            lastDecodedMessages.firstOrNull { it.id == messageId }?.serverRowId
+                ?: wsFallbackFullMessages?.firstOrNull { it.id == messageId }?.serverRowId
+                ?: searchHistory.firstOrNull { it.id == messageId }?.serverRowId
+        }
+
+        suspend fun computeVisibleBranchCount(
+            conversation: Conversation,
+            forkNodeIndex: Int,
+            throughMessageId: Long?,
+        ): Int? = historyMutex.withLock {
+            if (_historyState.value.hasMoreOlder) return@withLock null
+            if (rawRows.isNotEmpty() && throughMessageId != null) {
+                val rawIdx = rawRows.indexOfLast { it.hermesRawRowId() == throughMessageId }
+                if (rawIdx >= 0) {
+                    val count = rawRows.subList(0, rawIdx + 1).count { it.isVisibleHermesBranchRow() }
+                    if (count > 0) return@withLock count
+                }
+            }
+            val visibleCount = conversation.currentMessages
+                .take(forkNodeIndex + 1)
+                .count { msg ->
+                    (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
+                        !msg.isSynthetic &&
+                        !msg.isContextCheckpoint &&
+                        msg.toText().isNotBlank()
+                }
+            visibleCount.takeIf { it > 0 }
+        }
+
+        suspend fun applyTruncationReceipt(
+            anchorRowId: Long?,
+            submitResult: HermesPromptSubmitResult,
+        ) = historyMutex.withLock {
+            val rowIdMap = submitResult.survivorRowIdMap
+            val survivorUserRowIds = submitResult.survivorUserRowIds
+
+            fun rebindRawRow(row: JsonObject): JsonObject? {
+                val oldId = row.hermesRawRowId()
+                if (anchorRowId != null && oldId != null && oldId >= anchorRowId) return null
+                if (oldId != null && rowIdMap != null && oldId.toString() in rowIdMap) {
+                    val newId = rowIdMap[oldId.toString()] ?: return null
+                    if (newId == oldId) return row
+                    return row.withReboundHermesRowId(newId)
+                }
+                return row
+            }
+
+            fun rebindMessageList(
+                messages: List<UIMessage>,
+                dropUnmappedNulls: Boolean,
+            ): List<UIMessage> {
+                val cutIdx = if (anchorRowId != null) {
+                    messages.indexOfFirst { it.serverRowId == anchorRowId }
+                } else {
+                    -1
+                }
+                val surviving = when {
+                    cutIdx >= 0 -> messages.take(cutIdx)
+                    anchorRowId != null -> messages.filter { msg ->
+                        val rid = msg.serverRowId
+                        rid == null || rid < anchorRowId
+                    }
+                    else -> messages
+                }
+                if (rowIdMap != null) {
+                    return surviving.mapNotNull { msg ->
+                        val oldId = msg.serverRowId
+                        if (oldId != null && oldId.toString() in rowIdMap) {
+                            val newId = rowIdMap[oldId.toString()]
+                            if (newId == null && dropUnmappedNulls) {
+                                null
+                            } else {
+                                msg.copy(serverRowId = newId)
+                            }
+                        } else {
+                            msg
+                        }
+                    }
+                }
+                if (survivorUserRowIds != null) {
+                    var userIdx = 0
+                    return surviving.mapNotNull { msg ->
+                        if (msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint) {
+                            val rebound = survivorUserRowIds.getOrNull(userIdx++)
+                            if (rebound == null && dropUnmappedNulls) {
+                                null
+                            } else {
+                                msg.copy(serverRowId = rebound)
+                            }
+                        } else {
+                            msg
+                        }
+                    }
+                }
+                return surviving
+            }
+
+            rawRows = rawRows.mapNotNull(::rebindRawRow)
+            nextRestOffset = rawRows.size
+            lastDecodedMessages = rebindMessageList(lastDecodedMessages, dropUnmappedNulls = false)
+            lastDecodedTailId = lastDecodedMessages.lastOrNull()?.id
+            wsFallbackFullMessages = wsFallbackFullMessages?.let { rebindMessageList(it, dropUnmappedNulls = false) }
+            wsFallbackVisibleCount = wsFallbackFullMessages?.let { minOf(wsFallbackVisibleCount, it.size) } ?: 0
+            searchHistory = rebindMessageList(searchHistory, dropUnmappedNulls = true)
+            _historyState.update { it.copy(loadedRawCount = rawRows.size) }
+        }
+
+        fun refreshLatestRestTailAfterTurn(target: HermesTarget) {
+            val serverId = currentServerSessionId() ?: return
+            scope.launch { refreshLatestRestTail(target, serverId) }
+        }
+
+        suspend fun refreshLatestRestTailNow(target: HermesTarget, serverSessionId: String): Boolean =
+            historyMutex.withLock {
+                if (wsFallbackFullMessages != null) return@withLock false
+                runCatching {
+                    val sessions = sessionsFor(target.provider)
+                    val page = sessions.fetchMessagesPage(
+                        id = serverSessionId,
+                        profile = target.profileName,
+                        limit = HERMES_HISTORY_PAGE_SIZE,
+                        offset = 0,
+                    )
+                    if (page.rows.isEmpty()) return@runCatching false
+                    val merged = dedupeAndOrderHermesRows(rawRows + page.rows)
+                    rawRows = merged
+                    nextRestOffset = maxOf(nextRestOffset, page.returned)
+                    val decoded = decodeHermesHistoryRows(
+                        rows = merged,
+                        localAttachment = sessions.localAttachmentResolver(serverSessionId, target.profileName),
+                        sessionKey = serverSessionId,
+                    ).withAssistantModel(target.model.id)
+                    publishLoadedHistory(decoded, target.model.id)
+                    initialHistoryLoaded = true
+                    _historyState.update {
+                        it.copy(
+                            initialLoading = false,
+                            loadedRawCount = merged.size,
+                            hasMoreOlder = it.hasMoreOlder || page.hasMore,
+                        )
+                    }
+                    true
+                }.getOrElse { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "refreshLatestRestTailNow failed for $serverSessionId", e)
+                    false
+                }
+            }
 
         fun ensureGatewayForTurn(target: HermesTarget): HermesGateway {
             val binding = registry.getByConversationId(conversationId)
@@ -1777,7 +2248,7 @@ internal fun dedupeAndOrderHermesRows(rows: List<JsonObject>): List<JsonObject> 
     if (rows.size <= 1) return rows
     val deduped = LinkedHashMap<String, JsonObject>(rows.size)
     rows.forEachIndexed { idx, row ->
-        val numericId = (row["id"] as? JsonPrimitive)?.longOrNull
+        val numericId = row.hermesRawRowId()
         val uid = (row["message_uid"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         val key = when {
             numericId != null -> "id:$numericId"
@@ -1787,12 +2258,47 @@ internal fun dedupeAndOrderHermesRows(rows: List<JsonObject>): List<JsonObject> 
         deduped[key] = row
     }
     val values = deduped.values.toList()
-    val allHaveNumericId = values.all { (it["id"] as? JsonPrimitive)?.longOrNull != null }
+    val allHaveNumericId = values.all { it.hermesRawRowId() != null }
     return if (allHaveNumericId) {
-        values.sortedBy { (it["id"] as JsonPrimitive).longOrNull ?: Long.MAX_VALUE }
+        values.sortedBy { it.hermesRawRowId() ?: Long.MAX_VALUE }
     } else {
         values
     }
+}
+
+private fun JsonObject.hermesRawRowId(): Long? =
+    ((get("row_id") as? JsonPrimitive)?.longOrNull
+        ?: (get("_row_id") as? JsonPrimitive)?.longOrNull
+        ?: (get("id") as? JsonPrimitive)?.longOrNull)
+        ?.takeIf { it > 0L }
+
+private fun JsonObject.withReboundHermesRowId(newRowId: Long): JsonObject {
+    val updated = LinkedHashMap<String, JsonElement>(size)
+    for ((key, value) in this) {
+        updated[key] = when (key) {
+            "id", "row_id", "_row_id" -> JsonPrimitive(newRowId)
+            else -> value
+        }
+    }
+    return JsonObject(updated)
+}
+
+private fun JsonObject.isVisibleHermesBranchRow(): Boolean {
+    val role = (get("role") as? JsonPrimitive)?.contentOrNull
+    if (role != "user" && role != "assistant") return false
+    if ((get("display_kind") as? JsonPrimitive)?.contentOrNull?.equals("hidden", ignoreCase = true) == true) {
+        return false
+    }
+    return hasNonBlankBranchText(get("display_content")) ||
+        hasNonBlankBranchText(get("text")) ||
+        hasNonBlankBranchText(get("content"))
+}
+
+private fun hasNonBlankBranchText(element: JsonElement?): Boolean = when (element) {
+    is JsonPrimitive -> element.contentOrNull?.isNotBlank() == true
+    is JsonArray -> element.any(::hasNonBlankBranchText)
+    is JsonObject -> hasNonBlankBranchText(element["text"]) || hasNonBlankBranchText(element["content"])
+    else -> false
 }
 
 private fun List<UIMessage>.withAssistantModel(modelId: Uuid): List<UIMessage> = map { msg ->
