@@ -1,11 +1,8 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
-  <string name="about_page_github">Github</string>
-  <string name="about_page_license">สัญญาอนุญาต</string>
   <string name="about_page_system">ระบบ</string>
   <string name="about_page_title">เกี่ยวกับ</string>
   <string name="about_page_version">เวอร์ชัน</string>
-  <string name="about_page_website">เว็บไซต์</string>
   <string name="add">เพิ่ม</string>
   <string name="app_name">RikkaHub</string>
   <string name="asr_button_content_description">การรู้จำเสียงพูด</string>
@@ -1226,8 +1223,6 @@
   <string name="tool_ui_file">ไฟล์</string>
   <string name="workspace_page_name_duplicate">ชื่อนี้มีอยู่แล้ว</string>
   <string name="setting_mcp_page_name_invalid">ชื่อสามารถมีได้เฉพาะตัวอักษรภาษาอังกฤษและตัวเลขเท่านั้น</string>
-  <string name="log_page_record_requests">บันทึกคำขอ</string>
-  <string name="log_page_record_requests_desc">บันทึกส่วนหัวของคำขอ เนื้อหาคำขอ และข้อมูลเมตาของการตอบกลับ</string>
   <string name="chat_message_tool_recent_chats">ดูแชทล่าสุด</string>
   <string name="chat_message_tool_conversation_search">ค้นหาประวัติ: %1$s</string>
   <string name="assistant_page_local_tools_screen_time_title">เวลาหน้าจอ</string>

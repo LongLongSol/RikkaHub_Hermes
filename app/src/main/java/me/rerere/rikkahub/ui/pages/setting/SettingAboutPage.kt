@@ -42,10 +42,9 @@ import androidx.compose.ui.unit.center
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toOffset
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Book01
 import me.rerere.hugeicons.stroke.Code
-import me.rerere.hugeicons.stroke.Earth
 import me.rerere.hugeicons.stroke.File02
-import me.rerere.hugeicons.stroke.Github
 import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
@@ -62,6 +61,7 @@ import me.rerere.rikkahub.utils.SoundEffectPlayer
 import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.easteregg.EmojiBurstHost
+import java.util.Locale
 
 @Composable
 fun SettingAboutPage() {
@@ -185,7 +185,7 @@ fun SettingAboutPage() {
                             ),
                             leadingContent = { CardGroupIcon(HugeIcons.Code, containerColor = containerColor, contentColor = contentColor) },
                             supportingContent = {
-                                Text("${BuildConfig.VERSION_NAME} / ${BuildConfig.VERSION_CODE}")
+                                Text("${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · AGPL-3.0")
                             },
                             headlineContent = { Text(stringResource(R.string.about_page_version)) },
                         )
@@ -204,22 +204,35 @@ fun SettingAboutPage() {
                     val contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                     CardGroup {
                         item(
-                            onClick = { context.openUrl("https://rikka-ai.com/") },
-                            leadingContent = { CardGroupIcon(HugeIcons.Earth, containerColor = containerColor, contentColor = contentColor) },
-                            supportingContent = { Text("https://rikka-ai.com") },
-                            headlineContent = { Text(stringResource(R.string.about_page_website)) },
+                            onClick = {
+                                val docUrl = if (Locale.getDefault().language == "zh") {
+                                    "https://docs.rikka-ai.com/zh/introduction"
+                                } else {
+                                    "https://docs.rikka-ai.com/introduction"
+                                }
+                                context.openUrl(docUrl)
+                            },
+                            leadingContent = {
+                                CardGroupIcon(
+                                    HugeIcons.Book01,
+                                    containerColor = containerColor,
+                                    contentColor = contentColor,
+                                )
+                            },
+                            supportingContent = { Text(stringResource(R.string.setting_page_documentation_desc)) },
+                            headlineContent = { Text(stringResource(R.string.about_page_documentation)) },
                         )
                         item(
-                            onClick = { context.openUrl("https://github.com/rikkahub/rikkahub") },
-                            leadingContent = { CardGroupIcon(HugeIcons.Github, containerColor = containerColor, contentColor = contentColor) },
-                            supportingContent = { Text("https://github.com/rikkahub/rikkahub") },
-                            headlineContent = { Text(stringResource(R.string.about_page_github)) },
-                        )
-                        item(
-                            onClick = { context.openUrl("https://github.com/rikkahub/rikkahub/blob/master/LICENSE") },
-                            leadingContent = { CardGroupIcon(HugeIcons.File02, containerColor = containerColor, contentColor = contentColor) },
-                            supportingContent = { Text("https://github.com/rikkahub/rikkahub/blob/master/LICENSE") },
-                            headlineContent = { Text(stringResource(R.string.about_page_license)) },
+                            onClick = { navController.navigate(Screen.Log) },
+                            leadingContent = {
+                                CardGroupIcon(
+                                    HugeIcons.File02,
+                                    containerColor = containerColor,
+                                    contentColor = contentColor,
+                                )
+                            },
+                            supportingContent = { Text(stringResource(R.string.about_page_logs_desc)) },
+                            headlineContent = { Text(stringResource(R.string.about_page_logs)) },
                         )
                     }
                 }

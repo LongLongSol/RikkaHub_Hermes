@@ -1,11 +1,11 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
-  <string name="about_page_github">Github</string>
-  <string name="about_page_license">License</string>
+  <string name="about_page_documentation">文档</string>
+  <string name="about_page_logs">日志</string>
+  <string name="about_page_logs_desc">查看与导出应用及请求日志</string>
   <string name="about_page_system">系统</string>
   <string name="about_page_title">关于</string>
   <string name="about_page_version">版本</string>
-  <string name="about_page_website">官网</string>
   <string name="add">添加</string>
   <string name="app_name">RikkaHub</string>
   <string name="asr_button_content_description">语音识别</string>
@@ -1251,8 +1251,20 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="workspace_page_name_duplicate">名称已存在</string>
   <string name="setting_mcp_page_name_invalid">名称只能包含英文字母和数字</string>
   <string name="error_mcp_invalid_server_name">无效的MCP服务器名称（仅允许字母数字字符）：%1$s</string>
-  <string name="log_page_record_requests">记录请求</string>
-  <string name="log_page_record_requests_desc">捕获请求标头、正文和响应元数据</string>
+  <string name="log_page_title">日志</string>
+  <string name="log_page_record_logs">记录日志</string>
+  <string name="log_page_record_logs_enabled_desc">已开启，正在记录请求与运行诊断日志</string>
+  <string name="log_page_record_logs_disabled_desc">已关闭，不再记录</string>
+  <string name="log_page_export_all">导出全部日志</string>
+  <string name="log_page_export_empty_hint">暂无可导出的日志</string>
+  <string name="log_page_export_share_title">分享日志</string>
+  <string name="log_page_export_no_app">没有可用于分享日志的应用</string>
+  <string name="log_page_export_failed">导出日志失败：%1$s</string>
+  <string name="log_page_refresh">刷新</string>
+  <string name="log_page_clear">清空日志</string>
+  <string name="log_page_empty_title">暂无诊断日志</string>
+  <string name="log_page_empty_desc">开启上方日志开关可捕获网络请求，应用运行异常与关键事件也会在此显示。</string>
+  <string name="log_page_entries_count">共 %1$d 条日志</string>
   <string name="chat_message_tool_recent_chats">查看最近的对话</string>
   <string name="chat_message_tool_conversation_search">搜索历史：%1$s</string>
   <string name="assistant_page_local_tools_screen_time_title">屏幕时间</string>

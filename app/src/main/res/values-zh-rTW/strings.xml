@@ -1,11 +1,11 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
-  <string name="about_page_github">Github</string>
-  <string name="about_page_license">授權條款</string>
+  <string name="about_page_documentation">文件</string>
+  <string name="about_page_logs">日誌</string>
+  <string name="about_page_logs_desc">檢視與匯出應用及請求日誌</string>
   <string name="about_page_system">系統</string>
   <string name="about_page_title">關於</string>
   <string name="about_page_version">版本</string>
-  <string name="about_page_website">官網</string>
   <string name="add">添加</string>
   <string name="app_name">RikkaHub</string>
   <string name="asr_button_content_description">語音辨識</string>
@@ -1219,8 +1219,20 @@
   <string name="setting_asr_configure_step_timestamp_desc">回傳詞級時間戳。rikkahub 目前尚未使用，預設關閉以節省 token</string>
   <string name="setting_asr_configure_step_hotwords">熱詞</string>
   <string name="setting_asr_configure_step_hotwords_desc">以逗號分隔的熱詞清單，用於提升專有名詞／領域術語的辨識準確率</string>
-  <string name="log_page_record_requests">記錄請求</string>
-  <string name="log_page_record_requests_desc">擷取請求標頭、請求主體和回應元數據</string>
+  <string name="log_page_title">日誌</string>
+  <string name="log_page_record_logs">記錄日誌</string>
+  <string name="log_page_record_logs_enabled_desc">已開啟，正在記錄請求與執行診斷日誌</string>
+  <string name="log_page_record_logs_disabled_desc">已關閉，不再記錄</string>
+  <string name="log_page_export_all">匯出全部日誌</string>
+  <string name="log_page_export_empty_hint">暫無可匯出的日誌</string>
+  <string name="log_page_export_share_title">分享日誌</string>
+  <string name="log_page_export_no_app">沒有可用於分享日誌的應用程式</string>
+  <string name="log_page_export_failed">匯出日誌失敗：%1$s</string>
+  <string name="log_page_refresh">重新整理</string>
+  <string name="log_page_clear">清除日誌</string>
+  <string name="log_page_empty_title">暫無診斷日誌</string>
+  <string name="log_page_empty_desc">開啟上方日誌開關可擷取網路請求，應用執行異常與關鍵事件也會在此顯示。</string>
+  <string name="log_page_entries_count">共 %1$d 筆日誌</string>
   <string name="chat_message_tool_recent_chats">查看最近聊天</string>
   <string name="chat_message_tool_conversation_search">搜尋歷史：%1$s</string>
   <string name="assistant_page_local_tools_screen_time_title">螢幕使用時間</string>

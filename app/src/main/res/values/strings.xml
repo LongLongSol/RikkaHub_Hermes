@@ -1,11 +1,11 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
-  <string name="about_page_github">Github</string>
-  <string name="about_page_license">License</string>
+  <string name="about_page_documentation">Documentation</string>
+  <string name="about_page_logs">Logs</string>
+  <string name="about_page_logs_desc">View and export app and request logs</string>
   <string name="about_page_system">System</string>
   <string name="about_page_title">About</string>
   <string name="about_page_version">Version</string>
-  <string name="about_page_website">Website</string>
   <string name="add">Add</string>
   <string name="app_name">RikkaHub</string>
   <string name="asr_button_content_description">Speech Recognition</string>
@@ -1275,8 +1275,20 @@
   <string name="tool_ui_file">file</string>
   <string name="workspace_page_name_duplicate">Name already exists</string>
   <string name="setting_mcp_page_name_invalid">Name can only contain English letters and numbers</string>
-  <string name="log_page_record_requests">Record requests</string>
-  <string name="log_page_record_requests_desc">Capture request headers, bodies, and response metadata</string>
+  <string name="log_page_title">Logs</string>
+  <string name="log_page_record_logs">Record logs</string>
+  <string name="log_page_record_logs_enabled_desc">Enabled, recording request and runtime diagnostic logs</string>
+  <string name="log_page_record_logs_disabled_desc">Disabled, no longer recording</string>
+  <string name="log_page_export_all">Export all logs</string>
+  <string name="log_page_export_empty_hint">No logs available to export</string>
+  <string name="log_page_export_share_title">Share logs</string>
+  <string name="log_page_export_no_app">No app available to share logs</string>
+  <string name="log_page_export_failed">Failed to export logs: %1$s</string>
+  <string name="log_page_refresh">Refresh</string>
+  <string name="log_page_clear">Clear logs</string>
+  <string name="log_page_empty_title">No diagnostic logs yet</string>
+  <string name="log_page_empty_desc">Enable log recording above to capture network requests, or wait for runtime diagnostic events.</string>
+  <string name="log_page_entries_count">%1$d entries</string>
   <string name="chat_message_tool_recent_chats">View recent chats</string>
   <string name="chat_message_tool_conversation_search">Search history: %1$s</string>
   <string name="assistant_page_local_tools_screen_time_title">Screen Time</string>
