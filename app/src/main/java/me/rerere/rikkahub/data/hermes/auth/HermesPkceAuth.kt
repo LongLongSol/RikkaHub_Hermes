@@ -8,6 +8,7 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,7 +21,9 @@ import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -34,7 +37,10 @@ import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
@@ -64,6 +70,95 @@ object HermesPkceAuth {
     private val secureRandom = SecureRandom()
     private val json = Json { ignoreUnknownKeys = true }
     private val refreshLocks = ConcurrentHashMap<String, Mutex>()
+    private val expiryFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+    // ---- 单一真相源响应式查询（供引导页、网络设置页、会话同步统一读取） ----
+
+    /** 订阅 Hermes PKCE 登录态单一真相源（Compose 中用 `collectAsStateWithLifecycle()` 订阅）。 */
+    fun authState(context: Context): StateFlow<HermesAuthSessionSnapshot> =
+        HermesPkceTokenStore.forContext(context).sessionState
+
+    /**
+     * 基于单一真相源快照、当前设置与主 Hermes 提供商，统一计算登录态、展示身份与令牌到期时间。
+     * - 身份优先级：令牌中的 `username`/`sub` → 当前绑定助手的非默认 `hermesProfileName` → `null`（UI 仅显示「已连接」+ 地址）。
+     */
+    fun resolveAuthStatus(
+        snapshot: HermesAuthSessionSnapshot,
+        settings: Settings,
+        provider: ProviderSetting.Hermes?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): HermesResolvedAuthStatus {
+        val providerIdStr = provider?.id?.toString()
+        val token = snapshot.tokenFor(providerIdStr)
+        val resolvedProviderId = providerIdStr ?: snapshot.activeProviderId
+        val boundProfileName = resolveBoundProfileName(settings, provider)
+
+        if (token != null && token.isUsable) {
+            val identity = token.username?.trim()?.takeIf { it.isNotEmpty() } ?: boundProfileName
+            val url = token.baseUrl.ifBlank { provider?.baseUrl.orEmpty() }.trim()
+            return HermesResolvedAuthStatus(
+                isLoggedIn = true,
+                isLegacyFallback = false,
+                providerId = resolvedProviderId,
+                baseUrl = url,
+                displayIdentity = identity,
+                expiresAtEpochMs = token.expiresAtEpochMs,
+                isExpired = token.isExpired(nowMs = nowMs),
+                hasRefreshToken = !token.refreshToken.isNullOrBlank(),
+            )
+        }
+
+        // 兼容老版本升级后遗留的 apiKey 令牌（仅作只读兜底展示，引导与网络页重登均走 PKCE）
+        val legacyToken = provider?.takeIf { it.enabled && it.baseUrl.isNotBlank() && it.apiKey.isNotBlank() }
+        if (legacyToken != null) {
+            return HermesResolvedAuthStatus(
+                isLoggedIn = true,
+                isLegacyFallback = true,
+                providerId = legacyToken.id.toString(),
+                baseUrl = legacyToken.baseUrl.trim(),
+                displayIdentity = boundProfileName,
+                expiresAtEpochMs = null,
+                isExpired = false,
+                hasRefreshToken = false,
+            )
+        }
+
+        return HermesResolvedAuthStatus(
+            isLoggedIn = false,
+            isLegacyFallback = false,
+            providerId = resolvedProviderId,
+            baseUrl = provider?.baseUrl?.trim().orEmpty(),
+            displayIdentity = null,
+            expiresAtEpochMs = null,
+            isExpired = false,
+            hasRefreshToken = false,
+        )
+    }
+
+    /** 将 `expiresAtEpochMs` 格式化为本地时区可读时间（`yyyy-MM-dd HH:mm`）。 */
+    fun formatTokenExpiry(expiresAtEpochMs: Long?): String? {
+        val ms = expiresAtEpochMs ?: return null
+        return runCatching {
+            Instant.ofEpochMilli(ms)
+                .atZone(ZoneId.systemDefault())
+                .format(expiryFormatter)
+        }.getOrNull()
+    }
+
+    private fun resolveBoundProfileName(
+        settings: Settings,
+        provider: ProviderSetting.Hermes?,
+    ): String? {
+        val targetId = provider?.id ?: return null
+        val current = settings.assistants.find { it.id == settings.assistantId }
+            ?: settings.assistants.firstOrNull()
+        val candidate = current?.takeIf { it.hermesProviderId == targetId }
+            ?: settings.assistants.firstOrNull { it.hermesProviderId == targetId }
+        val profile = candidate?.hermesProfileName?.trim().orEmpty()
+        return profile.takeIf {
+            it.isNotEmpty() && !it.equals(HERMES_DEFAULT_PROFILE_KEY, ignoreCase = true)
+        }
+    }
 
     // ---- RFC 7636 / RFC 8252 协议原语 ----
 

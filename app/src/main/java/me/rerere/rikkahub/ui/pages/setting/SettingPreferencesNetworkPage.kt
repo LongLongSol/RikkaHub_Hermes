@@ -25,12 +25,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,14 +49,19 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
-import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ui.toast.ToastType
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
@@ -66,10 +73,12 @@ import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.hermes.HermesConnectResult
-import me.rerere.rikkahub.data.hermes.HermesGatewayInput
-import me.rerere.rikkahub.data.hermes.completeHermesOnboarding
+import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuth
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthResult
+import me.rerere.rikkahub.data.hermes.completeHermesPkceOnboarding
 import me.rerere.rikkahub.data.hermes.findPrimaryHermesProvider
-import me.rerere.rikkahub.data.hermes.localizedMessage
+import me.rerere.rikkahub.data.hermes.formatMessage
 import me.rerere.rikkahub.data.remote.toProxyOrNull
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -84,37 +93,45 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 
 private const val PROXY_TEST_URL = "https://www.google.com/generate_204"
+private const val BROWSER_RETURN_GRACE_MS = 1_200L
 
 @Composable
 fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
-    val context = LocalContext.current.applicationContext
+    val activityContext = LocalContext.current
+    val appContext = activityContext.applicationContext
+    val lifecycleOwner = LocalLifecycleOwner.current
     val httpClient = koinInject<OkHttpClient>()
     val settings by vm.settings.collectAsStateWithLifecycle()
-    val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
+    val authSnapshot by remember(appContext) {
+        HermesPkceAuth.authState(appContext)
+    }.collectAsStateWithLifecycle()
     val defaultHermesUrl = remember { ProviderSetting.Hermes().baseUrl }
-    val hermesProvider = remember(settings, credVersion) {
-        findPrimaryHermesProvider(settings, context)
+    val hermesProvider = remember(settings, authSnapshot) {
+        findPrimaryHermesProvider(settings, appContext)
     }
-    val storedHermesCredential = remember(hermesProvider?.id, credVersion) {
-        hermesProvider?.let { HermesCredentialStore.forContext(context).load(it.id.toString()) }
+    val authStatus = remember(authSnapshot, settings, hermesProvider) {
+        HermesPkceAuth.resolveAuthStatus(authSnapshot, settings, hermesProvider)
     }
-    var hermesServerUrl by remember(hermesProvider?.id, hermesProvider?.baseUrl) {
-        mutableStateOf(hermesProvider?.baseUrl?.takeIf { it.isNotBlank() } ?: defaultHermesUrl)
+    var hermesServerUrl by remember(hermesProvider?.id, authStatus.baseUrl) {
+        mutableStateOf(
+            authStatus.baseUrl.takeIf { it.isNotBlank() }
+                ?: hermesProvider?.baseUrl?.takeIf { it.isNotBlank() }
+                ?: defaultHermesUrl
+        )
     }
-    var hermesUsername by remember(hermesProvider?.id, storedHermesCredential?.username) {
-        mutableStateOf(storedHermesCredential?.username.orEmpty())
-    }
-    var hermesPassword by remember(hermesProvider?.id, storedHermesCredential?.password) {
-        mutableStateOf(storedHermesCredential?.password.orEmpty())
-    }
-    var hermesPasswordVisible by remember { mutableStateOf(false) }
-    var hermesConnecting by remember { mutableStateOf(false) }
-    var hermesConnectResult by remember { mutableStateOf<HermesConnectResult?>(null) }
+    var hermesAuthorizing by remember { mutableStateOf(false) }
+    var hermesSyncStage by remember { mutableStateOf<HermesOnboardingProgress?>(null) }
+    var hermesErrorMessage by remember { mutableStateOf<String?>(null) }
+    var hermesAuthJob by remember { mutableStateOf<Job?>(null) }
+    var returnGraceJob by remember { mutableStateOf<Job?>(null) }
+    var browserLaunched by remember { mutableStateOf(false) }
+    var pausedInBrowser by remember { mutableStateOf(false) }
+
+    val isHermesBusy = hermesAuthorizing || hermesSyncStage != null
     val hermesServerUrlInvalid = hermesServerUrl.isNotBlank() && !HermesAuthClient.isValidServerUrl(hermesServerUrl)
-    val canConnectHermes = !hermesConnecting &&
+    val canReloginHermes = !isHermesBusy &&
         hermesServerUrl.isNotBlank() &&
-        hermesUsername.isNotBlank() &&
-        hermesPassword.isNotEmpty()
+        !hermesServerUrlInvalid
 
     var userAgent by remember(settings.networkSetting.userAgent) {
         mutableStateOf(settings.networkSetting.userAgent)
@@ -141,25 +158,119 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     val toaster = LocalToaster.current
     var proxyTesting by remember { mutableStateOf(false) }
 
-    fun connectHermes() {
-        if (hermesConnecting) return
-        hermesConnecting = true
-        hermesConnectResult = null
-        scope.launch {
-            val result = completeHermesOnboarding(
-                HermesGatewayInput(
-                    serverUrl = hermesServerUrl,
-                    username = hermesUsername,
-                    password = hermesPassword,
+    fun cancelHermesAuthorization(showNoCallbackError: Boolean) {
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        val pending = hermesAuthJob
+        hermesAuthJob = null
+        browserLaunched = false
+        pausedInBrowser = false
+        pending?.cancel()
+        hermesAuthorizing = false
+        if (showNoCallbackError) {
+            hermesErrorMessage = resources.getString(R.string.hermes_onboarding_error_no_callback)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            returnGraceJob?.cancel()
+            hermesAuthJob?.cancel()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (hermesAuthorizing && browserLaunched) {
+                        pausedInBrowser = true
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (hermesAuthorizing && pausedInBrowser) {
+                        returnGraceJob?.cancel()
+                        returnGraceJob = scope.launch {
+                            delay(BROWSER_RETURN_GRACE_MS)
+                            if (hermesAuthorizing) {
+                                cancelHermesAuthorization(showNoCallbackError = true)
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    fun reloginHermes() {
+        if (isHermesBusy || !canReloginHermes) return
+        val normalizedUrl = hermesServerUrl.trim().trimEnd('/')
+        hermesServerUrl = normalizedUrl
+        hermesErrorMessage = null
+        hermesSyncStage = null
+        browserLaunched = false
+        pausedInBrowser = false
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        hermesAuthorizing = true
+
+        hermesAuthJob?.cancel()
+        hermesAuthJob = scope.launch {
+            try {
+                val authResult = HermesPkceAuth.authorizeInBrowser(
+                    context = activityContext,
+                    baseUrl = normalizedUrl,
+                    httpClient = httpClient,
+                    onBrowserLaunched = { browserLaunched = true },
                 )
-            )
-            hermesConnectResult = result
-            hermesConnecting = false
-            if (result is HermesConnectResult.Success) {
-                toaster.show(
-                    resources.getString(R.string.hermes_gateway_status_connected_user, result.username),
-                    type = ToastType.Success,
-                )
+                returnGraceJob?.cancel()
+                returnGraceJob = null
+                browserLaunched = false
+                pausedInBrowser = false
+                hermesAuthorizing = false
+
+                when (authResult) {
+                    is HermesPkceAuthResult.Failure -> {
+                        hermesErrorMessage = listOfNotNull(
+                            authResult.message,
+                            authResult.detail?.takeIf { it.isNotBlank() && it != authResult.message },
+                        ).joinToString("：")
+                    }
+                    is HermesPkceAuthResult.Success -> {
+                        hermesSyncStage = HermesOnboardingProgress.HANDSHAKING
+                        val connectResult = completeHermesPkceOnboarding(
+                            token = authResult.token,
+                            onProgress = { stage -> hermesSyncStage = stage },
+                        )
+                        hermesSyncStage = null
+                        when (connectResult) {
+                            is HermesConnectResult.Success -> {
+                                hermesErrorMessage = null
+                                val displayName = connectResult.username.trim()
+                                val toastText = if (displayName.isNotEmpty()) {
+                                    resources.getString(R.string.hermes_gateway_status_connected_user, displayName)
+                                } else {
+                                    resources.getString(R.string.hermes_gateway_status_connected)
+                                }
+                                toaster.show(toastText, type = ToastType.Success)
+                            }
+                            is HermesConnectResult.Failure -> {
+                                hermesErrorMessage = connectResult.formatMessage(appContext)
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                hermesAuthorizing = false
+                hermesSyncStage = null
+                hermesAuthJob = null
             }
         }
     }
@@ -348,13 +459,13 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(key = "hermesGateway") {
-                val failureResult = hermesConnectResult as? HermesConnectResult.Failure
-                val successResult = hermesConnectResult as? HermesConnectResult.Success
-                val connectedUsername = successResult?.username
-                    ?: storedHermesCredential?.username?.takeIf { it.isNotBlank() }
-                val hasLegacyToken = connectedUsername == null && hermesProvider?.apiKey?.isNotBlank() == true
-                val isConnected = !hermesConnecting && failureResult == null &&
-                    (connectedUsername != null || hasLegacyToken)
+                val formattedExpiry = remember(authStatus.expiresAtEpochMs) {
+                    HermesPkceAuth.formatTokenExpiry(authStatus.expiresAtEpochMs)
+                }
+                val isConnectedHealthy = !isHermesBusy &&
+                    hermesErrorMessage == null &&
+                    authStatus.isLoggedIn &&
+                    !authStatus.isExpired
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     CardGroup(
@@ -365,13 +476,13 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                         item(
                             leadingContent = {
                                 when {
-                                    hermesConnecting -> ContainedLoadingIndicator(modifier = Modifier.size(40.dp))
-                                    failureResult != null -> CardGroupIcon(
+                                    isHermesBusy -> ContainedLoadingIndicator(modifier = Modifier.size(40.dp))
+                                    hermesErrorMessage != null -> CardGroupIcon(
                                         icon = HugeIcons.Alert01,
                                         containerColor = MaterialTheme.colorScheme.errorContainer,
                                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                                     )
-                                    isConnected -> CardGroupIcon(
+                                    isConnectedHealthy -> CardGroupIcon(
                                         icon = HugeIcons.ServerStack01,
                                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -385,36 +496,72 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                             },
                             headlineContent = {
                                 when {
-                                    hermesConnecting -> Text(stringResource(R.string.hermes_gateway_status_connecting))
-                                    failureResult != null -> Text(
+                                    hermesAuthorizing -> Text(
+                                        stringResource(R.string.hermes_gateway_status_authorizing)
+                                    )
+                                    hermesSyncStage != null -> Text(
+                                        hermesSyncStage?.statusLabel
+                                            ?: stringResource(R.string.hermes_gateway_status_connecting)
+                                    )
+                                    hermesErrorMessage != null -> Text(
                                         text = stringResource(R.string.hermes_gateway_status_failed),
                                         color = MaterialTheme.colorScheme.error,
                                     )
-                                    connectedUsername != null -> Text(
-                                        stringResource(R.string.hermes_gateway_status_connected_user, connectedUsername)
+                                    authStatus.isLoggedIn && authStatus.displayIdentity != null -> Text(
+                                        stringResource(
+                                            R.string.hermes_gateway_status_connected_user,
+                                            authStatus.displayIdentity,
+                                        )
                                     )
-                                    hasLegacyToken -> Text(stringResource(R.string.hermes_gateway_status_connected))
-                                    else -> Text(stringResource(R.string.hermes_gateway_status_disconnected))
+                                    authStatus.isLoggedIn -> Text(
+                                        stringResource(R.string.hermes_gateway_status_connected)
+                                    )
+                                    else -> Text(
+                                        stringResource(R.string.hermes_gateway_status_not_logged_in)
+                                    )
                                 }
                             },
                             supportingContent = {
                                 when {
-                                    hermesConnecting -> Text(
-                                        stringResource(R.string.hermes_gateway_status_connecting_desc)
+                                    hermesAuthorizing -> Text(
+                                        stringResource(R.string.hermes_gateway_status_authorizing_desc)
                                     )
-                                    failureResult != null -> Text(
-                                        text = failureResult.localizedMessage(),
+                                    hermesSyncStage != null -> Text(
+                                        stringResource(R.string.hermes_gateway_status_syncing_desc)
+                                    )
+                                    hermesErrorMessage != null -> Text(
+                                        text = hermesErrorMessage.orEmpty(),
                                         color = MaterialTheme.colorScheme.error,
                                     )
-                                    connectedUsername != null -> Text(
-                                        hermesProvider?.baseUrl?.takeIf { it.isNotBlank() }
-                                            ?: hermesServerUrl.trim()
-                                    )
-                                    hasLegacyToken -> Text(
-                                        stringResource(R.string.hermes_gateway_status_legacy_token)
-                                    )
+                                    authStatus.isLoggedIn -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        val displayUrl = authStatus.baseUrl.ifBlank { hermesServerUrl.trim() }
+                                        if (displayUrl.isNotBlank()) {
+                                            Text(displayUrl)
+                                        }
+                                        when {
+                                            authStatus.isLegacyFallback -> Text(
+                                                stringResource(R.string.hermes_gateway_status_legacy_token)
+                                            )
+                                            formattedExpiry != null && authStatus.isExpired -> Text(
+                                                text = stringResource(
+                                                    R.string.hermes_gateway_token_expired,
+                                                    formattedExpiry,
+                                                ),
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                            formattedExpiry != null -> Text(
+                                                stringResource(
+                                                    R.string.hermes_gateway_token_expiry,
+                                                    formattedExpiry,
+                                                )
+                                            )
+                                            else -> Text(
+                                                stringResource(R.string.hermes_gateway_token_no_expiry)
+                                            )
+                                        }
+                                    }
                                     else -> Text(
-                                        stringResource(R.string.hermes_gateway_status_disconnected_desc)
+                                        stringResource(R.string.hermes_gateway_status_not_logged_in_desc)
                                     )
                                 }
                             },
@@ -425,9 +572,14 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                         ) {
                             OutlinedTextField(
                                 value = hermesServerUrl,
-                                onValueChange = { hermesServerUrl = it },
+                                onValueChange = {
+                                    hermesServerUrl = it
+                                    if (hermesErrorMessage != null) {
+                                        hermesErrorMessage = null
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth(),
-                                enabled = !hermesConnecting,
+                                enabled = !isHermesBusy,
                                 placeholder = { Text(defaultHermesUrl) },
                                 isError = hermesServerUrlInvalid,
                                 supportingText = if (hermesServerUrlInvalid) {
@@ -435,65 +587,11 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                                 } else null,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Uri,
-                                    imeAction = ImeAction.Next,
-                                ),
-                                singleLine = true,
-                            )
-                        }
-
-                        formItem(
-                            headlineContent = { Text(stringResource(R.string.hermes_username)) },
-                        ) {
-                            OutlinedTextField(
-                                value = hermesUsername,
-                                onValueChange = { hermesUsername = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !hermesConnecting,
-                                placeholder = {
-                                    Text(stringResource(R.string.hermes_gateway_username_placeholder))
-                                },
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                singleLine = true,
-                            )
-                        }
-
-                        formItem(
-                            headlineContent = { Text(stringResource(R.string.hermes_password)) },
-                        ) {
-                            OutlinedTextField(
-                                value = hermesPassword,
-                                onValueChange = { hermesPassword = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                enabled = !hermesConnecting,
-                                placeholder = {
-                                    Text(stringResource(R.string.hermes_gateway_password_placeholder))
-                                },
-                                visualTransformation = if (hermesPasswordVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = { hermesPasswordVisible = !hermesPasswordVisible },
-                                    ) {
-                                        Icon(
-                                            imageVector = if (hermesPasswordVisible) {
-                                                HugeIcons.ViewOff
-                                            } else {
-                                                HugeIcons.View
-                                            },
-                                            contentDescription = null,
-                                        )
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
                                     imeAction = ImeAction.Done,
                                 ),
                                 keyboardActions = KeyboardActions(
                                     onDone = {
-                                        if (canConnectHermes) connectHermes()
+                                        if (canReloginHermes) reloginHermes()
                                     },
                                 ),
                                 singleLine = true,
@@ -501,22 +599,44 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                         }
 
                         formItem {
-                            Button(
-                                onClick = ::connectHermes,
-                                enabled = canConnectHermes,
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (hermesConnecting) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.Center,
-                                    ) {
-                                        LoadingIndicator(modifier = Modifier.size(20.dp))
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(stringResource(R.string.hermes_gateway_status_connecting))
+                                Button(
+                                    onClick = ::reloginHermes,
+                                    enabled = canReloginHermes,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    if (isHermesBusy) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            LoadingIndicator(modifier = Modifier.size(20.dp))
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                when {
+                                                    hermesAuthorizing -> stringResource(
+                                                        R.string.hermes_gateway_status_authorizing
+                                                    )
+                                                    hermesSyncStage != null -> hermesSyncStage?.statusLabel
+                                                        ?: stringResource(R.string.hermes_gateway_status_connecting)
+                                                    else -> stringResource(R.string.hermes_gateway_relogin)
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        Text(stringResource(R.string.hermes_gateway_relogin))
                                     }
-                                } else {
-                                    Text(stringResource(R.string.hermes_gateway_connect))
+                                }
+                                if (hermesAuthorizing) {
+                                    OutlinedButton(
+                                        onClick = { cancelHermesAuthorization(showNoCallbackError = false) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.hermes_gateway_cancel_auth))
+                                    }
                                 }
                             }
                         }

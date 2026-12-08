@@ -10,6 +10,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -23,7 +24,10 @@ import me.rerere.ai.provider.providers.hermes.HermesServerException
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.findModelById
+import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuth
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceToken
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceTokenStore
 import okhttp3.OkHttpClient
@@ -41,12 +45,12 @@ import javax.net.ssl.SSLException
 import kotlin.uuid.Uuid
 
 private const val TAG = "HermesGatewayOnboarding"
+internal const val INITIAL_SYNC_TIMEOUT_MS = 12_000L
 
 /**
- * Hermes 网关连接输入（两屏首次安装引导与「网络」设置页共用）：
- * - 第一屏：[serverUrl]
- * - 第二屏：[username] + [password]
+ * 旧版账密连接输入（已由 RFC 8252 浏览器 PKCE 授权替代，仅保留兼容签名）。
  */
+@Deprecated("已切换至 RFC 8252 浏览器 PKCE 授权，请改用 HermesPkceAuth 与 completeHermesPkceOnboarding")
 data class HermesGatewayInput(
     val serverUrl: String,
     val username: String,
@@ -132,42 +136,81 @@ internal suspend fun completeHermesPkceOnboarding(
         var resolvedProviderId: Uuid? = null
         settingsStore.update { old ->
             val existing = findPrimaryHermesProvider(old, appContext)
+            val targetProvider: ProviderSetting.Hermes
+            val updatedProviders: List<ProviderSetting>
             if (existing != null) {
-                resolvedProviderId = existing.id
                 val models = existing.models.ifEmpty {
                     listOf(Model(modelId = "hermes", displayName = "Hermes"))
                 }
-                old.copy(
-                    providers = old.providers.map { provider ->
-                        if (provider.id == existing.id && provider is ProviderSetting.Hermes) {
-                            provider.copy(
-                                enabled = true,
-                                baseUrl = normalizedUrl,
-                                apiKey = cleanAccessToken,
-                                models = models,
-                            )
-                        } else {
-                            provider
-                        }
-                    },
-                    onboardingCompleted = true,
+                targetProvider = existing.copy(
+                    enabled = true,
+                    baseUrl = normalizedUrl,
+                    apiKey = cleanAccessToken,
+                    models = models,
                 )
+                updatedProviders = old.providers.map { provider ->
+                    if (provider.id == existing.id && provider is ProviderSetting.Hermes) {
+                        targetProvider
+                    } else {
+                        provider
+                    }
+                }
             } else {
-                val createdId = Uuid.random()
-                resolvedProviderId = createdId
                 val created = ProviderSetting.Hermes(
-                    id = createdId,
+                    id = Uuid.random(),
                     enabled = true,
                     name = "Hermes",
                     baseUrl = normalizedUrl,
                     apiKey = cleanAccessToken,
                     models = listOf(Model(modelId = "hermes", displayName = "Hermes")),
                 )
-                old.copy(
-                    providers = listOf(created) + old.providers,
-                    onboardingCompleted = true,
-                )
+                targetProvider = created
+                updatedProviders = listOf(created) + old.providers
             }
+            resolvedProviderId = targetProvider.id
+
+            // 首次安装时默认助手与全局 chatModelId 尚未指向任何有效模型，必须立即绑定至 Hermes，
+            // 否则后续 syncProfilesAndSessions 无法匹配当前助手，进入主界面后左屏为空。
+            val primaryModel = targetProvider.models.first()
+            val shouldBindGlobalModel = old.findModelById(old.chatModelId) == null
+            val currentAssistant = old.assistants.find { it.id == old.assistantId }
+                ?: old.assistants.firstOrNull()
+            val currentResolvedModel = currentAssistant?.let {
+                old.findModelById(it.chatModelId ?: old.chatModelId)
+            }
+            val shouldBindCurrentAssistant = currentAssistant != null && (
+                currentResolvedModel == null ||
+                    currentAssistant.hermesProviderId == targetProvider.id ||
+                    currentResolvedModel.findProvider(old.providers)?.id == targetProvider.id
+                )
+
+            val updatedAssistants = if (shouldBindCurrentAssistant) {
+                old.assistants.map { assistant ->
+                    if (assistant.id == currentAssistant.id) {
+                        val validModelId = assistant.chatModelId?.takeIf { id ->
+                            targetProvider.models.any { it.id == id }
+                        } ?: primaryModel.id
+                        assistant.copy(
+                            chatModelId = validModelId,
+                            hermesProviderId = targetProvider.id,
+                            hermesProfileName = assistant.hermesProfileName
+                                ?.takeIf { it.isNotBlank() }
+                                ?: HERMES_DEFAULT_PROFILE_KEY,
+                        )
+                    } else {
+                        assistant
+                    }
+                }
+            } else {
+                old.assistants
+            }
+
+            old.copy(
+                providers = updatedProviders,
+                assistants = updatedAssistants,
+                chatModelId = if (shouldBindGlobalModel) primaryModel.id else old.chatModelId,
+                onboardingCompleted = true,
+            )
         }
 
         val targetProviderId = requireNotNull(resolvedProviderId) { "Failed to resolve Hermes provider ID" }
@@ -175,19 +218,29 @@ internal suspend fun completeHermesPkceOnboarding(
             baseUrl = normalizedUrl,
             accessToken = cleanAccessToken,
         )
+        // 写入单一真相源（HermesPkceTokenStore），引导页与网络设置页通过 StateFlow 立即感知
         HermesPkceTokenStore.forContext(appContext).save(
             providerId = targetProviderId.toString(),
             token = normalizedToken,
         )
-        // 新流程不保存账号密码，清理可能残留的旧账密条目
+        // 新流程不保存账号密码，同时清理残留的旧账密条目并重置旧连接池
         HermesCredentialStore.forContext(appContext).clear(targetProviderId.toString())
 
+        // 等待首次 profile + 会话列表同步完成（上限 INITIAL_SYNC_TIMEOUT_MS），避免进主界面左屏空白
         onProgress(HermesOnboardingProgress.SYNCING_SESSIONS)
-        runCatching {
-            sessionHub?.syncProfilesAndSessions()
-        }.onFailure { e ->
-            if (e is CancellationException) throw e
-            Log.w(TAG, "Initial Hermes session sync failed after onboarding", e)
+        if (sessionHub != null) {
+            val completedInTime = runCatching {
+                withTimeoutOrNull(INITIAL_SYNC_TIMEOUT_MS) {
+                    sessionHub.syncProfilesAndSessions()
+                    true
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                Log.w(TAG, "Initial Hermes session sync failed after onboarding", e)
+            }.getOrNull()
+            if (completedInTime == null) {
+                Log.w(TAG, "Initial Hermes session sync timed out after ${INITIAL_SYNC_TIMEOUT_MS}ms")
+            }
         }
 
         onProgress(HermesOnboardingProgress.READY)
@@ -201,9 +254,10 @@ internal suspend fun completeHermesPkceOnboarding(
 }
 
 /**
- * 旧版账密接入入口（保留供「网络」设置页复用；首次安装引导已切换至 [completeHermesPkceOnboarding]）：
- * 校验地址 → 账密登录拿会话令牌 → 拉取模型列表 → 写入 `ProviderSetting.Hermes` 与本地加密凭据 → 标记 `onboardingCompleted = true`。
+ * 旧版账密接入入口（已废弃；引导页与网络设置页均已切换至 [completeHermesPkceOnboarding]）。
  */
+@Suppress("DEPRECATION")
+@Deprecated("已切换至 RFC 8252 浏览器 PKCE 授权，请改用 completeHermesPkceOnboarding")
 suspend fun completeHermesOnboarding(input: HermesGatewayInput): HermesConnectResult {
     val koin = GlobalContext.get()
     return completeHermesOnboarding(
@@ -214,6 +268,7 @@ suspend fun completeHermesOnboarding(input: HermesGatewayInput): HermesConnectRe
     )
 }
 
+@Suppress("DEPRECATION")
 internal suspend fun completeHermesOnboarding(
     input: HermesGatewayInput,
     context: Context,
@@ -331,6 +386,11 @@ fun findPrimaryHermesProvider(
     val store = context?.let { HermesCredentialStore.forContext(it.applicationContext) }
     val pkceStore = context?.let { HermesPkceTokenStore.forContext(it.applicationContext) }
     if (pkceStore != null) {
+        val activeId = pkceStore.sessionState.value.activeProviderId
+        if (activeId != null) {
+            hermesProviders.firstOrNull { it.enabled && it.id.toString() == activeId }?.let { return it }
+            hermesProviders.firstOrNull { it.id.toString() == activeId }?.let { return it }
+        }
         hermesProviders.firstOrNull { it.enabled && pkceStore.hasToken(it.id.toString()) }?.let { return it }
         hermesProviders.firstOrNull { pkceStore.hasToken(it.id.toString()) }?.let { return it }
     }
@@ -380,8 +440,8 @@ fun shouldShowOnboarding(settings: Settings): Boolean {
     if (settings.init || settings.onboardingCompleted) return false
     val context = LocalContext.current.applicationContext
     val credVersion by HermesCredentialStore.version.collectAsStateWithLifecycle()
-    val pkceVersion by HermesPkceTokenStore.version.collectAsStateWithLifecycle()
-    return remember(settings.providers, credVersion, pkceVersion) {
+    val authSnapshot by remember(context) { HermesPkceAuth.authState(context) }.collectAsStateWithLifecycle()
+    return remember(settings.providers, credVersion, authSnapshot.version) {
         !hasUsableHermesGateway(settings, context)
     }
 }

@@ -2010,6 +2010,16 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_onboarding_login">登录</string>
   <string name="hermes_onboarding_retry_login">重试登录</string>
   <string name="hermes_onboarding_error_no_callback">未收到浏览器授权回调（服务端可能未配置交互式登录提供方，或你已取消授权），请重试。</string>
+  <string name="hermes_gateway_relogin">重新登录</string>
+  <string name="hermes_gateway_status_not_logged_in">未登录</string>
+  <string name="hermes_gateway_status_not_logged_in_desc">填写服务器地址后点击「重新登录」通过浏览器授权</string>
+  <string name="hermes_gateway_status_authorizing">等待浏览器授权…</string>
+  <string name="hermes_gateway_status_authorizing_desc">请在打开的浏览器中完成登录，也可随时取消等待</string>
+  <string name="hermes_gateway_status_syncing_desc">正在校验网关连接并同步模型与会话…</string>
+  <string name="hermes_gateway_token_expiry">令牌到期：%1$s</string>
+  <string name="hermes_gateway_token_expired">令牌已过期（%1$s）</string>
+  <string name="hermes_gateway_token_no_expiry">令牌未指定到期时间</string>
+  <string name="hermes_gateway_cancel_auth">取消授权</string>
   <string name="setting_provider_hermes">Hermes</string>
   <string name="setting_provider_hermes_desc">连接你自己的 Hermes 服务器（填写地址与账号密码连接）</string>
   <string name="hermes_cron_page_title">定时任务</string>

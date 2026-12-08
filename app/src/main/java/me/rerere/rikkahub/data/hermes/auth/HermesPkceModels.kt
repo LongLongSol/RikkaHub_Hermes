@@ -56,6 +56,35 @@ sealed interface HermesPkceAuthResult {
 }
 
 /**
+ * 单一真相源的响应式认证快照：由 [HermesPkceTokenStore] 维护并在进程启动时从加密磁盘恢复。
+ * 引导页、网络设置页与会话同步统一订阅或读取该快照。
+ */
+data class HermesAuthSessionSnapshot(
+    val activeProviderId: String? = null,
+    val tokensByProviderId: Map<String, HermesPkceToken> = emptyMap(),
+    val version: Long = 0L,
+) {
+    fun tokenFor(providerId: String?): HermesPkceToken? =
+        providerId?.let(tokensByProviderId::get)
+            ?: activeProviderId?.let(tokensByProviderId::get)
+            ?: tokensByProviderId.values.firstOrNull()
+}
+
+/**
+ * 归一化后的 Hermes 网关登录态（供网络设置页状态卡与引导判定统一读取）。
+ */
+data class HermesResolvedAuthStatus(
+    val isLoggedIn: Boolean,
+    val isLegacyFallback: Boolean,
+    val providerId: String?,
+    val baseUrl: String,
+    val displayIdentity: String?,
+    val expiresAtEpochMs: Long?,
+    val isExpired: Boolean,
+    val hasRefreshToken: Boolean,
+)
+
+/**
  * 引导页登录按钮内嵌分段进度条的阶段枚举。
  */
 enum class HermesOnboardingProgress(val fraction: Float, val statusLabel: String) {
