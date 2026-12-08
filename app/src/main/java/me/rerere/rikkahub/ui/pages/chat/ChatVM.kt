@@ -576,6 +576,10 @@ class ChatVM(
     }
 
     suspend fun forkMessage(message: UIMessage): Conversation {
+        // 断言：通知行（isHermesSystemHint 等）虽带 serverRowId，但不是合法的分支分叉点
+        if (hermesTarget.value != null && !message.isHermesBranchEligible) {
+            throw IllegalStateException(context.getString(R.string.hermes_branch_invalid_target))
+        }
         if (forkingMessage) {
             throw IllegalStateException(context.getString(R.string.hermes_branch_in_progress))
         }
@@ -615,21 +619,26 @@ class ChatVM(
         val nodes = conversation.value.messageNodes
         val clickedIndex = nodes.indexOfFirst { node -> node.messages.any { it.id == message.id } }
         if (clickedIndex < 0) return false
-        val anchorUserIndex = if (nodes[clickedIndex].role == MessageRole.USER) {
+        val clickedMessage = nodes[clickedIndex].currentMessage
+        // 断言：重试截断锚点只能落在真实用户输入（isRealUserInput）上，系统通知行（process_complete 等）直接排除
+        val anchorUserIndex = if (clickedMessage.role == MessageRole.USER) {
+            if (!clickedMessage.isRealUserInput) return false
             clickedIndex
         } else {
             (clickedIndex - 1 downTo 0).firstOrNull { idx ->
-                val msg = nodes[idx].currentMessage
-                msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+                nodes[idx].currentMessage.isRealUserInput
             } ?: return false
         }
         return nodes.drop(anchorUserIndex + 1).any { node ->
-            val msg = node.currentMessage
-            msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+            node.currentMessage.isRealUserInput
         }
     }
 
     fun requestRegenerateAtMessage(message: UIMessage) {
+        if (message.role == MessageRole.USER && !message.isRealUserInput) {
+            Log.w(TAG, "Ignoring regenerate request on non-user-input message (displayKind=${message.displayKind})")
+            return
+        }
         if (needsHermesDeepTruncateConfirm(message)) {
             pendingHermesDeepTruncateMessage = message
         } else {
@@ -648,6 +657,10 @@ class ChatVM(
     }
 
     fun regenerateAtMessage(message: UIMessage, confirmDeepTruncate: Boolean = false) {
+        if (message.role == MessageRole.USER && !message.isRealUserInput) {
+            Log.w(TAG, "Refusing regenerateAtMessage on non-user-input message (displayKind=${message.displayKind})")
+            return
+        }
         analytics.logEvent("ai_regenerate_at_message", null)
         hermesSessionHub.clearError(_conversationId)
         errors.value

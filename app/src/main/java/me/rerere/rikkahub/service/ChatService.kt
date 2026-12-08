@@ -739,6 +739,7 @@ class ChatService(
                         ?: return@launchGenerationJob
 
                     if (node.role == MessageRole.USER) {
+                        if (!node.currentMessage.isRealUserInput) return@launchGenerationJob
                         session.tryUpdate { conversation ->
                             val index = conversation.messageNodes.indexOfFirst { it.id == node.id }
                             // 查找之后这条消息被删掉了
@@ -785,17 +786,26 @@ class ChatService(
                 val nodes = conv.messageNodes
                 val clickedIdx = nodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
                 if (clickedIdx < 0) return null
-                val anchorIdx = if (nodes[clickedIdx].role == MessageRole.USER) {
+                val clickedMsg = nodes[clickedIdx].currentMessage
+                // 断言：重试截断锚点只能落在真实用户输入（UIMessage.isRealUserInput）上；
+                // 系统提示行（process_complete / async_delegation_complete / internal_notification /
+                // model_switch / failed_turn）虽为 role=user 且带 serverRowId，绝不能作为截断锚点。
+                val anchorIdx = if (clickedMsg.role == MessageRole.USER) {
+                    if (!clickedMsg.isRealUserInput) return null
                     clickedIdx
                 } else {
                     (clickedIdx - 1 downTo 0).firstOrNull { idx ->
-                        val msg = nodes[idx].currentMessage
-                        msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
+                        nodes[idx].currentMessage.isRealUserInput
                     } ?: return null
                 }
                 return anchorIdx to nodes[anchorIdx].currentMessage
             }
 
+            val clickedNode = conversation.messageNodes.firstOrNull { node -> node.messages.any { it.id == messageId } }
+            val clickedMessage = clickedNode?.currentMessage
+            if (clickedMessage != null && clickedMessage.role == MessageRole.USER && !clickedMessage.isRealUserInput) {
+                throw IOException(context.getString(R.string.hermes_retry_invalid_target))
+            }
             val resolved = resolveAnchor(conversation)
                 ?: throw IOException(context.getString(R.string.hermes_retry_missing_user_message))
             var anchorUserIndex = resolved.first
@@ -805,15 +815,12 @@ class ChatService(
                 val originalAnchorText = anchorUserMessage.toText()
                 val originalUserOrdinal = conversation.currentMessages
                     .take(anchorUserIndex)
-                    .count { it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint }
+                    .count { it.isRealUserInput }
                 if (hermesSessionHub.refreshHistoryForRowIds(conversationId, hermesTarget)) {
                     conversation = session.state.value
                     val refreshed = resolveAnchor(conversation)
                         ?: conversation.messageNodes.withIndex()
-                            .filter { (_, node) ->
-                                val msg = node.currentMessage
-                                msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint
-                            }
+                            .filter { (_, node) -> node.currentMessage.isRealUserInput }
                             .let { userNodes ->
                                 userNodes.getOrNull(originalUserOrdinal)
                                     ?: userNodes.lastOrNull { (_, node) -> node.currentMessage.toText() == originalAnchorText }
@@ -826,18 +833,21 @@ class ChatService(
                 }
             }
 
+            check(anchorUserMessage.isRealUserInput) {
+                "Hermes regenerate anchor must be real user input (displayKind=${anchorUserMessage.displayKind})"
+            }
             val truncateBeforeRowId = anchorUserMessage.serverRowId?.takeIf { it > 0L }
                 ?: throw IOException(context.getString(R.string.hermes_retry_missing_row_id))
 
             val currentMessages = conversation.currentMessages
             val hasLaterUserTurns = currentMessages.drop(anchorUserIndex + 1).any {
-                it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint
+                it.isRealUserInput
             }
             if (hasLaterUserTurns && !confirmDeepTruncate) {
                 throw IOException(context.getString(R.string.hermes_retry_deep_truncate_confirm_required))
             }
             val hasEarlierUserTurns = currentMessages.take(anchorUserIndex).any {
-                it.role == MessageRole.USER && !it.isSynthetic && !it.isContextCheckpoint
+                it.isRealUserInput
             } || hermesSessionHub.hasMoreOlderHistory(conversationId)
             val rebindSurvivorRowIds = currentMessages
                 .take(anchorUserIndex)
@@ -1889,6 +1899,7 @@ class ChatService(
                         resumed.abandonBeforeCollect(IllegalStateException("会话模型已切换"))
                         return@launchGenerationJob
                     }
+                    val hermesTarget = settings.resolveHermesTarget(conversation)
 
                     senderName = if (turn.assistant.useAssistantAvatar) {
                         turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -1936,7 +1947,7 @@ class ChatService(
                             session.tryUpdate { latest ->
                                 val replyIdx = latest.messageNodes.indexOfFirst { it.id == replyNodeId }
                                 val prefix = if (replyIdx > 0) latest.messageNodes.take(replyIdx) else latest.messageNodes
-                                val userMsg = prefix.lastOrNull { it.role == MessageRole.USER }
+                                val userMsg = prefix.lastOrNull { it.currentMessage.isRealUserInput }
                                     ?.currentMessage
                                     ?.takeIf { it.serverRowId == null }
                                 if (userMsg != null) latest.withMessageServerRowId(userMsg.id, persistedUserRowId) else null
@@ -1955,6 +1966,12 @@ class ChatService(
                                 )
                             )
                         }
+                    }
+                    // 实时 WS 推送的后台轮次（如 process_complete / async_delegation_complete /
+                    // internal_notification / model_switch）在结束时刷新 REST 尾页，确保服务端落盘的
+                    // display_kind 与 display_metadata 立即以系统提示行投影到对话流中。
+                    if (hermesTarget != null) {
+                        hermesSessionHub.refreshLatestRestTailAfterTurn(conversationId, hermesTarget)
                     }
                     _generationDoneFlow.emit(conversationId)
                 } catch (e: CancellationException) {
@@ -1983,6 +2000,11 @@ class ChatService(
         val hermesTarget = settings.resolveHermesTarget(source)
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)
         if (hermesTarget != null) {
+            val targetNode = source.getMessageNodeByMessageId(messageId)
+            val targetMessage = targetNode?.messages?.firstOrNull { it.id == messageId } ?: targetNode?.currentMessage
+            if (targetMessage != null && !targetMessage.isHermesBranchEligible) {
+                throw IOException(context.getString(R.string.hermes_branch_invalid_target))
+            }
             val fallbackTitle = source.title
                 .takeIf { it.isNotBlank() }
                 ?.let { forkConversationTitle(it, existingTitles) }
@@ -2134,9 +2156,7 @@ private fun Conversation.applyHermesTruncation(
 
                         survivorUserRowIds != null &&
                             msgIdx == node.selectIndex &&
-                            msg.role == MessageRole.USER &&
-                            !msg.isSynthetic &&
-                            !msg.isContextCheckpoint -> {
+                            msg.isRealUserInput -> {
                             val rebound = survivorUserRowIds.getOrNull(userOrdinal++)
                             msg.copy(serverRowId = rebound)
                         }

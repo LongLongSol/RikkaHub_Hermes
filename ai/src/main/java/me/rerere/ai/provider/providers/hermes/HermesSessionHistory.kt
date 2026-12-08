@@ -1,5 +1,6 @@
 package me.rerere.ai.provider.providers.hermes
 
+import android.util.Log
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
@@ -13,6 +14,10 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.HERMES_DISPLAY_KIND_HIDDEN
+import me.rerere.ai.ui.HERMES_DISPLAY_KIND_MODEL_SWITCH
+import me.rerere.ai.ui.HERMES_KNOWN_USER_DISPLAY_KINDS
+import me.rerere.ai.ui.HERMES_SYSTEM_HINT_DISPLAY_KINDS
 import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -20,6 +25,8 @@ import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
+
+private const val TAG = "HermesSessionHistory"
 
 /** Project the gateway's display history into the same parts used by the live stream. */
 internal fun decodeHermesHistory(
@@ -72,7 +79,13 @@ fun decodeHermesHistoryRows(
         return candidate
     }
 
-    fun appendAssistant(parts: List<UIMessagePart>, time: Instant, anchor: String?, rowId: Long?) {
+    fun appendAssistant(
+        parts: List<UIMessagePart>,
+        time: Instant,
+        anchor: String?,
+        rowId: Long?,
+        displayKind: String? = null,
+    ) {
         if (parts.isEmpty()) return
         val date = time.toLocalDateTime(TimeZone.currentSystemDefault())
         val last = messages.lastOrNull()
@@ -106,6 +119,7 @@ fun decodeHermesHistoryRows(
                 parts = merged,
                 finishedAt = date,
                 serverRowId = mergedRowId,
+                displayKind = displayKind ?: last.displayKind,
             )
         } else {
             messages.add(
@@ -116,13 +130,15 @@ fun decodeHermesHistoryRows(
                     createdAt = date,
                     finishedAt = date,
                     serverRowId = rowId,
+                    displayKind = displayKind,
                 ),
             )
         }
     }
 
     for ((rowIndex, row) in rows.withIndex()) {
-        if (row.string("display_kind")?.lowercase() == "hidden") continue
+        val displayKind = row.extractDisplayKind()
+        if (displayKind == HERMES_DISPLAY_KIND_HIDDEN) continue
         val time = (row["timestamp"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() && it > 0 }
             ?.let { Instant.fromEpochMilliseconds((it * 1000).toLong()) } ?: Clock.System.now()
         val rowId = row.extractServerRowId()
@@ -135,7 +151,18 @@ fun decodeHermesHistoryRows(
         val text = displayContent ?: row.string("text") ?: row["content"].historyText()
         when (row.string("role")) {
             "user" -> {
-                val parts = userHistoryParts(row, text, displayContent, localAttachment)
+                val parts = if (displayKind != null && displayKind in HERMES_SYSTEM_HINT_DISPLAY_KINDS) {
+                    systemHintHistoryParts(
+                        displayKind = displayKind,
+                        row = row,
+                        fallbackText = text,
+                    )
+                } else {
+                    if (displayKind != null && displayKind !in HERMES_KNOWN_USER_DISPLAY_KINDS) {
+                        logUnknownDisplayKind(displayKind, rowId, source = "history")
+                    }
+                    userHistoryParts(row, text, displayContent, localAttachment)
+                }
                 if (parts.isNotEmpty()) {
                     lastAssistantRawText = null
                     messages.add(
@@ -145,6 +172,7 @@ fun decodeHermesHistoryRows(
                             parts = parts,
                             createdAt = time.toLocalDateTime(TimeZone.currentSystemDefault()),
                             serverRowId = rowId,
+                            displayKind = displayKind,
                         ),
                     )
                 }
@@ -185,6 +213,7 @@ fun decodeHermesHistoryRows(
                     time,
                     rowAnchor,
                     rowId,
+                    displayKind,
                 )
             }
 
@@ -243,24 +272,43 @@ fun decodeHermesHistoryRows(
         }
     }
     if (running) {
-        val user = inflight?.string("user")
+        val inflightDisplayKind = inflight?.extractDisplayKind()
+        val inflightHidden = inflightDisplayKind == HERMES_DISPLAY_KIND_HIDDEN
+        val user = inflight?.string("user").takeUnless { inflightHidden }
+        val inflightDisplayText = inflight?.extractDisplayMetadata().extractDisplayText()
+            ?: inflight?.string("display_text")?.trim()?.takeIf { it.isNotEmpty() }
         val inflightUserRowId = (inflight?.get("user_row_id") as? JsonPrimitive)?.longOrNull?.takeIf { it > 0L }
         val lastUser = messages.lastOrNull { it.role == MessageRole.USER }
-        if (user != null) {
-            val parts = userHistoryParts(null, user, null, localAttachment)
-            val inflightText = parts.filterIsInstance<UIMessagePart.Text>()
-            if (lastUser == null || (lastUser.parts != parts &&
-                    (inflightText.isEmpty() || lastUser.parts.filterIsInstance<UIMessagePart.Text>() != inflightText))
-            ) {
-                if (parts.isNotEmpty()) {
-                    messages.add(
-                        UIMessage(
-                            role = MessageRole.USER,
-                            parts = parts,
-                            serverRowId = inflightUserRowId,
-                        ),
-                    )
+        if (!inflightHidden && (user != null || inflightDisplayText != null)) {
+            val parts = if (inflightDisplayKind != null && inflightDisplayKind in HERMES_SYSTEM_HINT_DISPLAY_KINDS) {
+                systemHintHistoryParts(
+                    displayKind = inflightDisplayKind,
+                    row = inflight,
+                    fallbackText = user.orEmpty(),
+                )
+            } else {
+                if (inflightDisplayKind != null && inflightDisplayKind !in HERMES_KNOWN_USER_DISPLAY_KINDS) {
+                    logUnknownDisplayKind(inflightDisplayKind, inflightUserRowId, source = "inflight")
                 }
+                userHistoryParts(null, user.orEmpty(), null, localAttachment)
+            }
+            val inflightText = parts.filterIsInstance<UIMessagePart.Text>()
+            val matchesLastUser = lastUser != null && (
+                (inflightUserRowId != null && lastUser.serverRowId == inflightUserRowId) ||
+                    (lastUser.parts == parts && lastUser.displayKind == inflightDisplayKind) ||
+                    (inflightText.isNotEmpty() &&
+                        lastUser.parts.filterIsInstance<UIMessagePart.Text>() == inflightText &&
+                        lastUser.displayKind == inflightDisplayKind)
+                )
+            if (!matchesLastUser && parts.isNotEmpty()) {
+                messages.add(
+                    UIMessage(
+                        role = MessageRole.USER,
+                        parts = parts,
+                        serverRowId = inflightUserRowId,
+                        displayKind = inflightDisplayKind,
+                    ),
+                )
             }
         }
         val partial = inflight?.string("assistant") ?: partialText
@@ -300,6 +348,42 @@ private fun JsonObject.extractServerRowId(): Long? =
         ?: (get("_row_id") as? JsonPrimitive)?.longOrNull
         ?: (get("id") as? JsonPrimitive)?.longOrNull)
         ?.takeIf { it > 0L }
+
+private fun JsonObject.extractDisplayKind(): String? =
+    string("display_kind")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+private fun JsonObject.extractDisplayMetadata(): JsonObject? =
+    get("display_metadata").historyValue() as? JsonObject
+
+private fun JsonObject?.extractDisplayText(): String? =
+    this?.string("display_text")?.trim()?.takeIf { it.isNotEmpty() }
+
+private fun logUnknownDisplayKind(displayKind: String, rowId: Long?, source: String) {
+    runCatching {
+        Log.d(
+            TAG,
+            "Unknown Hermes user display_kind='$displayKind' (source=$source, rowId=$rowId); falling back to normal user message",
+        )
+    }
+}
+
+private fun systemHintHistoryParts(
+    displayKind: String?,
+    row: JsonObject?,
+    fallbackText: String,
+): List<UIMessagePart> {
+    val meta = row?.extractDisplayMetadata()
+    val displayText = meta.extractDisplayText()
+        ?: row?.string("display_text")?.trim()?.takeIf { it.isNotEmpty() }
+    val resolved = displayText
+        ?: fallbackText.trim().takeIf { it.isNotEmpty() }
+        ?: if (displayKind == HERMES_DISPLAY_KIND_MODEL_SWITCH) {
+            meta?.string("model")?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+    return listOfNotNull(resolved?.let { UIMessagePart.Text(it) })
+}
 
 private fun stableHermesUuid(seed: String): Uuid =
     Uuid.parse(UUID.nameUUIDFromBytes(seed.toByteArray(Charsets.UTF_8)).toString())

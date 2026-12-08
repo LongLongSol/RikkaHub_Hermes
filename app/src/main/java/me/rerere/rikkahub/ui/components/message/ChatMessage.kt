@@ -150,6 +150,15 @@ fun ChatMessage(
         )
         return
     }
+    // Hermes 机器/系统通知行（process_complete / async_delegation_complete / internal_notification /
+    // model_switch / failed_turn，仅 role=user）：改画系统提示行，不画用户气泡、头像与操作栏
+    if (message.isHermesSystemHint) {
+        ChatMessageSystemHint(
+            message = message,
+            modifier = modifier,
+        )
+        return
+    }
     val settings = LocalSettings.current.displaySetting
     val chatFontFamily = LocalChatFontFamily.current ?: rememberChatFontFamily(settings)
     val textStyle = LocalTextStyle.current.copy(

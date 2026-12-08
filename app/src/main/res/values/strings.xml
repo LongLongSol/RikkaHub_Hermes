@@ -2180,4 +2180,12 @@
   <string name="hermes_branch_in_progress">Creating branch, please wait…</string>
   <string name="hermes_branch_failed">Failed to create branch.</string>
   <string name="hermes_branch_created">Branch created</string>
+  <string name="hermes_branch_invalid_target">System notification lines cannot be used as a branch point.</string>
+  <string name="hermes_retry_invalid_target">System notification lines cannot be retried.</string>
+  <string name="hermes_system_hint_model_switched">Switched to %1$s</string>
+  <string name="hermes_system_hint_model_switched_generic">Model switched</string>
+  <string name="hermes_system_hint_process_complete">Background process finished</string>
+  <string name="hermes_system_hint_async_delegation_complete">Async subtask finished</string>
+  <string name="hermes_system_hint_internal_notification">System notification</string>
+  <string name="hermes_system_hint_failed_turn">Turn failed</string>
 </resources>

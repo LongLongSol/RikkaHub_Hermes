@@ -2181,4 +2181,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_branch_in_progress">正在创建分支，请稍候…</string>
   <string name="hermes_branch_failed">创建分支失败</string>
   <string name="hermes_branch_created">已创建分支会话</string>
+  <string name="hermes_branch_invalid_target">系统提示行不能作为分支分叉点</string>
+  <string name="hermes_retry_invalid_target">系统提示行不能作为重试锚点</string>
+  <string name="hermes_system_hint_model_switched">已切换到 %1$s</string>
+  <string name="hermes_system_hint_model_switched_generic">已切换模型</string>
+  <string name="hermes_system_hint_process_complete">后台进程已完成</string>
+  <string name="hermes_system_hint_async_delegation_complete">异步子任务已完成</string>
+  <string name="hermes_system_hint_internal_notification">系统通知</string>
+  <string name="hermes_system_hint_failed_turn">轮次执行失败</string>
 </resources>
