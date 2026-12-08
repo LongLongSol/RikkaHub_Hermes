@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.net.Uri
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,7 @@ internal fun RightBrowserSideQuestion(
     entry: HermesSideQuestion,
     tabScope: SideQuestionTabScope,
     route: SideQuestionRoute?,
+    textInputOwner: TextInputOwner = LocalTextInputOwner.current,
 ) {
     val vm: ChatVM = koinViewModel(
         viewModelStoreOwner = tabScope,
@@ -126,8 +128,14 @@ internal fun RightBrowserSideQuestion(
         inputState.clearInput()
     }
 
+    val sideQuestionFocusToken = remember { Any() }
+    val ownsSideQuestion = textInputOwner.owns(TextInputTarget.SideQuestion)
+    val imeBottomInsets = rememberImeBottomInsets()
+
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .consumeWindowInsets(if (ownsSideQuestion) ZeroWindowInsets else imeBottomInsets),
         bottomBar = {
             ChatInput(
                 state = inputState,
@@ -173,6 +181,14 @@ internal fun RightBrowserSideQuestion(
                         )
                     }
                 },
+                imeEnabled = ownsSideQuestion,
+                onInputFocusChanged = { focused ->
+                    textInputOwner.onFocusChanged(
+                        target = TextInputTarget.SideQuestion,
+                        focused = focused,
+                        token = sideQuestionFocusToken,
+                    )
+                },
             )
         },
     ) { innerPadding ->
@@ -217,6 +233,7 @@ internal fun RightBrowserSideQuestion(
             hermesHistoryState = history,
             chatListInitialized = vm.chatListInitialized,
             onLoadOlderMessages = vm::loadOlderHermesMessages,
+            imeEnabled = ownsSideQuestion,
         )
     }
 }
