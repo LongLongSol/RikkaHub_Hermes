@@ -220,13 +220,8 @@ fun ChatMessage(
             )
         var retrying by remember(message.id) { mutableStateOf(false) }
         var sawLoadingDuringRetry by remember(message.id) { mutableStateOf(false) }
-        LaunchedEffect(retrying, loading, lastMessage) {
+        LaunchedEffect(retrying, loading) {
             if (!retrying) {
-                sawLoadingDuringRetry = false
-                return@LaunchedEffect
-            }
-            if (!lastMessage) {
-                retrying = false
                 sawLoadingDuringRetry = false
                 return@LaunchedEffect
             }
@@ -271,9 +266,8 @@ fun ChatMessage(
                 if (hermesTranscript) {
                     HermesTranscriptActionButtons(
                         message = message,
-                        onSelectAndCopy = { showSelectCopySheet = true },
-                        onShare = onShare,
-                        showRetry = isFailedTurn,
+                        onFork = onFork.takeUnless { message.parts.isEmptyUIMessage() },
+                        showRetry = true,
                         retrying = retryInProgress,
                         onRetry = triggerRetry,
                     )
