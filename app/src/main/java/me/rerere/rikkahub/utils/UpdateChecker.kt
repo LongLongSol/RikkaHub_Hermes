@@ -35,34 +35,20 @@ class UpdateChecker(
         initialValue = UiState.Loading,
     )
 
+    // 这是自用分支，版本号自成一套（0.x），上游 3.3.x 的更新提示永远会误报，
+    // 因此停用更新检查：恒返回一个"当前已是最新"的结果，不联网、不弹窗。
     private fun checkUpdate(): Flow<UiState<UpdateInfo>> = flow {
-        emit(UiState.Loading)
         emit(
             UiState.Success(
-                data = try {
-                    val response = client.newCall(
-                        Request.Builder()
-                            .url(API_URL)
-                            .get()
-                            .addHeader(
-                                "User-Agent",
-                                "RikkaHub ${BuildConfig.VERSION_NAME} #${BuildConfig.VERSION_CODE}"
-                            )
-                            .build()
-                    ).await()
-                    if (response.isSuccessful) {
-                        json.decodeFromString<UpdateInfo>(response.body.string())
-                    } else {
-                        throw Exception("Failed to fetch update info")
-                    }
-                } catch (e: Exception) {
-                    throw Exception("Failed to fetch update info", e)
-                }
+                data = UpdateInfo(
+                    version = BuildConfig.VERSION_NAME,
+                    publishedAt = "",
+                    changelog = "",
+                    downloads = emptyList(),
+                )
             )
         )
-    }.catch {
-        emit(UiState.Error(it))
-    }.flowOn(Dispatchers.IO)
+    }
 
     fun downloadUpdate(context: Context, download: UpdateDownload) {
         runCatching {
