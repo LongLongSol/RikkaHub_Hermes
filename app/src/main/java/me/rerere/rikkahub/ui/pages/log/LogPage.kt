@@ -994,12 +994,15 @@ private fun shouldKeepRequestLog(log: LogEntry.RequestLog): Boolean {
     return true
 }
 
-private fun inferRequestLogLevel(log: LogEntry.RequestLog): LogLevel = when {
-    log.error != null -> LogLevel.ERROR
-    log.responseCode == null -> LogLevel.WARN
-    log.responseCode >= 500 -> LogLevel.ERROR
-    log.responseCode >= 400 -> LogLevel.WARN
-    else -> LogLevel.INFO
+private fun inferRequestLogLevel(log: LogEntry.RequestLog): LogLevel {
+    val code = log.responseCode
+    return when {
+        log.error != null -> LogLevel.ERROR
+        code == null -> LogLevel.WARN
+        code >= 500 -> LogLevel.ERROR
+        code >= 400 -> LogLevel.WARN
+        else -> LogLevel.INFO
+    }
 }
 
 private fun inferTextLogLevel(message: String): LogLevel {
