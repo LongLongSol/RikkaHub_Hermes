@@ -12,7 +12,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -24,7 +23,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.AUTO_COMPRESS_THRESHOLD_RANGE
-import me.rerere.rikkahub.data.datastore.BackgroundEffectType
 import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -42,9 +40,6 @@ import org.koin.androidx.compose.koinViewModel
 fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
-    var ttsPlaybackSpeed by remember(settings.defaultTTSPlaybackSpeed) {
-        mutableFloatStateOf(settings.defaultTTSPlaybackSpeed)
-    }
 
     fun updateDisplaySetting(setting: DisplaySetting) {
         displaySetting = setting
@@ -75,51 +70,19 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             item {
-                var createNewConversationOnStart by rememberSharedPreferenceBoolean(
-                    "create_new_conversation_on_start",
-                    true
-                )
-                CardGroup {
+                CardGroup(
+                    title = { Text(stringResource(R.string.setting_display_page_panel_gestures)) },
+                ) {
                     switchItem(
-                        checked = createNewConversationOnStart,
-                        onCheckedChange = { createNewConversationOnStart = it },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_title)) },
+                        checked = settings.enableLeftDrawerSwipe,
+                        onCheckedChange = { enabled -> vm.updateSettings { it.copy(enableLeftDrawerSwipe = enabled) } },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_left_drawer_swipe)) },
                     )
-                }
-            }
-
-            item {
-                CardGroup {
                     switchItem(
-                        checked = settings.enableAutoCompress,
-                        onCheckedChange = {
-                            vm.updateSettings { latest -> latest.copy(enableAutoCompress = it) }
-                        },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_compress_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_compress_title)) },
+                        checked = settings.enableRightBrowserSwipe,
+                        onCheckedChange = { enabled -> vm.updateSettings { it.copy(enableRightBrowserSwipe = enabled) } },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_right_browser_swipe)) },
                     )
-                    if (settings.enableAutoCompress) {
-                        formItem(
-                            headlineContent = { Text(stringResource(R.string.setting_display_page_auto_compress_threshold_title)) },
-                            supportingContent = { Text(stringResource(R.string.setting_display_page_auto_compress_threshold_desc)) },
-                            trailingContent = {
-                                CardGroupValue("${(settings.autoCompressThreshold * 100).roundToInt()}%")
-                            },
-                        ) {
-                            Slider(
-                                value = settings.autoCompressThreshold,
-                                onValueChange = {
-                                    // 按 5% 取整，避免浮点误差存成 0.79999995 之类的值
-                                    val value = (it * 20).roundToInt() / 20f
-                                    vm.updateSettings { latest -> latest.copy(autoCompressThreshold = value) }
-                                },
-                                valueRange = AUTO_COMPRESS_THRESHOLD_RANGE,
-                                steps = 8,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    }
                 }
             }
 
@@ -157,44 +120,28 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                             )
                         }
                     }
-                }
-            }
-
-            item {
-                CardGroup {
                     switchItem(
-                        checked = displaySetting.enableBlurEffect,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableBlurEffect = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_background_effect_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_background_effect_title)) },
+                        checked = displaySetting.enableVolumeKeyScroll,
+                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableVolumeKeyScroll = it)) },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_title)) },
                     )
-                    if (displaySetting.enableBlurEffect) {
+                    if (displaySetting.enableVolumeKeyScroll) {
                         formItem(
-                            headlineContent = { Text(stringResource(R.string.setting_display_page_background_effect_type)) },
+                            headlineContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_ratio)) },
+                            trailingContent = { CardGroupValue("${(displaySetting.volumeKeyScrollRatio * 100).toInt()}%") },
                         ) {
-                            ConnectedChoiceButtons(
-                                options = BackgroundEffectType.entries,
-                                selected = displaySetting.backgroundEffectType,
-                                onSelect = { updateDisplaySetting(displaySetting.copy(backgroundEffectType = it)) },
-                            ) { type, selected ->
-                                ConnectedChoiceLabel(
-                                    text = when (type) {
-                                        BackgroundEffectType.BLUR -> stringResource(R.string.setting_display_page_background_effect_blur)
-                                        BackgroundEffectType.GLASS -> stringResource(R.string.setting_display_page_background_effect_glass)
-                                    },
-                                    selected = selected,
-                                )
-                            }
+                            Slider(
+                                value = displaySetting.volumeKeyScrollRatio,
+                                onValueChange = {
+                                    updateDisplaySetting(displaySetting.copy(volumeKeyScrollRatio = it))
+                                },
+                                valueRange = 0.25f..1.0f,
+                                steps = 2,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
-                    switchItem(
-                        checked = displaySetting.enableMessageGenerationHapticEffect,
-                        onCheckedChange = {
-                            updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
-                        },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_title)) },
-                    )
                 }
             }
 
@@ -231,79 +178,53 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
             }
 
             item {
+                var createNewConversationOnStart by rememberSharedPreferenceBoolean(
+                    "create_new_conversation_on_start",
+                    true
+                )
                 CardGroup {
                     switchItem(
-                        checked = displaySetting.enableVolumeKeyScroll,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableVolumeKeyScroll = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_title)) },
+                        checked = createNewConversationOnStart,
+                        onCheckedChange = { createNewConversationOnStart = it },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_create_new_conversation_on_start_title)) },
                     )
-                    if (displaySetting.enableVolumeKeyScroll) {
+                    switchItem(
+                        checked = settings.enableAutoCompress,
+                        onCheckedChange = {
+                            vm.updateSettings { latest -> latest.copy(enableAutoCompress = it) }
+                        },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_compress_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_compress_title)) },
+                    )
+                    if (settings.enableAutoCompress) {
                         formItem(
-                            headlineContent = { Text(stringResource(R.string.setting_display_page_volume_key_scroll_ratio)) },
-                            trailingContent = { CardGroupValue("${(displaySetting.volumeKeyScrollRatio * 100).toInt()}%") },
+                            headlineContent = { Text(stringResource(R.string.setting_display_page_auto_compress_threshold_title)) },
+                            supportingContent = { Text(stringResource(R.string.setting_display_page_auto_compress_threshold_desc)) },
+                            trailingContent = {
+                                CardGroupValue("${(settings.autoCompressThreshold * 100).roundToInt()}%")
+                            },
                         ) {
                             Slider(
-                                value = displaySetting.volumeKeyScrollRatio,
+                                value = settings.autoCompressThreshold,
                                 onValueChange = {
-                                    updateDisplaySetting(displaySetting.copy(volumeKeyScrollRatio = it))
+                                    // 按 5% 取整，避免浮点误差存成 0.79999995 之类的值
+                                    val value = (it * 20).roundToInt() / 20f
+                                    vm.updateSettings { latest -> latest.copy(autoCompressThreshold = value) }
                                 },
-                                valueRange = 0.25f..1.0f,
-                                steps = 2,
+                                valueRange = AUTO_COMPRESS_THRESHOLD_RANGE,
+                                steps = 8,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
-                }
-            }
-
-            item {
-                CardGroup(
-                    title = { Text(stringResource(R.string.setting_page_tts_settings)) },
-                ) {
-                    formItem(
-                        headlineContent = { Text(stringResource(R.string.setting_tts_page_default_playback_speed)) },
-                        supportingContent = { Text(stringResource(R.string.setting_tts_page_default_playback_speed_description)) },
-                        trailingContent = { CardGroupValue("x${"%.1f".format(ttsPlaybackSpeed)}") },
-                    ) {
-                        Slider(
-                            value = ttsPlaybackSpeed,
-                            onValueChange = {
-                                ttsPlaybackSpeed = (it * 10).roundToInt() / 10f
-                            },
-                            onValueChangeFinished = {
-                                vm.updateSettings {
-                                    it.copy(defaultTTSPlaybackSpeed = ttsPlaybackSpeed)
-                                }
-                            },
-                            valueRange = 0.5f..2.0f,
-                            steps = 14,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
                     switchItem(
-                        checked = displaySetting.ttsOnlyReadQuoted,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(ttsOnlyReadQuoted = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_tts_only_read_quoted_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_tts_only_read_quoted_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.ttsOnlyReadOutsideBrackets,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(ttsOnlyReadOutsideBrackets = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_tts_read_outside_brackets_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_tts_read_outside_brackets_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.autoPlayTTSAfterGeneration,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoPlayTTSAfterGeneration = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_play_tts_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_play_tts_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.voiceModeListenWhileReplying,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(voiceModeListenWhileReplying = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_voice_listen_while_replying_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_voice_listen_while_replying_title)) },
+                        checked = displaySetting.enableMessageGenerationHapticEffect,
+                        onCheckedChange = {
+                            updateDisplaySetting(displaySetting.copy(enableMessageGenerationHapticEffect = it))
+                        },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_enable_message_generation_haptic_effect_title)) },
                     )
                 }
             }

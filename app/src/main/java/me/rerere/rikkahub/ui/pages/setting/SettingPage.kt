@@ -48,8 +48,9 @@ import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.Package
 import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.ServerStack01
-import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Sun01
+import me.rerere.hugeicons.stroke.Touch01
+import me.rerere.hugeicons.stroke.Voice
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.isNotConfigured
@@ -135,7 +136,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingPreferencesGeneral) },
-                        leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
+                        leadingContent = { CardGroupIcon(HugeIcons.Touch01, containerColor = containerColor, contentColor = contentColor) },
                         headlineContent = { Text(stringResource(R.string.setting_page_preferences_general)) },
                         supportingContent = { Text(stringResource(R.string.setting_page_preferences_general_desc)) },
                     )
@@ -185,6 +186,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         headlineContent = { Text(stringResource(R.string.setting_page_tts_service)) },
                     )
                     item(
+                        onClick = { navController.navigate(Screen.SettingVoice) },
+                        leadingContent = { CardGroupIcon(HugeIcons.Voice, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_voice_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_voice)) },
+                    )
+                    item(
                         onClick = { navController.navigate(Screen.SettingMedia) },
                         leadingContent = { CardGroupIcon(HugeIcons.Image02, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_media_desc)) },
@@ -217,14 +224,14 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            item("dataManagement") {
+            item("data") {
                 val storageState by produceState<Pair<Int, Long>?>(Pair(-1, 0L)) {
                     value = runCatching { filesManager.countChatFiles() }.getOrNull()
                 }
                 val containerColor = MaterialTheme.colorScheme.secondaryContainer
                 val contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                 CardGroup(
-                    title = { Text(stringResource(R.string.setting_page_data_management)) },
+                    title = { Text(stringResource(R.string.setting_page_data)) },
                 ) {
                     item(
                         onClick = { navController.navigate(Screen.SettingDataManagement) },
@@ -245,27 +252,11 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         },
                         headlineContent = { Text(stringResource(R.string.setting_page_data_management)) },
                     )
-                }
-            }
-
-            item("dataAnalytics") {
-                val containerColor = MaterialTheme.colorScheme.secondaryContainer
-                val contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                CardGroup(
-                    title = { Text(stringResource(R.string.setting_page_data_analytics)) },
-                ) {
                     item(
                         onClick = { navController.navigate(Screen.Stats) },
                         leadingContent = { CardGroupIcon(HugeIcons.ChartColumn, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text(stringResource(R.string.stats_page_title)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_data_analytics)) },
                     )
-                }
-            }
-
-            item("aboutSettings") {
-                val containerColor = MaterialTheme.colorScheme.primaryContainer
-                val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                CardGroup {
                     item(
                         onClick = { navController.navigate(Screen.SettingAbout) },
                         leadingContent = { CardGroupIcon(HugeIcons.Clapping01, containerColor = containerColor, contentColor = contentColor) },
