@@ -245,6 +245,61 @@ data class HermesModelSwitchOutcome(
     val warning: String? = null,
 )
 
+/**
+ * `prompt.submit` 截断重发参数（对应服务端 `PromptSubmitParams`）。
+ * `confirmTruncate` 必须为 true，且至少指定 `truncateBeforeRowId`（首选）、
+ * `truncateBeforeMessageId`、`truncateBeforeUserOrdinal`（旧协议）三者之一。
+ */
+data class HermesPromptTruncation(
+    val truncateBeforeRowId: Long? = null,
+    val truncateBeforeMessageId: String? = null,
+    val truncateBeforeUserOrdinal: Int? = null,
+    val confirmTruncate: Boolean = true,
+    val confirmEmptyTruncate: Boolean? = null,
+    val confirmDeepTruncate: Boolean? = null,
+    val rebindSurvivorRowIds: List<Long>? = null,
+) {
+    init {
+        require(confirmTruncate) { "截断重发必须设置 confirmTruncate = true" }
+        require(
+            truncateBeforeRowId != null ||
+                !truncateBeforeMessageId.isNullOrBlank() ||
+                truncateBeforeUserOrdinal != null,
+        ) {
+            "截断重发至少需要指定 truncateBeforeRowId、truncateBeforeMessageId 或 truncateBeforeUserOrdinal 之一"
+        }
+    }
+}
+
+/** `prompt.submit` 响应结构（对应服务端 `PromptSubmitResult`）。 */
+data class HermesPromptSubmitResult(
+    val status: String? = null,
+    val voiceStopped: Boolean? = null,
+    val userRowId: Long? = null,
+    val survivorUserRowIds: List<Long?>? = null,
+    val survivorRowIdMap: Map<String, Long?>? = null,
+    val turnIsolation: Boolean? = null,
+    val admissionId: String? = null,
+    val forwarded: Boolean? = null,
+)
+
+/** 带服务端截断回执（用于重绑 `rowId`）的流式轮次。 */
+data class HermesTruncatedTurn(
+    val chunks: Flow<StreamChunk>,
+    val submitResult: HermesPromptSubmitResult,
+)
+
+/** `session.branch` / `session.branch_whole` / `session.branch_stored` / `session.mutate(branch)` 的分支结果。 */
+data class HermesBranchResult(
+    val sessionId: String,
+    val storedSessionId: String,
+    val title: String? = null,
+    val parent: String? = null,
+    val messageCount: Int = 0,
+    val messagesOmitted: Boolean = false,
+    val messages: List<UIMessage> = emptyList(),
+)
+
 class HermesAsk internal constructor(
     val id: JsonPrimitive,
     val method: String,
@@ -980,6 +1035,88 @@ class HermesGateway internal constructor(
             return resumed.string("session_id") ?: throw IOException("Hermes 会话恢复失败")
         }
 
+        /**
+         * 对已落盘会话创建整会话分支（`session.branch_stored`），不经客户端转发历史；
+         * 若服务端启用 `session_authority`，优先尝试 `session.mutate operation=branch`
+         *（可选 `title` / `throughMessageId`），网关未暴露 `session.mutate`（`-32601`）时回退到 `session.branch_stored`。
+         */
+        suspend fun branchStoredSession(
+            context: Context,
+            provider: ProviderSetting.Hermes,
+            client: OkHttpClient,
+            parentSessionId: String,
+            profile: String? = null,
+            title: String? = null,
+            throughMessageId: Long? = null,
+            source: String = "gui",
+            cwd: String? = null,
+            cols: Int? = null,
+            idempotencyKey: String = "rikka-branch-stored-${UUID.randomUUID()}",
+        ): HermesBranchResult {
+            val cleanParent = parentSessionId.trim()
+            require(cleanParent.isNotEmpty()) { "parentSessionId 不能为空" }
+            if (throughMessageId != null) {
+                require(throughMessageId > 0L) { "throughMessageId 必须大于 0" }
+            }
+            val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            val socket = HermesSessionSocket(
+                base = provider.baseUrl.trimEnd('/'),
+                token = provider.apiKey,
+                client = client,
+                tokenResolver = HermesProvider.tokenResolver(context, provider, client),
+            )
+            try {
+                val wire = socket.connect()
+                if (wire.sessionAuthority) {
+                    try {
+                        val snapshot = wire.rpc("session.resume", buildJsonObject {
+                            put("session_id", cleanParent)
+                            put("omit_messages", true)
+                            put("defer_history", true)
+                            cleanProfile?.let { put("profile", it) }
+                        })
+                        val fence = fenceValuesFrom(snapshot)
+                        val payload = buildJsonObject {
+                            cleanTitle?.let { put("title", it) }
+                            throughMessageId?.let { put("through_message_id", it) }
+                        }
+                        val mutated = mutateSessionWithRetry(
+                            wire = wire,
+                            sessionId = cleanParent,
+                            operation = "branch",
+                            payload = payload,
+                            profile = cleanProfile,
+                            expectedRevision = fence?.first ?: 0,
+                            expectedGeneration = fence?.second ?: 0,
+                        )
+                        return parseBranchResult(
+                            result = mutated,
+                            fallbackParent = cleanParent,
+                            fallbackTitle = cleanTitle,
+                        )
+                    } catch (e: HermesRpcException) {
+                        if (e.code != -32601L) throw e
+                    }
+                }
+                val result = wire.rpc("session.branch_stored", buildJsonObject {
+                    put("parent_session_id", cleanParent)
+                    cleanProfile?.let { put("profile", it) }
+                    cols?.let { put("cols", it) }
+                    source.takeIf { it.isNotBlank() }?.let { put("source", it) }
+                    cwd?.takeIf { it.isNotBlank() }?.let { put("cwd", it) }
+                    idempotencyKey.takeIf { it.isNotBlank() }?.let { put("idempotency_key", it) }
+                })
+                return parseBranchResult(
+                    result = result,
+                    fallbackParent = cleanParent,
+                    fallbackTitle = cleanTitle,
+                )
+            } finally {
+                socket.close()
+            }
+        }
+
         suspend fun moveSessionToWorkspace(
             context: Context,
             provider: ProviderSetting.Hermes,
@@ -1050,6 +1187,67 @@ class HermesGateway internal constructor(
                 val generation = e.intField("execution_generation") ?: expectedGeneration
                 wire.rpc("session.mutate", frame(revision, generation))
             }
+        }
+
+        private fun parsePromptSubmitResult(result: JsonObject): HermesPromptSubmitResult {
+            val survivorUserRowIds = (result["survivor_user_row_ids"] as? JsonArray)?.map { element ->
+                (element as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull
+            }
+            val survivorRowIdMap = (result["survivor_row_id_map"] as? JsonObject)?.mapValues { (_, value) ->
+                (value as? JsonPrimitive)?.takeIf { it != JsonNull }?.longOrNull
+            }
+            return HermesPromptSubmitResult(
+                status = result.string("status"),
+                voiceStopped = (result["voice_stopped"] as? JsonPrimitive)?.booleanOrNull,
+                userRowId = (result["user_row_id"] as? JsonPrimitive)?.longOrNull,
+                survivorUserRowIds = survivorUserRowIds,
+                survivorRowIdMap = survivorRowIdMap,
+                turnIsolation = (result["turn_isolation"] as? JsonPrimitive)?.booleanOrNull,
+                admissionId = result.string("admission_id"),
+                forwarded = (result["forwarded"] as? JsonPrimitive)?.booleanOrNull,
+            )
+        }
+
+        private fun parseBranchResult(
+            result: JsonObject,
+            fallbackParent: String? = null,
+            fallbackTitle: String? = null,
+            localAttachment: (String) -> UIMessagePart? = { null },
+        ): HermesBranchResult {
+            val branchedId = result.string("branched_session_id")
+            if (branchedId != null) {
+                return HermesBranchResult(
+                    sessionId = branchedId,
+                    storedSessionId = branchedId,
+                    title = result.string("title") ?: fallbackTitle,
+                    parent = result.string("session_id") ?: fallbackParent,
+                    messageCount = (result["copied_messages"] as? JsonPrimitive)?.intOrNull ?: 0,
+                    messagesOmitted = true,
+                    messages = emptyList(),
+                )
+            }
+            val runtimeId = result.string("session_id")
+                ?: throw IOException("Hermes 分支响应缺少 session_id")
+            val storedId = result.string("stored_session_id") ?: runtimeId
+            val omitted = (result["messages_omitted"] as? JsonPrimitive)?.booleanOrNull == true
+            val messages = if (omitted || result["messages"] !is JsonArray) {
+                emptyList()
+            } else {
+                decodeHermesHistory(
+                    snapshot = result,
+                    sessionKey = storedId,
+                    localAttachment = localAttachment,
+                )
+            }
+            return HermesBranchResult(
+                sessionId = runtimeId,
+                storedSessionId = storedId,
+                title = result.string("title") ?: fallbackTitle,
+                parent = result.string("parent") ?: fallbackParent,
+                messageCount = (result["message_count"] as? JsonPrimitive)?.intOrNull ?: messages.size,
+                messagesOmitted = omitted,
+                messages = messages,
+            )
         }
 
         private fun parseModelOptionsResult(result: JsonObject): HermesModelOptionsResult {
@@ -2626,15 +2824,20 @@ class HermesGateway internal constructor(
                 turn?.submitConnection === this && id == turn?.requestId -> {
                     result?.requestId("execution_generation")?.let { executionGeneration = it }
                     if (error != null) {
-                        val failure = HermesRpcException((error["code"] as? JsonPrimitive)?.longOrNull,
-                            error.string("message") ?: "提交失败")
+                        val failure = HermesRpcException(
+                            (error["code"] as? JsonPrimitive)?.longOrNull,
+                            error.string("message") ?: "提交失败",
+                            error["data"] as? JsonObject,
+                        )
                         turn?.submitAck?.completeExceptionally(failure)
+                        turn?.submitReply?.completeExceptionally(failure)
                         failTurn(failure)
                         if (error.isInvalidSessionError()) {
                             disconnect(failure)
                         }
                     } else {
                         turn?.submitAck?.complete(Unit)
+                        turn?.submitReply?.complete(result ?: buildJsonObject {})
                     }
                 }
             }
@@ -3092,6 +3295,7 @@ class HermesGateway internal constructor(
                 btwWaiters.clear()
             }
             turn?.takeIf { it.submitConnection === this }?.submitAck?.completeExceptionally(cause)
+            turn?.takeIf { it.submitConnection === this }?.submitReply?.completeExceptionally(cause)
             if (ephemeral) failTurn(cause)
             ready.completeExceptionally(cause)
             disconnected.complete(Unit)
@@ -3190,6 +3394,115 @@ class HermesGateway internal constructor(
 
         val explicitAttachments get() = sessionAuthority
 
+        val isSessionAuthority get() = sessionAuthority
+
+        private suspend fun checkedRpc(
+            method: String,
+            params: JsonObject,
+            timeoutMs: Long = connectTimeoutMs,
+        ): JsonObject {
+            val response = withTimeoutOrNull(timeoutMs) { rpc(method, params) }
+                ?: throw SocketTimeoutException("Hermes 请求超时：$method")
+            val error = response["error"] as? JsonObject
+            if (error != null) {
+                throw HermesRpcException(
+                    (error["code"] as? JsonPrimitive)?.longOrNull,
+                    error.string("message") ?: "Hermes 请求失败：$method",
+                    error["data"] as? JsonObject,
+                )
+            }
+            return response["result"] as? JsonObject ?: throw IOException("Hermes 响应缺少 result：$method")
+        }
+
+        suspend fun mutateOnConnection(operation: String, payload: JsonObject): JsonObject {
+            val targetSession = synchronized(stateLock) {
+                storedSessionId?.takeIf { it.isNotBlank() } ?: sessionId?.takeIf { it.isNotBlank() }
+            } ?: throw IOException("会话尚未连接")
+            val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+            val resumeResult = checkedRpc(
+                method = "session.resume",
+                params = buildJsonObject {
+                    put("session_id", targetSession)
+                    put("omit_messages", true)
+                    put("defer_history", true)
+                    cleanProfile?.let { put("profile", it) }
+                },
+            )
+            val fence = fenceValuesFrom(resumeResult)
+            val initialRevision = fence?.first ?: 0
+            val initialGeneration = fence?.second ?: 0
+            fun frame(revision: Int, generation: Int?) = buildJsonObject {
+                put("session_id", targetSession)
+                put("request_id", UUID.randomUUID().toString().replace("-", ""))
+                put("operation", operation)
+                put("expected_revision", revision)
+                generation?.let { put("expected_generation", it) }
+                put("payload", payload)
+                cleanProfile?.let { put("profile", it) }
+            }
+            val result = try {
+                checkedRpc("session.mutate", frame(initialRevision, initialGeneration))
+            } catch (e: HermesRpcException) {
+                val reason = e.reason.orEmpty()
+                if (reason != "revision_conflict" && reason != "stale_generation") throw e
+                val revision = e.intField("revision") ?: throw e
+                val generation = e.intField("execution_generation") ?: initialGeneration
+                checkedRpc("session.mutate", frame(revision, generation))
+            }
+            result.requestId("execution_generation")?.let { gen ->
+                synchronized(stateLock) { executionGeneration = gen }
+            }
+            return result
+        }
+
+        suspend fun branchSession(
+            name: String? = null,
+            count: Int? = null,
+            whole: Boolean = count == null,
+            throughMessageId: Long? = null,
+            idempotencyKey: String = "rikka-branch-${UUID.randomUUID()}",
+        ): HermesBranchResult {
+            val cleanName = name?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanProfile = profile?.trim()?.takeIf { it.isNotEmpty() }
+            val fallbackParent = synchronized(stateLock) { storedSessionId ?: sessionId }
+            if (sessionAuthority) {
+                try {
+                    val mutated = mutateOnConnection(
+                        operation = "branch",
+                        payload = buildJsonObject {
+                            cleanName?.let { put("title", it) }
+                            throughMessageId?.let { put("through_message_id", it) }
+                        },
+                    )
+                    return parseBranchResult(
+                        result = mutated,
+                        fallbackParent = fallbackParent,
+                        fallbackTitle = cleanName,
+                        localAttachment = localAttachment,
+                    )
+                } catch (e: HermesRpcException) {
+                    if (e.code != -32601L) throw e
+                }
+            }
+            val useWhole = whole && count == null
+            val method = if (useWhole) "session.branch_whole" else "session.branch"
+            val result = checkedRpc(
+                method = method,
+                params = sessionParams {
+                    cleanProfile?.let { put("profile", it) }
+                    cleanName?.let { put("name", it) }
+                    if (!useWhole) count?.let { put("count", it) }
+                    idempotencyKey.takeIf { it.isNotBlank() }?.let { put("idempotency_key", it) }
+                },
+            )
+            return parseBranchResult(
+                result = result,
+                fallbackParent = fallbackParent,
+                fallbackTitle = cleanName,
+                localAttachment = localAttachment,
+            )
+        }
+
         fun attachmentQueueRuntime(): String? = sessionId.takeUnless { sessionAuthority }
 
         /** Returns the runtime whose queue still needs to be checked by the next upload. */
@@ -3272,19 +3585,43 @@ class HermesGateway internal constructor(
             check(turn == null && requests.isEmpty()) { "Hermes 会话仍有轮次或审批等待处理" }
         }
 
-        fun submit(text: String, images: List<JsonObject> = emptyList(), ack: CompletableDeferred<Unit>? = null): Flow<StreamChunk> {
+        fun submit(
+            text: String,
+            images: List<JsonObject> = emptyList(),
+            ack: CompletableDeferred<Unit>? = null,
+            truncation: HermesPromptTruncation? = null,
+            reply: CompletableDeferred<JsonObject>? = null,
+        ): Flow<StreamChunk> {
             checkCanSubmit()
             clearExpiredCardsForConversation()
             justFinishedTurn = false
             lastTurnEnded = false
-            val current = Turn(requestId = nextId++, submitConnection = this, promptText = text, submitAck = ack)
+            val current = Turn(
+                requestId = nextId++,
+                submitConnection = this,
+                promptText = text,
+                submitAck = ack,
+                submitReply = reply,
+            )
             turn = current
             try {
                 send(current.requestId!!, "prompt.submit", sessionParams {
                     put("text", text)
-                    if (sessionAuthority) {
+                    if (sessionAuthority && truncation == null) {
                         put("submission_id", UUID.randomUUID().toString())
                         if (images.isNotEmpty()) put("attachments", JsonArray(images))
+                    }
+                    if (truncation != null) {
+                        put("confirm_truncate", truncation.confirmTruncate)
+                        truncation.truncateBeforeRowId?.let { put("truncate_before_row_id", it) }
+                        truncation.truncateBeforeMessageId?.takeIf { it.isNotBlank() }
+                            ?.let { put("truncate_before_message_id", it) }
+                        truncation.truncateBeforeUserOrdinal?.let { put("truncate_before_user_ordinal", it) }
+                        truncation.confirmEmptyTruncate?.let { put("confirm_empty_truncate", it) }
+                        truncation.confirmDeepTruncate?.let { put("confirm_deep_truncate", it) }
+                        truncation.rebindSurvivorRowIds?.let { ids ->
+                            put("rebind_survivor_row_ids", JsonArray(ids.map(::JsonPrimitive)))
+                        }
                     }
                 })
             } catch (e: IOException) {
@@ -3405,6 +3742,7 @@ class HermesGateway internal constructor(
         val submitConnection: Connection?,
         val promptText: String?,
         val submitAck: CompletableDeferred<Unit>? = null,
+        val submitReply: CompletableDeferred<JsonObject>? = null,
     ) {
         val events = Channel<StreamChunk>(Channel.UNLIMITED)
         val finished = CompletableDeferred<Unit>()
@@ -4071,6 +4409,83 @@ class HermesGateway internal constructor(
         }
     }
 
+    /**
+     * 截断指定历史位置并重新提交用户输入（对应服务端 `prompt.submit` 截断参数）。
+     *
+     * - `tui_gateway` 连接：发送 `prompt.submit`（带 `confirm_truncate = true` 与目标定位参数），
+     *   等待服务端回执并解析 [HermesPromptSubmitResult]（含 `userRowId`、`survivorUserRowIds`、`survivorRowIdMap`）。
+     * - `session_authority` 连接：`prompt.submit` 不接受截断字段，先调用 `session.mutate(operation=rewind)`
+     *   按 `truncateBeforeRowId` 回退，再提交 `prompt.submit`；网关未暴露 `session.mutate`（`-32601`）时自动回退到
+     *   `prompt.submit` 截断参数。
+     */
+    suspend fun submitWithTruncation(
+        text: String,
+        truncation: HermesPromptTruncation,
+    ): HermesTruncatedTurn = submissionMutex.withLock {
+        val current = synchronized(stateLock) {
+            (connection ?: throw IOException("网关未连接")).also { it.checkCanSubmit() }
+        }
+        withContext(Dispatchers.IO) { current.checkAttachmentQueue(hasImage = false) }
+        var rewindApplied = false
+        if (current.isSessionAuthority) {
+            val targetRowId = truncation.truncateBeforeRowId
+                ?: throw IOException("session_authority 截断重发需要 truncateBeforeRowId")
+            try {
+                current.mutateOnConnection(
+                    operation = "rewind",
+                    payload = buildJsonObject { put("target_message_id", targetRowId) },
+                )
+                rewindApplied = true
+            } catch (e: HermesRpcException) {
+                if (e.code != -32601L) throw e
+            }
+        }
+        val submitReply = CompletableDeferred<JsonObject>()
+        val chunks = synchronized(stateLock) {
+            if (connection !== current) throw IOException("发送期间 Hermes 连接已断开")
+            current.submit(
+                text = text,
+                truncation = if (rewindApplied) null else truncation,
+                reply = submitReply,
+            )
+        }
+        val replyObj = withTimeoutOrNull(connectTimeoutMs) { submitReply.await() } ?: run {
+            val timeout = SocketTimeoutException("截断重发超时，未收到服务端确认")
+            failTurn(timeout)
+            throw timeout
+        }
+        HermesTruncatedTurn(
+            chunks = chunks,
+            submitResult = parsePromptSubmitResult(replyObj),
+        )
+    }
+
+    /**
+     * 从当前活跃会话创建分支：
+     * - `whole = true` 且未指定 [count] 时调用 `session.branch_whole`（不回传消息体）；
+     * - 否则调用 `session.branch`（可通过 [count] 仅保留前 N 条可见历史）；
+     * - `session_authority` 连接优先走 `session.mutate operation=branch`（支持 [throughMessageId]），
+     *   未暴露 `session.mutate`（`-32601`）时自动回退。
+     */
+    suspend fun branchSession(
+        name: String? = null,
+        count: Int? = null,
+        whole: Boolean = count == null,
+        throughMessageId: Long? = null,
+        idempotencyKey: String = "rikka-branch-${UUID.randomUUID()}",
+    ): HermesBranchResult {
+        if (count != null) require(count > 0) { "分支消息数 count 必须大于 0" }
+        if (throughMessageId != null) require(throughMessageId > 0L) { "分支截断点 throughMessageId 必须大于 0" }
+        val current = connectIfNeeded() ?: throw IOException("Hermes 连接已关闭")
+        return current.branchSession(
+            name = name,
+            count = count,
+            whole = whole,
+            throughMessageId = throughMessageId,
+            idempotencyKey = idempotencyKey,
+        )
+    }
+
     suspend fun submitAttachments(
         text: String,
         attachments: List<HermesAttachment>,
@@ -4320,6 +4735,7 @@ class HermesGateway internal constructor(
         val active = turn
         connection?.clearRequests("本轮已结束")
         active?.submitAck?.complete(Unit)
+        active?.submitReply?.complete(buildJsonObject {})
         active?.finish(text)
         active?.finished?.complete(Unit)
         turn = null
@@ -4329,6 +4745,7 @@ class HermesGateway internal constructor(
         synchronized(stateLock) {
             val active = turn ?: return
             active.submitAck?.completeExceptionally(cause)
+            active.submitReply?.completeExceptionally(cause)
             active.events.close(cause)
             active.finished.complete(Unit)
             turn = null

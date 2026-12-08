@@ -222,34 +222,31 @@ fun ColumnScope.ChatMessageActionButtons(
     )
 }
 
-/** Hermes 服务器会话消息的轻量操作行：正常态做本地复制/选段/分享/朗读；失败态将选择复制替换为重试按钮。 */
+/** Hermes 服务器会话消息的操作行：从左到右依次为分支、重试、复制，助手消息末尾保留朗读开关。 */
 @Composable
 fun ColumnScope.HermesTranscriptActionButtons(
     message: UIMessage,
-    onSelectAndCopy: () -> Unit,
-    onShare: () -> Unit,
-    showRetry: Boolean = false,
+    onFork: (() -> Unit)? = null,
+    showRetry: Boolean = true,
     retrying: Boolean = false,
     onRetry: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val settings = LocalSettings.current
     val hasText = remember(message.parts) { message.toText().isNotBlank() }
+    val forkAction = onFork?.takeIf { hasText || message.parts.isNotEmpty() }
     val retryAction = onRetry?.takeIf { showRetry }
-    if (!hasText && retryAction == null) return
+    if (forkAction == null && retryAction == null && !hasText) return
 
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        if (hasText) {
+        if (forkAction != null) {
             ChatMessageActionButton(
-                icon = HugeIcons.Copy01,
-                contentDescription = stringResource(R.string.copy),
-                onClick = {
-                    context.copyMessageToClipboard(message)
-                    Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
-                },
+                icon = HugeIcons.GitFork,
+                contentDescription = stringResource(R.string.create_fork),
+                onClick = forkAction,
             )
         }
         if (retryAction != null) {
@@ -258,18 +255,15 @@ fun ColumnScope.HermesTranscriptActionButtons(
                 contentDescription = stringResource(R.string.chat_message_retry),
                 onClick = retryAction,
             )
-        } else if (hasText) {
-            ChatMessageActionButton(
-                icon = HugeIcons.TextSelection,
-                contentDescription = stringResource(R.string.select_and_copy),
-                onClick = onSelectAndCopy,
-            )
         }
         if (hasText) {
             ChatMessageActionButton(
-                icon = HugeIcons.Share04,
-                contentDescription = stringResource(R.string.share),
-                onClick = onShare,
+                icon = HugeIcons.Copy01,
+                contentDescription = stringResource(R.string.copy),
+                onClick = {
+                    context.copyMessageToClipboard(message)
+                    Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
+                },
             )
         }
         if (hasText && message.role == MessageRole.ASSISTANT) {
