@@ -37,12 +37,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
@@ -67,6 +69,11 @@ internal val DrawerTrailingButtonSize = ChatTopBarButtonSize
 internal val DrawerTrailingIconSize = ChatTopBarIconSize
 // MessageAdd01 是满框聊天气泡，视觉面积比同列的加号/三点/搜索更大，字形略收小以对齐视觉大小
 private val DrawerNewChatIconSize = 20.dp
+// 分类标题行统一高度（置顶 / 项目 / 全部对话一致），避免 48dp 按钮撑高行高留下大块顶空
+private val DrawerCategoryTitleMinHeight = 40.dp
+// 文字与右侧按钮共用底部留白；配合 16sp 行高使 48dp 按钮落在 [0, 48dp]，吃满下方 8dp 行间距且不侵入下一行
+private val DrawerCategoryTitleBottomPadding = 8.dp
+private val DrawerCategoryTitleFallbackBandHeight = 16.dp
 internal val DrawerTrailingEndPadding = 8.dp
 internal val DrawerContainerOuterPadding = 4.dp
 internal val DrawerContainerInnerPadding = DrawerTrailingEndPadding - DrawerContainerOuterPadding
@@ -138,22 +145,46 @@ internal fun DrawerCategoryTitle(
     @StringRes label: Int,
     action: (@Composable () -> Unit)? = null,
 ) {
+    val titleStyle = MaterialTheme.typography.labelSmall
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = DrawerTrailingButtonSize)
+            .heightIn(min = DrawerCategoryTitleMinHeight)
             .padding(start = 16.dp, end = DrawerTrailingEndPadding),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Bottom,
     ) {
         Text(
             text = stringResource(label),
-            style = MaterialTheme.typography.labelSmall,
+            style = titleStyle,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier
                 .weight(1f)
-                .align(Alignment.Bottom),
+                .padding(bottom = DrawerCategoryTitleBottomPadding),
         )
-        action?.invoke()
+        if (action != null) {
+            Box(
+                modifier = Modifier
+                    .padding(bottom = DrawerCategoryTitleBottomPadding)
+                    .layout { measurable, constraints ->
+                        // 按钮仍按 48dp 完整测量保住触控区，仅向标题行上报与文字行高一致的占位高度，
+                        // 使图标视觉中心与贴底文字对齐，且不把有按钮的标题行撑高到 48dp 以上。
+                        val placeable = measurable.measure(
+                            constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity),
+                        )
+                        val bandHeight = if (titleStyle.lineHeight.isSp) {
+                            titleStyle.lineHeight.roundToPx()
+                        } else {
+                            DrawerCategoryTitleFallbackBandHeight.roundToPx()
+                        }
+                        layout(placeable.width, bandHeight) {
+                            placeable.placeRelative(0, (bandHeight - placeable.height) / 2)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                action()
+            }
+        }
     }
 }
 
