@@ -2120,6 +2120,10 @@ private fun TopBar(
                     .height(ChatTopBarButtonSize),
                 contentAlignment = Alignment.CenterStart,
             ) {
+                Row(
+                    modifier = Modifier.fillMaxHeight(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                 AnimatedVisibility(
                     visible = !centerSearchActive,
                     enter = fadeIn(
@@ -2169,6 +2173,7 @@ private fun TopBar(
                             )
                         }
                     }
+                }
                 }
             }
 
