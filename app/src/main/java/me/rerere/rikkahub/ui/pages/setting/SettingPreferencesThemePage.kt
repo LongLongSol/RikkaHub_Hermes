@@ -13,19 +13,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
+import me.rerere.hugeicons.stroke.Moon02
+import me.rerere.hugeicons.stroke.SmartPhone01
+import me.rerere.hugeicons.stroke.Sun01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.rememberAmoledDarkMode
+import me.rerere.rikkahub.ui.hooks.rememberColorMode
+import me.rerere.rikkahub.ui.theme.ColorMode
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -33,6 +41,7 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    var colorMode by rememberColorMode()
     var amoledDarkMode by rememberAmoledDarkMode()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val navController = LocalNavController.current
@@ -60,6 +69,32 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
         ) {
             item {
                 CardGroup {
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.setting_page_color_mode)) },
+                    ) {
+                        ConnectedChoiceButtons(
+                            options = ColorMode.entries,
+                            selected = colorMode,
+                            onSelect = {
+                                colorMode = it
+                                navController.navigate(Screen.SettingPreferencesTheme) {
+                                    popUpTo(Screen.SettingPreferencesTheme) {
+                                        inclusive = true
+                                    }
+                                }
+                            },
+                        ) { mode, selected ->
+                            ConnectedChoiceLabel(
+                                text = when (mode) {
+                                    ColorMode.SYSTEM -> stringResource(R.string.setting_page_color_mode_system)
+                                    ColorMode.LIGHT -> stringResource(R.string.setting_page_color_mode_light)
+                                    ColorMode.DARK -> stringResource(R.string.setting_page_color_mode_dark)
+                                },
+                                selected = selected,
+                                icon = mode.icon(),
+                            )
+                        }
+                    }
                     switchItem(
                         checked = settings.dynamicColor,
                         onCheckedChange = { vm.updateSettings { latest -> latest.copy(dynamicColor = it) } },
@@ -82,4 +117,10 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
             }
         }
     }
+}
+
+private fun ColorMode.icon(): ImageVector = when (this) {
+    ColorMode.SYSTEM -> HugeIcons.SmartPhone01
+    ColorMode.LIGHT -> HugeIcons.Sun01
+    ColorMode.DARK -> HugeIcons.Moon02
 }

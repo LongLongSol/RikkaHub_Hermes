@@ -762,8 +762,11 @@
   <string name="setting_page_config">配置</string>
   <string name="setting_page_config_api_desc">你還沒有配置API和模型，請先配置</string>
   <string name="setting_page_config_api_title">請配置API和模型</string>
+  <string name="setting_page_data_analytics">資料分析</string>
   <string name="setting_page_data_backup">資料備份</string>
   <string name="setting_page_data_backup_desc">備份和恢復應用資料</string>
+  <string name="setting_page_data_management">資料管理</string>
+  <string name="setting_page_data_management_desc">備份與儲存</string>
   <string name="setting_page_data_settings">資料設定</string>
   <string name="setting_page_default_model">預設模型與提示</string>
   <string name="setting_page_default_model_desc">設定各個功能的預設模型</string>
@@ -802,10 +805,6 @@
   <string name="setting_page_share">分享</string>
   <string name="setting_page_share_desc">分享本APP給朋友</string>
   <string name="setting_page_share_text">RikkaHub - 開源安卓AI助手\n\n官網: https://rikka-ai.com/</string>
-  <string name="setting_page_sponsor_alert_confirm">捐款</string>
-  <string name="setting_page_sponsor_alert_desc">您已啟動應用程式超過 100 次！如果您喜歡使用它，請考慮支持開發者。</string>
-  <string name="setting_page_sponsor_alert_dismiss">稍後再說</string>
-  <string name="setting_page_sponsor_alert_title">支援開發者</string>
   <string name="setting_page_theme_setting">主題</string>
   <string name="setting_page_theme_setting_desc">自訂應用配色方案</string>
   <string name="setting_theme_page_preset_themes">預設主題</string>
@@ -1075,7 +1074,7 @@
   <string name="setting_page_preferences">偏好設定</string>
   <string name="setting_page_preferences_desc">主題、通知、介面與一般設定</string>
   <string name="setting_page_preferences_theme">主題</string>
-  <string name="setting_page_preferences_theme_desc">動態色彩、主題、AMOLED 深色模式</string>
+  <string name="setting_page_preferences_theme_desc">顏色模式、動態色彩、主題、AMOLED 深色模式</string>
   <string name="setting_page_preferences_notification">通知</string>
   <string name="setting_page_preferences_notification_desc">更新提醒、訊息產生通知、背景懸浮視窗</string>
   <string name="setting_page_preferences_general">一般</string>
