@@ -83,7 +83,6 @@ import me.rerere.hugeicons.stroke.AlertCircle
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Connect
-import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.UserCircle
 import me.rerere.rikkahub.data.hermes.auth.HermesLoopbackListener
 import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
@@ -99,9 +98,6 @@ internal enum class CredentialButtonMode {
     /** 已打开浏览器，正等待 loopback 回调：支持主动取消 */
     AUTHORIZING,
 
-    /** 凭据已验证：文案变为「登录凭据已验证」并带 ✓ */
-    VERIFIED,
-
     /** 握手中：承接登录阶段文字与自左向右扫描脉冲光带，保持与常态相同高度与位置 */
     HANDSHAKING,
 }
@@ -109,18 +105,15 @@ internal enum class CredentialButtonMode {
 /**
  * 推导「登录凭据」行的展示模式：
  * - 授权等待期优先展示 [CredentialButtonMode.AUTHORIZING]；
- * - 点击登录后脉冲波进行期（[LoginWavePhase.PULSING]）切入 [CredentialButtonMode.HANDSHAKING]；
- * - 满足三波门控且网络就绪后（[LoginWavePhase.CONVERGING] / [LoginWavePhase.EXITING]）回显 [CredentialButtonMode.VERIFIED]。
+ * - 点击登录后脉冲波进行期及整屏右移退场期（非 [LoginWavePhase.IDLE]）保持 [CredentialButtonMode.HANDSHAKING]。
  */
 internal fun resolveCredentialButtonMode(
     isAuthorizing: Boolean,
     wavePhase: LoginWavePhase,
-    hasVerifiedToken: Boolean,
     hasValidUrl: Boolean,
 ): CredentialButtonMode = when {
     isAuthorizing -> CredentialButtonMode.AUTHORIZING
-    wavePhase == LoginWavePhase.PULSING -> CredentialButtonMode.HANDSHAKING
-    hasVerifiedToken -> CredentialButtonMode.VERIFIED
+    wavePhase != LoginWavePhase.IDLE -> CredentialButtonMode.HANDSHAKING
     hasValidUrl -> CredentialButtonMode.READY
     else -> CredentialButtonMode.LOCKED
 }
@@ -482,7 +475,7 @@ private fun HandshakeStatusPanel(
  * - 左侧固定保留圆形头像图标 [HugeIcons.UserCircle]；
  * - 授权等待期的回环诊断信息收拢至顶部标签栏右侧，不额外撑开下方高度；
  * - 握手期间（[CredentialButtonMode.HANDSHAKING]）以极轻底色承载自左向右循环扫过的脉冲光带与阶段短词，
- *   播满三波并成功后短暂回显「登录凭据已验证 ✓」再触发整屏右移退场。
+ *   播满三波并成功后保持脉冲行形态直至整屏右移退场。
  */
 @Composable
 internal fun ArchitecturalCredentialButton(
@@ -499,15 +492,12 @@ internal fun ArchitecturalCredentialButton(
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
-    val isPostHandshakeVerified = mode == CredentialButtonMode.VERIFIED &&
-        (handshakeWaveState.isConverging || handshakeWaveState.isExitingOrCompleted)
 
     val containerColor by animateColorAsState(
         targetValue = when (mode) {
             CredentialButtonMode.LOCKED -> colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
             CredentialButtonMode.READY -> colorScheme.surfaceContainerLow
             CredentialButtonMode.AUTHORIZING -> colorScheme.surfaceContainer
-            CredentialButtonMode.VERIFIED -> colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
             CredentialButtonMode.HANDSHAKING -> colorScheme.surfaceContainerLow
         },
         animationSpec = tween(220),
@@ -518,11 +508,6 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.outlineVariant.copy(alpha = 0.45f)
             CredentialButtonMode.READY -> colorScheme.outlineVariant
             CredentialButtonMode.AUTHORIZING -> colorScheme.primary.copy(alpha = 0.52f)
-            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
-                colorScheme.primary.copy(alpha = 0.42f)
-            } else {
-                colorScheme.outlineVariant.copy(alpha = 0.45f)
-            }
             CredentialButtonMode.HANDSHAKING -> colorScheme.primary.copy(alpha = 0.36f)
         },
         animationSpec = tween(220),
@@ -533,11 +518,6 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.onSurfaceVariant.copy(alpha = 0.52f)
             CredentialButtonMode.READY -> colorScheme.onSurface
             CredentialButtonMode.AUTHORIZING -> colorScheme.onSurface
-            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
-                colorScheme.onSurface
-            } else {
-                colorScheme.onSurfaceVariant.copy(alpha = 0.68f)
-            }
             CredentialButtonMode.HANDSHAKING -> colorScheme.onSurface
         },
         animationSpec = tween(220),
@@ -548,11 +528,6 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
             CredentialButtonMode.READY -> colorScheme.onSurfaceVariant
             CredentialButtonMode.AUTHORIZING -> colorScheme.primary
-            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
-                colorScheme.primary
-            } else {
-                colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
-            }
             CredentialButtonMode.HANDSHAKING -> colorScheme.primary
         },
         animationSpec = tween(220),
@@ -562,7 +537,6 @@ internal fun ArchitecturalCredentialButton(
     val primaryText = when (mode) {
         CredentialButtonMode.LOCKED, CredentialButtonMode.READY -> OnboardingStrings.CREDENTIAL_FETCH
         CredentialButtonMode.AUTHORIZING -> OnboardingStrings.CREDENTIAL_WAITING
-        CredentialButtonMode.VERIFIED -> OnboardingStrings.CREDENTIAL_VERIFIED
         CredentialButtonMode.HANDSHAKING -> OnboardingStrings.handshakeStageLabel(
             handshakeWaveState.stage ?: HermesOnboardingProgress.HANDSHAKING,
         )
@@ -689,8 +663,7 @@ internal fun ArchitecturalCredentialButton(
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontWeight = if (
                                     mode == CredentialButtonMode.READY ||
-                                    mode == CredentialButtonMode.HANDSHAKING ||
-                                    isPostHandshakeVerified
+                                    mode == CredentialButtonMode.HANDSHAKING
                                 ) {
                                     FontWeight.Medium
                                 } else {
@@ -726,18 +699,6 @@ internal fun ArchitecturalCredentialButton(
                                     .clip(RoundedCornerShape(6.dp))
                                     .clickable(role = Role.Button, onClick = onCancelAuthorize)
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
-                        }
-                        CredentialButtonMode.VERIFIED -> {
-                            Icon(
-                                imageVector = HugeIcons.Tick01,
-                                contentDescription = null,
-                                tint = if (isPostHandshakeVerified) {
-                                    colorScheme.primary
-                                } else {
-                                    colorScheme.onSurfaceVariant.copy(alpha = 0.68f)
-                                },
-                                modifier = Modifier.size(18.dp),
                             )
                         }
                         CredentialButtonMode.LOCKED,

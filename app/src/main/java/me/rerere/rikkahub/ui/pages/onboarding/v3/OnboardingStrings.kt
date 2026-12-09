@@ -20,7 +20,6 @@ internal object OnboardingStrings {
     const val CREDENTIAL_FETCH = "点击获取登录凭据"
     const val CREDENTIAL_WAITING = "等待登录授权…"
     const val CREDENTIAL_CANCEL = "取消"
-    const val CREDENTIAL_VERIFIED = "登录凭据已验证"
     const val CREDENTIAL_OPEN_IN_BROWSER = "用系统浏览器打开"
 
     const val WEBVIEW_AUTH_TITLE = "网关登录"

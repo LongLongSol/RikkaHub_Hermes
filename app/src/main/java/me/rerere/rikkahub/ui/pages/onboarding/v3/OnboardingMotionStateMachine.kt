@@ -43,9 +43,6 @@ internal object OnboardingMotionSpec {
     /** 握手光带自左向右推进缓动 */
     val WaveSweepEasing = CubicBezierEasing(0.28f, 0.08f, 0.24f, 1f)
 
-    /** 满足三波门控且握手成功后，凭据行短暂显示「登录凭据已验证 ✓」的停留时长（ms） */
-    const val CONVERGE_DURATION_MS = 360
-
     /** 引导页整屏右移退场时长（ms）、曲线与下层主界面景深初始缩放 */
     const val EXIT_TRANSITION_DURATION_MS = 380
     const val EXIT_MAIN_INITIAL_SCALE = 0.98f
@@ -91,7 +88,6 @@ internal fun shouldEnterMain(
 internal enum class LoginWavePhase {
     IDLE,
     PULSING,
-    CONVERGING,
     EXITING,
     COMPLETED,
 }
@@ -117,16 +113,13 @@ internal data class LoginWaveState(
     val isPulsing: Boolean
         get() = phase == LoginWavePhase.PULSING
 
-    val isConverging: Boolean
-        get() = phase == LoginWavePhase.CONVERGING
-
     val isExitingOrCompleted: Boolean
         get() = phase == LoginWavePhase.EXITING || phase == LoginWavePhase.COMPLETED
 }
 
 /**
  * 登录连接脉冲波状态机：
- * 将"至少三波 + 等当前波播完 → 短暂显示凭据已验证 → 380ms 整屏右移退场"的节拍从 UI 解耦，
+ * 将"至少三波 + 等当前波播完 → 380ms 整屏右移退场"的节拍从 UI 解耦，
  * 所有状态迁移均可在 JVM 单测中无 Android 依赖直接验证。
  */
 internal class LoginWaveStateMachine(
@@ -173,13 +166,13 @@ internal class LoginWaveStateMachine(
         }
     }
 
-    /** 动画侧当前这一波播完（900ms 向右扫过完成）。若满足门控则进入短暂已验证停留态。 */
+    /** 动画侧当前这一波播完（900ms 向右扫过完成）。若满足门控则直接进入引导页整屏右移退场态。 */
     fun onWaveCompleted() {
         _state.update { prev ->
             if (prev.phase != LoginWavePhase.PULSING) return@update prev
             val nextCompleted = prev.wavesCompleted + 1
             val nextPhase = if (shouldEnterMain(prev.connectionReady, nextCompleted, minWaves)) {
-                LoginWavePhase.CONVERGING
+                LoginWavePhase.EXITING
             } else {
                 LoginWavePhase.PULSING
             }
@@ -194,26 +187,18 @@ internal class LoginWaveStateMachine(
     /**
      * 网络链路进入 READY：
      * - 若当前波仍在播或累计完成波数不足 [minWaves]，保持 [LoginWavePhase.PULSING]，绝不截断当前波；
-     * - 若恰好处于波末间隙且累计已满 [minWaves] 波，立即进入 [LoginWavePhase.CONVERGING]。
+     * - 若恰好处于波末间隙且累计已满 [minWaves] 波，立即进入 [LoginWavePhase.EXITING]。
      */
     fun onConnectionReady() {
         _state.update { prev ->
             if (prev.phase != LoginWavePhase.PULSING) return@update prev
-            val canConvergeNow = !prev.waveInProgress &&
+            val canExitNow = !prev.waveInProgress &&
                 shouldEnterMain(connectionReady = true, wavesCompleted = prev.wavesCompleted, minWaves = minWaves)
             prev.copy(
-                phase = if (canConvergeNow) LoginWavePhase.CONVERGING else LoginWavePhase.PULSING,
+                phase = if (canExitNow) LoginWavePhase.EXITING else LoginWavePhase.PULSING,
                 stage = HermesOnboardingProgress.READY,
                 connectionReady = true,
             )
-        }
-    }
-
-    /** 短暂「登录凭据已验证 ✓」停留播完，进入引导页整屏右移退场态。 */
-    fun onConvergenceFinished() {
-        _state.update { prev ->
-            if (prev.phase != LoginWavePhase.CONVERGING) return@update prev
-            prev.copy(phase = LoginWavePhase.EXITING)
         }
     }
 

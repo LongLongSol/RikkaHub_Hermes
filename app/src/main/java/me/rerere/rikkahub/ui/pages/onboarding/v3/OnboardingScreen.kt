@@ -151,15 +151,11 @@ fun OnboardingScreen(
         isUrlTypingSettled = true
     }
 
-    // 三波门控满足后：凭据行短暂显示「登录凭据已验证 ✓」→ 引导页整屏右移退场（380ms）
+    // 三波门控满足后直接进入引导页整屏右移退场（380ms）
     LaunchedEffect(waveState.phase) {
         when (waveState.phase) {
-            LoginWavePhase.CONVERGING -> {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                delay(OnboardingMotionSpec.CONVERGE_DURATION_MS.toLong())
-                waveMachine.onConvergenceFinished()
-            }
             LoginWavePhase.EXITING -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 val beginExit = currentOnBeginExitTransition
                 if (beginExit != null) {
                     beginExit()
@@ -441,12 +437,11 @@ fun OnboardingScreen(
     val credentialButtonMode = resolveCredentialButtonMode(
         isAuthorizing = isAuthorizing,
         wavePhase = waveState.phase,
-        hasVerifiedToken = verifiedToken != null,
         hasValidUrl = validNormalizedUrl != null,
     )
 
     val emblemState = when {
-        waveState.isConverging || waveState.isExitingOrCompleted -> EmblemVisualState.SUCCESS
+        waveState.isExitingOrCompleted -> EmblemVisualState.SUCCESS
         waveState.isPulsing -> EmblemVisualState.CONNECTING
         activeError != null -> EmblemVisualState.ERROR
         isAuthorizing -> EmblemVisualState.AUTHORIZING

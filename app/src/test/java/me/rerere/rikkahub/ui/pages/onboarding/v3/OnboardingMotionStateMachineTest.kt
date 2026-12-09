@@ -26,7 +26,7 @@ class OnboardingMotionStateMachineTest {
     }
 
     @Test
-    fun `fast connection ready during wave 2 waits until wave 3 completes before converging`() {
+    fun `fast connection ready during wave 2 waits until wave 3 completes before exiting`() {
         val machine = LoginWaveStateMachine()
         machine.startConnecting()
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
@@ -38,7 +38,7 @@ class OnboardingMotionStateMachineTest {
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
         assertEquals(1, machine.currentState.wavesCompleted)
 
-        // 第 2 波进行中网络就绪：不得立即切入合拢/主屏
+        // 第 2 波进行中网络就绪：不得立即切入退场/主屏
         machine.onWaveStarted()
         assertEquals(2, machine.currentState.waveIndex)
         machine.onStageChanged(HermesOnboardingProgress.SYNCING_MODELS)
@@ -52,24 +52,22 @@ class OnboardingMotionStateMachineTest {
         assertEquals(2, machine.currentState.wavesCompleted)
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
 
-        // 第 3 波开始与结束：满 3 波且已就绪 → 进入合拢态
+        // 第 3 波开始与结束：满 3 波且已就绪 → 直接进入退场态
         machine.onWaveStarted()
         assertEquals(3, machine.currentState.waveIndex)
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
 
         machine.onWaveCompleted()
         assertEquals(3, machine.currentState.wavesCompleted)
-        assertEquals(LoginWavePhase.CONVERGING, machine.currentState.phase)
-
-        // 合拢结束 → 退场 → 完成
-        machine.onConvergenceFinished()
         assertEquals(LoginWavePhase.EXITING, machine.currentState.phase)
+
+        // 退场结束 → 完成
         machine.onExitTransitionFinished()
         assertEquals(LoginWavePhase.COMPLETED, machine.currentState.phase)
     }
 
     @Test
-    fun `slow connection ready during wave 8 finishes wave 8 before converging`() {
+    fun `slow connection ready during wave 8 finishes wave 8 before exiting`() {
         val machine = LoginWaveStateMachine()
         machine.startConnecting()
 
@@ -92,15 +90,15 @@ class OnboardingMotionStateMachineTest {
         assertTrue(machine.currentState.connectionReady)
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
 
-        // 第 8 波结束瞬间立刻进入合拢态
+        // 第 8 波结束瞬间立刻进入退场态
         machine.onWaveCompleted()
         assertEquals(8, machine.currentState.wavesCompleted)
         assertFalse(machine.currentState.waveInProgress)
-        assertEquals(LoginWavePhase.CONVERGING, machine.currentState.phase)
+        assertEquals(LoginWavePhase.EXITING, machine.currentState.phase)
     }
 
     @Test
-    fun `connection ready simultaneous with wave 3 completion converges immediately without wave 4`() {
+    fun `connection ready simultaneous with wave 3 completion exits immediately without wave 4`() {
         // 情形 A：第 3 波临近结束时就绪，随后第 3 波完成
         val machineA = LoginWaveStateMachine()
         machineA.startConnecting()
@@ -115,9 +113,9 @@ class OnboardingMotionStateMachineTest {
         machineA.onWaveCompleted() // wave 3 done
         assertEquals(3, machineA.currentState.wavesCompleted)
         assertEquals(3, machineA.currentState.waveIndex)
-        assertEquals(LoginWavePhase.CONVERGING, machineA.currentState.phase)
+        assertEquals(LoginWavePhase.EXITING, machineA.currentState.phase)
 
-        // 情形 B：第 3 波刚结束处于波末间隙，同拍到达就绪事件，直接合拢不再启第 4 波
+        // 情形 B：第 3 波刚结束处于波末间隙，同拍到达就绪事件，直接退场不再启第 4 波
         val machineB = LoginWaveStateMachine()
         machineB.startConnecting()
         machineB.onWaveCompleted() // wave 1 done
@@ -131,7 +129,7 @@ class OnboardingMotionStateMachineTest {
         machineB.onConnectionReady()
         assertEquals(3, machineB.currentState.waveIndex)
         assertEquals(3, machineB.currentState.wavesCompleted)
-        assertEquals(LoginWavePhase.CONVERGING, machineB.currentState.phase)
+        assertEquals(LoginWavePhase.EXITING, machineB.currentState.phase)
     }
 
     @Test
@@ -181,7 +179,7 @@ class OnboardingMotionStateMachineTest {
         assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
         machine.onWaveStarted()
         machine.onWaveCompleted() // 3
-        assertEquals(LoginWavePhase.CONVERGING, machine.currentState.phase)
+        assertEquals(LoginWavePhase.EXITING, machine.currentState.phase)
     }
 
     @Test
@@ -288,16 +286,15 @@ class OnboardingMotionStateMachineTest {
     }
 
     @Test
-    fun `credential row enters HANDSHAKING during PULSING and briefly shows VERIFIED before EXITING`() {
+    fun `credential row enters HANDSHAKING during PULSING and stays HANDSHAKING into EXITING`() {
         val machine = LoginWaveStateMachine()
 
-        // 凭据已验证但尚未点击登录 → VERIFIED
+        // 尚未点击登录且地址合法 → READY
         assertEquals(
-            CredentialButtonMode.VERIFIED,
+            CredentialButtonMode.READY,
             resolveCredentialButtonMode(
                 isAuthorizing = false,
                 wavePhase = machine.currentState.phase,
-                hasVerifiedToken = true,
                 hasValidUrl = true,
             ),
         )
@@ -309,7 +306,6 @@ class OnboardingMotionStateMachineTest {
             resolveCredentialButtonMode(
                 isAuthorizing = false,
                 wavePhase = machine.currentState.phase,
-                hasVerifiedToken = true,
                 hasValidUrl = true,
             ),
         )
@@ -325,34 +321,19 @@ class OnboardingMotionStateMachineTest {
             resolveCredentialButtonMode(
                 isAuthorizing = false,
                 wavePhase = machine.currentState.phase,
-                hasVerifiedToken = true,
                 hasValidUrl = true,
             ),
         )
 
-        // 第 3 波播完 → CONVERGING，凭据行短暂回显「登录凭据已验证 ✓」（VERIFIED）
+        // 第 3 波播完 → 直接进入 EXITING（整屏右移退场），凭据行保持 HANDSHAKING 不回显别的文字形态
         machine.onWaveStarted()
         machine.onWaveCompleted()
-        assertEquals(LoginWavePhase.CONVERGING, machine.currentState.phase)
-        assertEquals(
-            CredentialButtonMode.VERIFIED,
-            resolveCredentialButtonMode(
-                isAuthorizing = false,
-                wavePhase = machine.currentState.phase,
-                hasVerifiedToken = true,
-                hasValidUrl = true,
-            ),
-        )
-
-        // 停留结束 → EXITING（整屏右移退场），凭据行保持 VERIFIED
-        machine.onConvergenceFinished()
         assertEquals(LoginWavePhase.EXITING, machine.currentState.phase)
         assertEquals(
-            CredentialButtonMode.VERIFIED,
+            CredentialButtonMode.HANDSHAKING,
             resolveCredentialButtonMode(
                 isAuthorizing = false,
                 wavePhase = machine.currentState.phase,
-                hasVerifiedToken = true,
                 hasValidUrl = true,
             ),
         )
