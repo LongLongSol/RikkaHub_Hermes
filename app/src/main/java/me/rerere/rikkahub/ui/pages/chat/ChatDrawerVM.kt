@@ -580,7 +580,13 @@ class ChatDrawerVM(
     ) {
         val settings = settingsStore.awaitLoaded()
         val assistant = settings.getAssistantById(assistantId) ?: return
-        val target = settings.resolveHermesTarget(assistant) ?: return
+        val target = settings.resolveHermesTarget(assistant)
+        if (target == null) {
+            if (includeProfiles) {
+                hermesSessionHub.syncProfilesAndSessions(assistantId)
+            }
+            return
+        }
         if (!hermesSessionHub.hasCredentials(target.provider)) return
 
         val cacheKey = "$assistantId|${target.provider.id}|${target.profileKey}"
@@ -635,7 +641,7 @@ class ChatDrawerVM(
     }
 
     /**
-     * 左屏下拉刷新对话列表：复用现有 Hermes 同步路径（会话标志、项目树、归档列表、会话列表），
+     * 左屏下拉刷新对话列表：复用现有 Hermes 同步路径（profile 目录、会话标志、项目树、归档列表、会话列表），
      * 强制刷新但不弹全屏加载遮罩；失败时仅记录日志并保留原列表，让指示器静默收起。
      */
     suspend fun refreshConversations() {
@@ -667,7 +673,7 @@ class ChatDrawerVM(
                 runCatching {
                     syncHermesSessionsWithCache(
                         assistantId = assistantId,
-                        includeProfiles = false,
+                        includeProfiles = true,
                         force = true,
                         showOverlayOverride = false,
                     )
