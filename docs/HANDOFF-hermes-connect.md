@@ -174,9 +174,13 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 | 0.12.7 | 握手搬进凭据行、搜索栏合拢 | 67,779,784 | `8d1ea47e75bf52984af482cdcd30f0d5` |
 | 0.12.8 | 脉冲条回到 v3 原版、抽屉候选收紧 | 67,782,260 | `a1c807d2ab735039877af3d3fe0a27e0` |
 | 0.12.9 | 握手卡片整块替换凭据行、候选块宽度收到内容列、左栏下拉刷新 | 67,795,704 | `1650f5b0a5f4df3c3bccb5013c6cd74b` |
+| 0.13.0 | 抽屉底部合成助手切换托盘（候选与当前助手行同容器同色同宽）、引导页删掉「凭据已验证」停留 | 67,793,072 | `728bb2df48ec0a67405a13e113e3abcd` |
 
 0.12.9 的 APK：`https://drive.google.com/file/d/1EkNMyYXM61CqN4-QhZbM0gIpCfkCCUj-`
 0.12.9 的 README：`https://drive.google.com/file/d/1Ps0SE2aVU1zblZLWGwVIXDYppmCFjauh`
+
+0.13.0 的 APK：`https://drive.google.com/file/d/1so9pURhVpUwaz8_kHBdOggiAQjC8YMjr`
+0.13.0 的 README：`https://drive.google.com/file/d/1nUy5hHBBCPZWD5mstk0Xwb55KzjkuI-9`
 
 ---
 
@@ -208,8 +212,9 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 
 ## 9. 未完成 / 未验证
 
-- **0.12.9 尚未真机验收**：真机验收由用户本人做（装包、复现、反馈）。不要自行跑设备测试。
-- **握手卡片与三波门控的融合**只在编译层验证过；脉冲条节奏（1150ms 一轮）与原版 1250ms 无限循环不同，实际观感待确认。
+- **0.13.0 尚未真机验收**：真机验收由用户本人做（装包、复现、反馈）。不要自行跑设备测试。
+- **助手切换托盘的底色与抽屉同色值**（`DrawerDefaults.modalContainerColor`），边界可能偏弱，待真机观感确认。
+- **0.13.0 的单测 1053 通过**，但模拟器截图步骤本轮失败（未取到 RouteActivity 前台绘制帧），没有截图证据。
 - **早期 worktree 待清**（`git worktree list` 实测 7 项）：`wt-k30v1`、`wt-k30v2`、`wt-k37`、`wt-k41` 是已废弃的历史分支；`wt-k38`（`feat/k38-settings-flatten`）已全部合入，可删；**本轮主力是主树** `/home/ants/longstation/F/rikkahub` 本身（`feat/hermes-connect`）。另有一个 `wt-cron`（`ui/hermes-cron`，最新 `10ab477e 抽屉接入 Hermes 定时任务`）**尚未合入**，动手前先确认归属。
 - 桌面端的搜索栏合拢动画在平板上是否与手机完全一致，只有手机侧确认过。
 
