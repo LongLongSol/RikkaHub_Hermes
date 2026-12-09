@@ -95,6 +95,9 @@ class AssistantVM(
                     )
                 }
                 is HermesProfileFetchResult.Success -> {
+                    if (result.profiles.isNotEmpty()) {
+                        hermesSessionHub.syncFetchedProfiles(result.provider, result.profiles)
+                    }
                     _profilesState.value = if (result.profiles.isEmpty()) {
                         HermesProfilesUiState.Empty(provider = result.provider)
                     } else {

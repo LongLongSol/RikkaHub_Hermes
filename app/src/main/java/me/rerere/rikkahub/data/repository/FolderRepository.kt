@@ -79,6 +79,14 @@ class FolderRepository(
         folderDAO.rename(id.toString(), name)
     }
 
+    suspend fun reassignAssistant(sourceAssistantId: Uuid, targetAssistantId: Uuid): Int {
+        if (sourceAssistantId == targetAssistantId) return 0
+        return folderDAO.reassignAssistant(
+            sourceAssistantId = sourceAssistantId.toString(),
+            targetAssistantId = targetAssistantId.toString(),
+        )
+    }
+
     /**
      * 删除文件夹，先把归属该文件夹的会话 folder_id 清空，再删除文件夹本身（不影响会话）。
      */

@@ -115,6 +115,9 @@ interface ConversationDAO {
     @Query("UPDATE conversationentity SET assistant_id = :assistantId, folder_id = '' WHERE id = :id")
     suspend fun updateAssistantId(id: String, assistantId: String)
 
+    @Query("UPDATE conversationentity SET assistant_id = :targetAssistantId WHERE assistant_id = :sourceAssistantId")
+    suspend fun reassignAssistant(sourceAssistantId: String, targetAssistantId: String): Int
+
     @Query("UPDATE conversationentity SET folder_id = :folderId WHERE id = :id")
     suspend fun updateFolderId(id: String, folderId: String)
 

@@ -56,7 +56,7 @@ class HermesNativeMappingTest {
 
         assertEquals(2, merged.assistants.size)
         val boundDefault = merged.assistants.first { it.id == DEFAULT_ASSISTANT_ID }
-        assertEquals("", boundDefault.name)
+        assertEquals("默认", boundDefault.name)
         assertEquals(hermesProvider.id, boundDefault.hermesProviderId)
         assertEquals("default", boundDefault.hermesProfileName)
         assertNull(merged.resolveHermesTarget(boundDefault)?.profileName)
@@ -119,6 +119,65 @@ class HermesNativeMappingTest {
             assistantId = DEFAULT_ASSISTANT_ID,
         ).copy(config = ConversationConfig(chatModelId = openaiModel.id))
         assertNull(merged.resolveHermesTarget(openaiConv))
+    }
+
+    @Test
+    fun `dedupeHermesProfileAssistants keeps assistant with most conversations and preserves local assistants`() {
+        val hermesModel = Model(modelId = "hermes", displayName = "Hermes")
+        val hermesProvider = ProviderSetting.Hermes(
+            name = "Hermes",
+            baseUrl = "https://hermes.ants.ink",
+            models = listOf(hermesModel),
+        )
+        val dedicatedDefaultId = hermesProfileAssistantId(hermesProvider.id, "default")
+        val localAssistantId = Uuid.random()
+        val settings = Settings(
+            assistantId = DEFAULT_ASSISTANT_ID,
+            chatModelId = hermesModel.id,
+            providers = listOf(hermesProvider),
+            assistants = listOf(
+                Assistant(
+                    id = DEFAULT_ASSISTANT_ID,
+                    name = "",
+                    chatModelId = hermesModel.id,
+                    hermesProviderId = hermesProvider.id,
+                    hermesProfileName = "default",
+                ),
+                Assistant(
+                    id = SECONDARY_DEFAULT_ASSISTANT_ID,
+                    name = "",
+                    chatModelId = null,
+                ),
+                Assistant(
+                    id = dedicatedDefaultId,
+                    name = "珑",
+                    chatModelId = hermesModel.id,
+                    hermesProviderId = hermesProvider.id,
+                    hermesProfileName = "default",
+                ),
+                Assistant(
+                    id = localAssistantId,
+                    name = "本地翻译官",
+                    chatModelId = null,
+                ),
+            ),
+        )
+
+        val plan = dedupeHermesProfileAssistants(
+            settings = settings,
+            conversationCounts = mapOf(
+                DEFAULT_ASSISTANT_ID to 1,
+                dedicatedDefaultId to 4,
+            ),
+        )
+
+        assertTrue(plan.hasChanges)
+        assertEquals(2, plan.settings.assistants.size)
+        assertEquals(dedicatedDefaultId, plan.settings.assistantId)
+        assertEquals(dedicatedDefaultId, plan.mergedIdMap[DEFAULT_ASSISTANT_ID])
+        assertEquals(dedicatedDefaultId, plan.mergedIdMap[SECONDARY_DEFAULT_ASSISTANT_ID])
+        assertEquals("珑", plan.settings.assistants.first { it.id == dedicatedDefaultId }.name)
+        assertNotNull(plan.settings.assistants.firstOrNull { it.id == localAssistantId })
     }
 
     @Test

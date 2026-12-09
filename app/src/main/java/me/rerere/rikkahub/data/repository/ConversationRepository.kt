@@ -315,6 +315,14 @@ class ConversationRepository(
         }.toMap()
     }
 
+    suspend fun reassignAssistant(sourceAssistantId: Uuid, targetAssistantId: Uuid): Int {
+        if (sourceAssistantId == targetAssistantId) return 0
+        return conversationDAO.reassignAssistant(
+            sourceAssistantId = sourceAssistantId.toString(),
+            targetAssistantId = targetAssistantId.toString(),
+        )
+    }
+
     suspend fun insertConversation(conversation: Conversation) {
         database.withTransaction {
             conversationDAO.insert(

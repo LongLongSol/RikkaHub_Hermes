@@ -107,7 +107,7 @@ fun assistantDetailRouteKey(
 /**
  * `Screen.AssistantDetail(id)` 路由分发：
  * - 带对应分段前缀时，直接进入该分段的独立导航页面；
- * - 其余纯 UUID（如 `AssistantPicker` 旧入口）进入分段导航目录页，点击后同样跳往对应独立导航页面。
+ * - 其余纯 UUID 进入分段导航目录页，点击后同样跳往对应独立导航页面。
  */
 @Composable
 fun AssistantFlattenedDetailPage(id: String) {

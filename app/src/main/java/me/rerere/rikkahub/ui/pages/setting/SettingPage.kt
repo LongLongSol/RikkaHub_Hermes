@@ -1,9 +1,16 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,19 +18,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,12 +54,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
@@ -85,6 +92,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
 import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
+import me.rerere.rikkahub.data.hermes.resolveAssistantDisplayName
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -103,6 +111,26 @@ import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT = 56.dp
+private const val SETTING_ASSISTANT_CANDIDATE_VISIBLE_ROWS = 3
+private val SETTING_ASSISTANT_CANDIDATE_BOX_HEIGHT =
+    SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT * SETTING_ASSISTANT_CANDIDATE_VISIBLE_ROWS
+private const val ASSISTANT_EXPAND_ANIM_MS = 200
+
+/**
+ * 一次性跳转提示：从抽屉助手行的铅笔图标进入设置页时，自动滚动到「模型与服务（助手）」分区。
+ */
+object SettingPageNavigationHint {
+    private val focusModelServices = AtomicBoolean(false)
+
+    fun requestFocusModelServices() {
+        focusModelServices.set(true)
+    }
+
+    internal fun consumeFocusModelServices(): Boolean = focusModelServices.getAndSet(false)
+}
 
 @Composable
 fun SettingPage(
@@ -110,6 +138,7 @@ fun SettingPage(
     assistantVm: AssistantVM = koinViewModel(),
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val listState = rememberLazyListState()
     val navController = LocalNavController.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val profilesState by assistantVm.profilesState.collectAsStateWithLifecycle()
@@ -120,8 +149,17 @@ fun SettingPage(
     var showRenameAssistantDialog by remember { mutableStateOf(false) }
     var renameAssistantInput by remember { mutableStateOf("") }
 
+    val modelServicesItemIndex =
+        (if (settings.isNotConfigured()) 1 else 0) +
+            (if (localNetworkPermission?.allRequiredPermissionsGranted == false) 1 else 0) +
+            (if (notificationPermission?.allRequiredPermissionsGranted == false) 1 else 0) +
+            1 // item("preferences")
+
     LaunchedEffect(Unit) {
         assistantVm.refreshProfiles()
+        if (SettingPageNavigationHint.consumeFocusModelServices()) {
+            listState.scrollToItem(modelServicesItemIndex)
+        }
     }
 
     val currentAssistant = remember(settings) { settings.getCurrentAssistant() }
@@ -133,9 +171,11 @@ fun SettingPage(
         ready.profiles.firstOrNull { it.profileKey == activeKey }
     }
     val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
-    val currentAssistantDisplayName = currentAssistant.name.ifBlank {
-        activeHermesProfile?.chatbotName?.takeIf { it.isNotBlank() } ?: defaultAssistantName
-    }
+    val currentAssistantDisplayName = resolveAssistantDisplayName(
+        assistant = currentAssistant,
+        fallbackDefaultName = defaultAssistantName,
+        profileBotTitle = activeHermesProfile?.chatbotName,
+    )
     val currentAssistantProfileLabel = activeHermesProfile?.profileName
         ?: currentAssistant.hermesProfileName?.takeIf { it.isNotBlank() }
         ?: HERMES_DEFAULT_PROFILE_KEY
@@ -212,6 +252,7 @@ fun SettingPage(
         containerColor = CustomColors.topBarColors.containerColor
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -279,10 +320,17 @@ fun SettingPage(
                 CardGroup(
                     title = { Text(stringResource(R.string.setting_page_model_and_services)) },
                 ) {
-                    item(
-                        onClick = { toggleAssistantMenu() },
-                        leadingContent = {
-                            Box {
+                    formItem {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { toggleAssistantMenu() }
+                                    .padding(vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
                                 Crossfade(
                                     targetState = currentAssistantDisplayName to currentAssistant.avatar,
                                     animationSpec = tween(durationMillis = 220),
@@ -301,87 +349,112 @@ fun SettingPage(
                                         },
                                     )
                                 }
-                                AssistantSwitcherDropdownMenu(
-                                    expanded = assistantMenuExpanded,
-                                    onDismissRequest = { assistantMenuExpanded = false },
-                                    profilesState = profilesState,
-                                    settings = settings,
-                                    onSelectProfile = { profile ->
-                                        assistantMenuExpanded = false
-                                        assistantVm.selectHermesProfile(profile)
-                                    },
-                                    onRefresh = { assistantVm.refreshProfiles() },
-                                    onOpenNetworkSettings = {
-                                        assistantMenuExpanded = false
-                                        navController.navigate(Screen.SettingPreferencesNetwork)
-                                    },
-                                )
-                            }
-                        },
-                        headlineContent = {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Crossfade(
-                                    targetState = currentAssistantDisplayName,
-                                    animationSpec = tween(durationMillis = 220),
-                                    label = "settingAssistantName",
-                                    modifier = Modifier.weight(1f, fill = false),
-                                ) { name ->
-                                    Text(
-                                        text = name,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                IconButton(
-                                    onClick = {
-                                        renameAssistantInput = currentAssistant.name.ifBlank {
-                                            currentAssistantDisplayName
-                                        }
-                                        showRenameAssistantDialog = true
-                                    },
-                                    modifier = Modifier.size(32.dp),
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = HugeIcons.Edit03,
-                                        contentDescription = stringResource(R.string.setting_page_assistant_rename),
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Crossfade(
+                                            targetState = currentAssistantDisplayName,
+                                            animationSpec = tween(durationMillis = 220),
+                                            label = "settingAssistantName",
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        ) { name ->
+                                            Text(
+                                                text = name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                renameAssistantInput = currentAssistant.name.ifBlank {
+                                                    currentAssistantDisplayName
+                                                }
+                                                showRenameAssistantDialog = true
+                                            },
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = HugeIcons.Edit03,
+                                                contentDescription = stringResource(R.string.setting_page_assistant_rename),
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Crossfade(
+                                        targetState = currentAssistantProfileLabel,
+                                        animationSpec = tween(durationMillis = 220),
+                                        label = "settingAssistantProfile",
+                                    ) { profileLabel ->
+                                        Text(
+                                            text = profileLabel,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+
+                                val arrowRotation by animateFloatAsState(
+                                    targetValue = if (assistantMenuExpanded) 180f else 0f,
+                                    animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
+                                    label = "settingAssistantDropdownArrow",
+                                )
+                                Icon(
+                                    imageVector = HugeIcons.ArrowDown01,
+                                    contentDescription = stringResource(R.string.setting_page_assistant_switch),
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .rotate(arrowRotation),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            AnimatedVisibility(
+                                visible = assistantMenuExpanded,
+                                enter = expandVertically(
+                                    animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
+                                ) + fadeIn(
+                                    animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
+                                ),
+                                exit = shrinkVertically(
+                                    animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
+                                ) + fadeOut(
+                                    animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
+                                ),
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(top = 10.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    AssistantInlineCandidateBox(
+                                        profilesState = profilesState,
+                                        settings = settings,
+                                        onSelectProfile = { profile ->
+                                            assistantMenuExpanded = false
+                                            assistantVm.selectHermesProfile(profile)
+                                        },
+                                        onRefresh = { assistantVm.refreshProfiles() },
+                                        onOpenNetworkSettings = {
+                                            assistantMenuExpanded = false
+                                            navController.navigate(Screen.SettingPreferencesNetwork)
+                                        },
+                                        onDismiss = { assistantMenuExpanded = false },
                                     )
                                 }
                             }
-                        },
-                        supportingContent = {
-                            Crossfade(
-                                targetState = currentAssistantProfileLabel,
-                                animationSpec = tween(durationMillis = 220),
-                                label = "settingAssistantProfile",
-                            ) { profileLabel ->
-                                Text(
-                                    text = profileLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        },
-                        trailingContent = {
-                            val arrowRotation by animateFloatAsState(
-                                targetValue = if (assistantMenuExpanded) 180f else 0f,
-                                animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                                label = "settingAssistantDropdownArrow",
-                            )
-                            Icon(
-                                imageVector = HugeIcons.ArrowDown01,
-                                contentDescription = stringResource(R.string.setting_page_assistant_switch),
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .rotate(arrowRotation),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                    )
+                        }
+                    }
                     AssistantSettingDestination.entries.forEach { destination ->
                         item(
                             onClick = {
@@ -493,97 +566,145 @@ fun SettingPage(
 }
 
 @Composable
-private fun AssistantSwitcherDropdownMenu(
-    expanded: Boolean,
-    onDismissRequest: () -> Unit,
+private fun AssistantInlineCandidateBox(
     profilesState: HermesProfilesUiState,
     settings: Settings,
     onSelectProfile: (HermesChatbotProfile) -> Unit,
     onRefresh: () -> Unit,
     onOpenNetworkSettings: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    DropdownMenu(
-        expanded = expanded,
-        onDismissRequest = onDismissRequest,
-        offset = DpOffset(x = 0.dp, y = 12.dp),
+    val blankClickInteraction = remember { MutableInteractionSource() }
+    Box(
         modifier = Modifier
-            .widthIn(min = 240.dp, max = 320.dp)
-            .heightIn(max = 360.dp),
+            .fillMaxWidth()
+            .height(SETTING_ASSISTANT_CANDIDATE_BOX_HEIGHT)
+            .clickable(
+                interactionSource = blankClickInteraction,
+                indication = null,
+                onClick = onDismiss,
+            ),
     ) {
         when (profilesState) {
             HermesProfilesUiState.Loading -> {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = stringResource(R.string.setting_page_assistant_loading),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    },
-                    leadingIcon = {
-                        LoadingIndicator(modifier = Modifier.size(20.dp))
-                    },
-                    onClick = {},
-                    enabled = false,
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    LoadingIndicator(modifier = Modifier.size(20.dp))
+                    Text(
+                        text = stringResource(R.string.setting_page_assistant_loading),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             HermesProfilesUiState.NotConnected -> {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = stringResource(R.string.setting_page_assistant_not_connected),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    },
-                    leadingIcon = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Icon(
                             imageVector = HugeIcons.Internet,
                             contentDescription = null,
                             modifier = Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    },
-                    onClick = {},
-                    enabled = false,
-                )
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.setting_page_assistant_goto_network)) },
-                    onClick = onOpenNetworkSettings,
-                )
+                        Text(
+                            text = stringResource(R.string.setting_page_assistant_not_connected),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable(onClick = onOpenNetworkSettings),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Internet,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = stringResource(R.string.setting_page_assistant_goto_network),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
             }
 
             is HermesProfilesUiState.Empty -> {
-                DropdownMenuItem(
-                    text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
                             text = stringResource(R.string.setting_page_assistant_empty),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    },
-                    onClick = {},
-                    enabled = false,
-                )
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.setting_page_assistant_refresh)) },
-                    leadingIcon = {
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable(onClick = onRefresh),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Icon(
                             imageVector = HugeIcons.Refresh03,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
                         )
-                    },
-                    onClick = onRefresh,
-                )
+                        Text(
+                            text = stringResource(R.string.setting_page_assistant_refresh),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
             }
 
             is HermesProfilesUiState.Error -> {
-                DropdownMenuItem(
-                    text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Alert01,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.error,
+                        )
                         Text(
                             text = profilesState.message,
                             style = MaterialTheme.typography.bodySmall,
@@ -591,42 +712,51 @@ private fun AssistantSwitcherDropdownMenu(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = HugeIcons.Alert01,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    onClick = {},
-                    enabled = false,
-                )
-                HorizontalDivider()
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_message_retry)) },
-                    leadingIcon = {
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                            .clip(MaterialTheme.shapes.medium)
+                            .clickable(onClick = onRefresh),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Icon(
                             imageVector = HugeIcons.Refresh03,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
                         )
-                    },
-                    onClick = onRefresh,
-                )
-                if (profilesState.isAuthError) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.setting_page_assistant_goto_network)) },
-                        leadingIcon = {
+                        Text(
+                            text = stringResource(R.string.chat_message_retry),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (profilesState.isAuthError) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .clip(MaterialTheme.shapes.medium)
+                                .clickable(onClick = onOpenNetworkSettings),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             Icon(
                                 imageVector = HugeIcons.Internet,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
-                        },
-                        onClick = onOpenNetworkSettings,
-                    )
+                            Text(
+                                text = stringResource(R.string.setting_page_assistant_goto_network),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -634,19 +764,32 @@ private fun AssistantSwitcherDropdownMenu(
                 val activeProfileKey = remember(settings, profilesState.provider.id) {
                     HermesProfileDirectory.activeProfileKey(settings, profilesState.provider)
                 }
-                profilesState.profiles.forEach { profile ->
-                    val selected = activeProfileKey != null && profile.profileKey == activeProfileKey
-                    val mappedAssistant = remember(settings.assistants, profilesState.provider.id, profile.profileKey) {
-                        HermesProfileDirectory.findAssistantForProfile(
-                            settings = settings,
-                            providerId = profilesState.provider.id,
-                            profile = profile,
-                        )
-                    }
-                    val avatar = mappedAssistant?.avatar ?: Avatar.Dummy
-                    val displayName = mappedAssistant?.name?.takeIf { it.isNotBlank() } ?: profile.chatbotName
-                    DropdownMenuItem(
-                        leadingIcon = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    profilesState.profiles.forEach { profile ->
+                        val selected = activeProfileKey != null && profile.profileKey == activeProfileKey
+                        val mappedAssistant = remember(settings.assistants, profilesState.provider.id, profile.profileKey) {
+                            HermesProfileDirectory.findAssistantForProfile(
+                                settings = settings,
+                                providerId = profilesState.provider.id,
+                                profile = profile,
+                            )
+                        }
+                        val avatar = mappedAssistant?.avatar ?: Avatar.Dummy
+                        val displayName = mappedAssistant?.name?.takeIf { it.isNotBlank() } ?: profile.chatbotName
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .clip(MaterialTheme.shapes.medium)
+                                .clickable { onSelectProfile(profile) }
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
                             UIAvatar(
                                 name = displayName,
                                 value = avatar,
@@ -654,9 +797,10 @@ private fun AssistantSwitcherDropdownMenu(
                                 modifier = Modifier.size(32.dp),
                                 onClick = { onSelectProfile(profile) },
                             )
-                        },
-                        text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
                                 Text(
                                     text = displayName,
                                     style = MaterialTheme.typography.titleSmallEmphasized,
@@ -672,9 +816,7 @@ private fun AssistantSwitcherDropdownMenu(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        },
-                        trailingIcon = if (selected) {
-                            {
+                            if (selected) {
                                 Icon(
                                     imageVector = HugeIcons.Tick01,
                                     contentDescription = stringResource(R.string.setting_page_assistant_selected),
@@ -682,11 +824,8 @@ private fun AssistantSwitcherDropdownMenu(
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
-                        } else {
-                            null
-                        },
-                        onClick = { onSelectProfile(profile) },
-                    )
+                        }
+                    }
                 }
             }
         }

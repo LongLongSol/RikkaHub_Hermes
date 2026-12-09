@@ -185,6 +185,7 @@ class HermesSessionHub(
 
     private val sessionsPool = ConcurrentHashMap<Uuid, SessionsPoolEntry>()
     private val poolLock = Any()
+    private val dedupeMutex = Mutex()
     private val profileSyncMutex = Mutex()
     private val sessionSyncMutex = Mutex()
     private val prependedTokenSeq = AtomicLong(1L)
@@ -226,6 +227,14 @@ class HermesSessionHub(
     }
 
     init {
+        // 启动时执行一次存量 Hermes 重复助手收敛（保留有会话绑定的条目并迁移会话引用）。
+        hubScope.launch {
+            runCatching { migrateDuplicateHermesAssistantsIfNeeded() }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Startup Hermes assistant dedupe failed", e)
+                }
+        }
         // 凭据更新（登录 / 登出）后自动清理旧连接池并触发同步。
         hubScope.launch {
             var initialized = false
@@ -401,8 +410,75 @@ class HermesSessionHub(
         }
     }
 
+    /**
+     * 存量 Hermes 重复助手去重迁移（幂等，带诊断日志）：
+     * 以 `(providerId, profileKey)` 为唯一键，保留会话数最多的助手，将其他重复条目的会话与文件夹引用转过去。
+     * 用户自建本地助手不受影响。
+     */
+    suspend fun migrateDuplicateHermesAssistantsIfNeeded(): Int = dedupeMutex.withLock {
+        val currentSettings = settingsStore.awaitLoaded()
+        val counts = runCatching { conversationRepo.countConversationsByAssistant() }
+            .onFailure { Log.w(TAG, "Failed to count conversations before Hermes assistant dedupe", it) }
+            .getOrDefault(emptyMap())
+        val plan = dedupeHermesProfileAssistants(currentSettings, counts)
+        if (!plan.hasChanges) return@withLock 0
+
+        for ((sourceId, targetId) in plan.mergedIdMap) {
+            val movedConversations = runCatching {
+                conversationRepo.reassignAssistant(sourceId, targetId)
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to reassign conversations from $sourceId to $targetId", e)
+            }.getOrDefault(0)
+            val movedFolders = runCatching {
+                folderRepo.reassignAssistant(sourceId, targetId)
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to reassign folders from $sourceId to $targetId", e)
+            }.getOrDefault(0)
+            Log.i(
+                TAG,
+                "Hermes assistant dedupe: merged $sourceId -> $targetId " +
+                    "(sourceConvs=${counts[sourceId] ?: 0}, targetConvs=${counts[targetId] ?: 0}, " +
+                    "reassignedConvs=$movedConversations, reassignedFolders=$movedFolders)",
+            )
+        }
+
+        var finalActiveId: Uuid? = null
+        settingsStore.update { old ->
+            val applied = dedupeHermesProfileAssistants(old, counts).settings
+            finalActiveId = applied.assistantId
+            applied
+        }
+        Log.i(
+            TAG,
+            "Hermes assistant dedupe finished: removed ${plan.mergedIdMap.size} duplicate assistant(s), " +
+                "activeAssistantId=$finalActiveId",
+        )
+        plan.mergedIdMap.size
+    }
+
+    /** 将已拉取的 Hermes profile（含 REST `bot_title`）就地同步到原生助手并确保无重复。 */
+    suspend fun syncFetchedProfiles(
+        provider: ProviderSetting.Hermes,
+        profiles: List<HermesChatbotProfile>,
+    ) {
+        if (profiles.isEmpty()) return
+        profileSyncMutex.withLock {
+            migrateDuplicateHermesAssistantsIfNeeded()
+            val counts = runCatching { conversationRepo.countConversationsByAssistant() }
+                .getOrDefault(emptyMap())
+            val summaries = profiles.map { it.toProfileSummary() }
+            settingsStore.update { old ->
+                val latestProvider = old.providers
+                    .filterIsInstance<ProviderSetting.Hermes>()
+                    .firstOrNull { it.id == provider.id } ?: provider
+                mergeHermesProfileAssistants(old, latestProvider, summaries, counts)
+            }
+        }
+    }
+
     private suspend fun ensureHermesModelAndSyncProfiles(provider: ProviderSetting.Hermes) {
         profileSyncMutex.withLock {
+            migrateDuplicateHermesAssistantsIfNeeded()
             // 若该 Hermes 提供商尚未添加默认模型，自动补齐一个 `Hermes` 模型以供原生助手绑定。
             val effectiveProvider = if (provider.models.isEmpty()) {
                 val defaultModel = Model(modelId = "hermes", displayName = "Hermes")
@@ -423,12 +499,22 @@ class HermesSessionHub(
                 provider
             }
 
-            val profiles = sessionsFor(effectiveProvider).profiles()
+            // 优先通过 REST /api/profiles 读取真实 bot_title（如「珑」），不支持时自动回退到 WS profiles.list。
+            val profiles = runCatching {
+                HermesProfileDirectory.fetchProfilesForProvider(context, effectiveProvider, okHttpClient)
+                    .map { it.toProfileSummary() }
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                Log.d(TAG, "REST profile fetch fallback to WS profiles.list: ${e.message}")
+                sessionsFor(effectiveProvider).profiles()
+            }
+            val counts = runCatching { conversationRepo.countConversationsByAssistant() }
+                .getOrDefault(emptyMap())
             settingsStore.update { old ->
                 val latestProvider = old.providers
                     .filterIsInstance<ProviderSetting.Hermes>()
                     .firstOrNull { it.id == effectiveProvider.id } ?: effectiveProvider
-                mergeHermesProfileAssistants(old, latestProvider, profiles)
+                mergeHermesProfileAssistants(old, latestProvider, profiles, counts)
             }
         }
     }

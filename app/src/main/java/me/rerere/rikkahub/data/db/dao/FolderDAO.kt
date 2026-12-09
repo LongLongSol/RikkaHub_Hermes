@@ -32,6 +32,9 @@ interface FolderDAO {
     @Query("UPDATE conversation_folder SET name = :name WHERE id = :id")
     suspend fun rename(id: String, name: String)
 
+    @Query("UPDATE conversation_folder SET assistant_id = :targetAssistantId WHERE assistant_id = :sourceAssistantId")
+    suspend fun reassignAssistant(sourceAssistantId: String, targetAssistantId: String): Int
+
     @Delete
     suspend fun delete(folder: FolderEntity)
 

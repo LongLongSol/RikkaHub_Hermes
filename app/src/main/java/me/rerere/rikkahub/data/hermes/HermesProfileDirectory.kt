@@ -20,7 +20,6 @@ import me.rerere.ai.provider.providers.hermes.HermesProfileSummary
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
 import me.rerere.ai.provider.providers.hermes.HermesServerException
 import me.rerere.ai.provider.providers.hermes.HermesSessions
-import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -150,18 +149,33 @@ object HermesProfileDirectory {
         }
     }
 
+    suspend fun fetchProfilesForProvider(
+        context: Context,
+        provider: ProviderSetting.Hermes,
+        client: OkHttpClient,
+    ): List<HermesChatbotProfile> {
+        val appContext = context.applicationContext
+        val restProfiles = try {
+            fetchViaRest(appContext, provider, client)
+        } catch (_: RestRouteUnsupportedException) {
+            null
+        }
+        return sortProfiles(restProfiles ?: fetchViaWs(appContext, provider, client))
+    }
+
     /** 计算当前生效助手对应的 Hermes profile key（非该网关或未绑定时返回 null）。 */
     fun activeProfileKey(
         settings: Settings,
         provider: ProviderSetting.Hermes,
     ): String? {
         val current = settings.getCurrentAssistant()
+        val binding = resolveHermesBindingKey(settings, current)
+        if (binding != null && binding.providerId == provider.id) {
+            return binding.profileKey
+        }
         val resolved = settings.resolveHermesTarget(current)
         if (resolved != null && resolved.provider.id == provider.id) {
             return resolved.profileKey
-        }
-        if (current.hermesProviderId == provider.id) {
-            return hermesProfileKey(current.hermesProfileName)
         }
         return null
     }
@@ -175,6 +189,7 @@ object HermesProfileDirectory {
         provider: ProviderSetting.Hermes,
         target: HermesChatbotProfile,
         allProfiles: List<HermesChatbotProfile>,
+        conversationCounts: Map<Uuid, Int> = emptyMap(),
     ): Pair<Settings, Uuid>? {
         val ensuredSettings = ensureHermesModel(settings, provider.id)
         val latestProvider = ensuredSettings.providers
@@ -199,17 +214,14 @@ object HermesProfileDirectory {
                 val summary = profile.toProfileSummary()
                 if (localCustomName != null) summary.copy(displayName = localCustomName) else summary
             },
+            conversationCounts = conversationCounts,
         )
 
-        val targetKey = target.profileKey
-        val matchedAssistant = merged.assistants.firstOrNull { assistant ->
-            assistant.hermesProviderId == latestProvider.id &&
-                hermesProfileKey(assistant.hermesProfileName) == targetKey &&
-                (targetKey != HERMES_DEFAULT_PROFILE_KEY || assistant.id == DEFAULT_ASSISTANT_ID)
-        } ?: merged.assistants.firstOrNull { assistant ->
-            assistant.hermesProviderId == latestProvider.id &&
-                hermesProfileKey(assistant.hermesProfileName) == targetKey
-        } ?: return null
+        val matchedAssistant = findAssistantForProfile(
+            settings = merged,
+            providerId = latestProvider.id,
+            profile = target,
+        ) ?: return null
 
         val updated = if (merged.assistantId == matchedAssistant.id) {
             merged
@@ -219,26 +231,21 @@ object HermesProfileDirectory {
         return updated to matchedAssistant.id
     }
 
-    /** 查找指定 Hermes Profile 对应的本地映射助手（未找到时返回 null）。 */
+    /** 查找指定 Hermes Profile 对应的唯一本地映射助手（未找到时返回 null）。 */
     fun findAssistantForProfile(
         settings: Settings,
         providerId: Uuid,
         profile: HermesChatbotProfile,
     ): Assistant? {
-        val targetKey = profile.profileKey
+        val targetBinding = HermesProfileBindingKey(providerId = providerId, profileKey = profile.profileKey)
         return settings.assistants.firstOrNull { assistant ->
-            assistant.hermesProviderId == providerId &&
-                hermesProfileKey(assistant.hermesProfileName) == targetKey &&
-                (targetKey != HERMES_DEFAULT_PROFILE_KEY || assistant.id == DEFAULT_ASSISTANT_ID)
-        } ?: settings.assistants.firstOrNull { assistant ->
-            assistant.hermesProviderId == providerId &&
-                hermesProfileKey(assistant.hermesProfileName) == targetKey
+            resolveHermesBindingKey(settings, assistant) == targetBinding
         }
     }
 
     /**
-     * 切换当前生效的 Hermes Profile：落盘更新 `Settings.assistantId`（必要时补齐映射助手），
-     * 并触发该助手对应的 Hermes 会话同步。供设置页助手下拉等入口统一复用。
+     * 切换当前生效的 Hermes Profile：先完成存量重复助手迁移收敛，再落盘更新 `Settings.assistantId`，
+     * 并触发该助手对应的 Hermes 会话同步。供设置页与抽屉等入口统一复用。
      */
     suspend fun switchAndSyncProfile(
         settingsStore: SettingsStore,
@@ -247,6 +254,7 @@ object HermesProfileDirectory {
         target: HermesChatbotProfile,
         allProfiles: List<HermesChatbotProfile>,
     ): Uuid? {
+        hermesSessionHub.migrateDuplicateHermesAssistantsIfNeeded()
         var targetAssistantId: Uuid? = null
         settingsStore.update { old ->
             val switched = switchToProfile(
