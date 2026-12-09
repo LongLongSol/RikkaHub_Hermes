@@ -13,6 +13,8 @@ data class HermesPkceToken(
     val expiresAtEpochMs: Long? = null,
     val username: String? = null,
     val tokenType: String = "Bearer",
+    val provider: String? = null,
+    val userId: String? = null,
 ) {
     val isUsable: Boolean
         get() = baseUrl.isNotBlank() && accessToken.isNotBlank()
@@ -23,8 +25,9 @@ data class HermesPkceToken(
     }
 
     override fun toString(): String =
-        "HermesPkceToken(baseUrl=$baseUrl, username=$username, hasRefresh=${!refreshToken.isNullOrBlank()}, " +
-            "expiresAtEpochMs=$expiresAtEpochMs, accessToken=${accessToken.masked()})"
+        "HermesPkceToken(baseUrl=$baseUrl, provider=$provider, userId=$userId, username=$username, " +
+            "hasRefresh=${!refreshToken.isNullOrBlank()}, expiresAtEpochMs=$expiresAtEpochMs, " +
+            "accessToken=${accessToken.masked()})"
 
     private fun String.masked(): String = when {
         isEmpty() -> "<empty>"

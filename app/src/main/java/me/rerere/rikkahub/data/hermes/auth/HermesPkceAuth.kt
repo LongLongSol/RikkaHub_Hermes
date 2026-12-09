@@ -15,19 +15,23 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesAuthClient
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
-import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.koin.core.context.GlobalContext
 import java.io.IOException
 import java.net.ConnectException
@@ -54,18 +58,20 @@ private const val TAG = "HermesPkceAuth"
  * 1. **拿到可用 token**：
  *    - 引导阶段：[authorizeInBrowser] 打开浏览器完成 PKCE 授权并换取 token；
  *    - 运行阶段：[getValidAccessToken] 读取本地加密 token，过期时自动用 `refresh_token` 刷新。
- * 2. **刷新**：[refresh] 使用已存 `refresh_token` 向 `/auth/native/token` 续期并写回本地加密存储。
+ * 2. **刷新**：[refresh] 使用已存 `refresh_token` 向 `/auth/native/refresh` 续期并写回本地加密存储。
  * 3. **登出**：[logout] 清除本地加密 token 及关联的运行时访问令牌。
  */
 object HermesPkceAuth {
     private const val AUTHORIZE_PATH = "auth/native/authorize"
     private const val TOKEN_PATH = "auth/native/token"
+    private const val REFRESH_PATH = "auth/native/refresh"
     private const val CODE_VERIFIER_BYTES = 64
     private const val STATE_BYTES = 32
     private const val DEFAULT_CALLBACK_TIMEOUT_MS = 120_000L
     private const val HTTP_CONNECT_TIMEOUT_MS = 10_000L
     private const val HTTP_READ_TIMEOUT_MS = 15_000L
     private const val HTTP_CALL_TIMEOUT_MS = 20_000L
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private val secureRandom = SecureRandom()
     private val json = Json { ignoreUnknownKeys = true }
@@ -94,7 +100,9 @@ object HermesPkceAuth {
         val boundProfileName = resolveBoundProfileName(settings, provider)
 
         if (token != null && token.isUsable) {
-            val identity = token.username?.trim()?.takeIf { it.isNotEmpty() } ?: boundProfileName
+            val identity = token.username?.trim()?.takeIf { it.isNotEmpty() }
+                ?: token.userId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: boundProfileName
             val url = token.baseUrl.ifBlank { provider?.baseUrl.orEmpty() }.trim()
             return HermesResolvedAuthStatus(
                 isLoggedIn = true,
@@ -345,7 +353,6 @@ object HermesPkceAuth {
                 baseUrl = normalizedUrl,
                 code = code,
                 codeVerifier = codeVerifier,
-                redirectUri = redirectUri,
                 httpClient = httpClient,
             )
         }
@@ -422,7 +429,9 @@ object HermesPkceAuth {
             val refreshed = requestTokenRefresh(
                 baseUrl = current.baseUrl,
                 refreshToken = refreshToken,
+                provider = current.provider.orEmpty(),
                 fallbackUsername = current.username,
+                fallbackUserId = current.userId,
                 httpClient = httpClient,
             )
             if (refreshed is HermesPkceAuthResult.Success) {
@@ -456,42 +465,51 @@ object HermesPkceAuth {
         baseUrl: String,
         code: String,
         codeVerifier: String,
-        redirectUri: String,
         httpClient: OkHttpClient,
     ): HermesPkceAuthResult {
-        val formBody = FormBody.Builder()
-            .add("grant_type", "authorization_code")
-            .add("code", code)
-            .add("code_verifier", codeVerifier)
-            .add("redirect_uri", redirectUri)
-            .build()
+        val jsonBody = buildJsonObject {
+            put("code", code)
+            put("code_verifier", codeVerifier)
+        }.toString()
 
         return postTokenEndpoint(
             baseUrl = baseUrl,
-            formBody = formBody,
+            endpointPath = TOKEN_PATH,
+            jsonBody = jsonBody,
+            contentType = JSON_MEDIA_TYPE,
             fallbackRefreshToken = null,
             fallbackUsername = null,
+            fallbackProvider = null,
+            fallbackUserId = null,
             failureReason = HermesPkceErrorReason.TOKEN_EXCHANGE_FAILED,
             httpClient = httpClient,
         )
     }
 
-    private suspend fun requestTokenRefresh(
+    /** 续期：`POST {gateway}/auth/native/refresh` 用 `refresh_token` 与已存 `provider` 刷新令牌。 */
+    internal suspend fun requestTokenRefresh(
         baseUrl: String,
         refreshToken: String,
-        fallbackUsername: String?,
+        provider: String = "",
+        fallbackUsername: String? = null,
+        fallbackUserId: String? = null,
         httpClient: OkHttpClient,
     ): HermesPkceAuthResult {
-        val formBody = FormBody.Builder()
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", refreshToken)
-            .build()
+        val normalizedProvider = provider.trim()
+        val jsonBody = buildJsonObject {
+            put("refresh_token", refreshToken)
+            put("provider", normalizedProvider)
+        }.toString()
 
         return postTokenEndpoint(
             baseUrl = baseUrl,
-            formBody = formBody,
+            endpointPath = REFRESH_PATH,
+            jsonBody = jsonBody,
+            contentType = JSON_MEDIA_TYPE,
             fallbackRefreshToken = refreshToken,
             fallbackUsername = fallbackUsername,
+            fallbackProvider = normalizedProvider.takeIf { it.isNotEmpty() },
+            fallbackUserId = fallbackUserId,
             failureReason = HermesPkceErrorReason.REFRESH_FAILED,
             httpClient = httpClient,
         )
@@ -499,16 +517,20 @@ object HermesPkceAuth {
 
     private suspend fun postTokenEndpoint(
         baseUrl: String,
-        formBody: FormBody,
+        endpointPath: String,
+        jsonBody: String,
+        contentType: MediaType = JSON_MEDIA_TYPE,
         fallbackRefreshToken: String?,
         fallbackUsername: String?,
+        fallbackProvider: String?,
+        fallbackUserId: String?,
         failureReason: HermesPkceErrorReason,
         httpClient: OkHttpClient,
     ): HermesPkceAuthResult = withContext(Dispatchers.IO) {
         val normalized = baseUrl.trim().trimEnd('/')
         val tokenUrl = normalized.toHttpUrlOrNull()
             ?.newBuilder()
-            ?.addPathSegments(TOKEN_PATH)
+            ?.addPathSegments(endpointPath)
             ?.build()
             ?: return@withContext HermesPkceAuthResult.Failure(
                 reason = HermesPkceErrorReason.INVALID_URL,
@@ -518,7 +540,7 @@ object HermesPkceAuth {
         val client = buildAuthHttpClient(httpClient)
         val request = Request.Builder()
             .url(tokenUrl)
-            .post(formBody)
+            .post(jsonBody.toRequestBody(contentType))
             .header("Accept", "application/json")
             .build()
 
@@ -526,11 +548,16 @@ object HermesPkceAuth {
             client.newCall(request).execute().use { response ->
                 val rawBody = response.body.string()
                 if (!response.isSuccessful) {
-                    val detail = extractErrorDetail(rawBody)
+                    val detail = if (response.code == 422) {
+                        rawBody.take(180).takeIf { it.isNotBlank() }
+                    } else {
+                        extractErrorDetail(rawBody)
+                    }
                     val readable = when (response.code) {
                         400 -> "授权码无效或已过期，请重新获取登录凭据"
                         401, 403 -> "服务端拒绝该授权凭据（HTTP ${response.code}），请重新授权"
                         404 -> "该网关未启用浏览器原生授权（HTTP 404）"
+                        422 -> "请求格式与服务端不符（HTTP 422）"
                         429 -> "授权请求过于频繁，请稍后重试（HTTP 429）"
                         in 500..599 -> "服务端返回异常（HTTP ${response.code}），请稍后重试"
                         else -> "换取登录凭据失败（HTTP ${response.code}）"
@@ -547,6 +574,8 @@ object HermesPkceAuth {
                     body = rawBody,
                     fallbackRefreshToken = fallbackRefreshToken,
                     fallbackUsername = fallbackUsername,
+                    fallbackProvider = fallbackProvider,
+                    fallbackUserId = fallbackUserId,
                 ) ?: return@withContext HermesPkceAuthResult.Failure(
                     reason = failureReason,
                     message = "服务端未返回有效的访问令牌",
@@ -577,8 +606,10 @@ object HermesPkceAuth {
     internal fun parseTokenResponse(
         baseUrl: String,
         body: String,
-        fallbackRefreshToken: String?,
-        fallbackUsername: String?,
+        fallbackRefreshToken: String? = null,
+        fallbackUsername: String? = null,
+        fallbackProvider: String? = null,
+        fallbackUserId: String? = null,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): HermesPkceToken? {
         val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return null
@@ -589,8 +620,10 @@ object HermesPkceAuth {
 
         val refreshToken = obj.stringField("refresh_token") ?: fallbackRefreshToken
         val expiresAtEpochMs = parseExpiresAtMs(obj, nowEpochMs)
+        val provider = obj.stringField("provider") ?: fallbackProvider
+        val userId = obj.stringField("user_id") ?: fallbackUserId
         val username = obj.stringField("username")
-            ?: obj.stringField("user_id")
+            ?: userId
             ?: obj.stringField("sub")
             ?: parseJwtOrTokenSubject(accessToken)
             ?: fallbackUsername
@@ -603,16 +636,18 @@ object HermesPkceAuth {
             expiresAtEpochMs = expiresAtEpochMs,
             username = username,
             tokenType = tokenType,
+            provider = provider,
+            userId = userId,
         )
     }
 
     private fun parseExpiresAtMs(obj: JsonObject, nowEpochMs: Long): Long? {
         val rawExpiresAt = obj["expires_at"] as? JsonPrimitive
         if (rawExpiresAt != null) {
-            rawExpiresAt.longOrNull?.let { num ->
+            rawExpiresAt.longOrNull?.takeIf { it > 0L }?.let { num ->
                 return if (num > 10_000_000_000L) num else num * 1_000L
             }
-            rawExpiresAt.doubleOrNull?.let { num ->
+            rawExpiresAt.doubleOrNull?.takeIf { it > 0.0 }?.let { num ->
                 return if (num > 10_000_000_000.0) num.toLong() else (num * 1_000.0).toLong()
             }
             rawExpiresAt.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { iso ->
