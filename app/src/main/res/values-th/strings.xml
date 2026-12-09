@@ -809,7 +809,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">กำหนดค่าเซิร์ฟเวอร์ MCP</string>
   <string name="setting_page_message_display_settings">การแสดงข้อความ</string>
-  <string name="setting_page_model_and_services">โมเดล &amp; บริการ</string>
+  <string name="setting_page_model_and_services">จัดการโปรไฟล์ Hermes ของคุณ</string>
   <string name="setting_page_no_share_app">ไม่พบแอปสำหรับแชร์</string>
   <string name="setting_page_providers">ผู้ให้บริการ</string>
   <string name="setting_page_providers_desc">กำหนดค่าผู้ให้บริการ AI</string>

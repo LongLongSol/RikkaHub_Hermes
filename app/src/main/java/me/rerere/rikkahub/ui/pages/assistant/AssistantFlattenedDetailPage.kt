@@ -34,6 +34,7 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantCreatePage
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantDetailVM
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantExtensionsPage
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantGeneralPage
@@ -48,6 +49,7 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 
 private const val LEGACY_BASIC_ROUTE_PREFIX = "basic:"
+const val ASSISTANT_CREATE_ROUTE_KEY = "create:"
 
 enum class AssistantSettingDestination(
     val routePrefix: String,
@@ -112,6 +114,10 @@ fun assistantDetailRouteKey(
 @Composable
 fun AssistantFlattenedDetailPage(id: String) {
     when {
+        id.startsWith(ASSISTANT_CREATE_ROUTE_KEY) -> {
+            AssistantCreatePage()
+        }
+
         id.startsWith(AssistantSettingDestination.GENERAL.routePrefix) -> {
             AssistantGeneralPage(
                 id = id.removePrefix(AssistantSettingDestination.GENERAL.routePrefix)

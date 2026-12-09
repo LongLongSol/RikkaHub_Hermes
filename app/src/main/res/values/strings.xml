@@ -12,6 +12,12 @@
   <string name="asr_button_stop">Stop</string>
   <string name="assistant_detail_basic_desc">Configure name, avatar, model, and parameters</string>
   <string name="assistant_detail_extensions_desc">Manage quick messages, prompt injections, lorebooks and skills</string>
+  <string name="assistant_create_local_label">Local assistant</string>
+  <string name="assistant_create_name_placeholder">e.g. Coding Assistant</string>
+  <string name="assistant_create_profile_desc">Bind to a Hermes profile key, or leave blank to create a local assistant</string>
+  <string name="assistant_create_profile_existing_hint">Existing Hermes profiles</string>
+  <string name="assistant_create_profile_label">Bind Profile</string>
+  <string name="assistant_create_profile_placeholder">e.g. default, coder</string>
   <string name="assistant_detail_local_tools_desc">Enable local tools like JavaScript engine</string>
   <string name="assistant_detail_mcp_desc">Configure MCP server tools for the assistant</string>
   <string name="assistant_detail_memory_desc">Manage assistant memory and recent chat references</string>
@@ -810,6 +816,8 @@
   <string name="setting_page_about">About</string>
   <string name="setting_page_about_desc">About this app</string>
   <string name="setting_page_assistant">Assistant</string>
+  <string name="setting_page_assistant_create">Create your assistant &amp; profile</string>
+  <string name="setting_page_assistant_create_desc">Create a new assistant and bind a Hermes profile</string>
   <string name="setting_page_assistant_empty">No assistants available</string>
   <string name="setting_page_assistant_extensions">Extensions</string>
   <string name="setting_page_assistant_extensions_desc">Quick messages, modes, lorebooks and skills</string>
@@ -894,7 +902,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">Configure MCP Servers</string>
   <string name="setting_page_message_display_settings">Message Display</string>
-  <string name="setting_page_model_and_services">Models &amp; Services</string>
+  <string name="setting_page_model_and_services">Manage your Hermes Profiles</string>
   <string name="setting_page_no_share_app">No sharing app found</string>
   <string name="setting_page_providers">Providers</string>
   <string name="setting_page_providers_desc">Configure AI providers</string>

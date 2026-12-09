@@ -937,7 +937,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">تكوين خوادم MCP</string>
   <string name="setting_page_message_display_settings">عرض الرسائل</string>
-  <string name="setting_page_model_and_services">النماذج والخدمات</string>
+  <string name="setting_page_model_and_services">إدارة ملفات Hermes</string>
   <string name="setting_page_no_share_app">لم يتم العثور على تطبيق مشاركة</string>
   <string name="setting_page_preferences">التفضيلات</string>
   <string name="setting_page_preferences_desc">المظهر والإشعارات وواجهة المستخدم والإعدادات العامة</string>

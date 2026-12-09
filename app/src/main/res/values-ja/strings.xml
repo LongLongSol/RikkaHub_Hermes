@@ -773,7 +773,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">MCPサーバーを設定</string>
   <string name="setting_page_message_display_settings">メッセージ表示</string>
-  <string name="setting_page_model_and_services">モデルとサービス</string>
+  <string name="setting_page_model_and_services">Hermes プロファイルを管理</string>
   <string name="setting_page_no_share_app">共有アプリが見つかりません</string>
   <string name="setting_page_providers">プロバイダー</string>
   <string name="setting_page_providers_desc">AIプロバイダーを設定</string>

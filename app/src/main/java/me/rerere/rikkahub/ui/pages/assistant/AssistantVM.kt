@@ -18,12 +18,18 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
+import me.rerere.rikkahub.data.hermes.HermesProfileBindingKey
 import me.rerere.rikkahub.data.hermes.HermesProfileDataSource
 import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
 import me.rerere.rikkahub.data.hermes.HermesProfileFetchResult
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.hermesProfileAssistantId
+import me.rerere.rikkahub.data.hermes.hermesProfileKey
+import me.rerere.rikkahub.data.hermes.resolveHermesBindingKey
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import okhttp3.OkHttpClient
+import kotlin.uuid.Uuid
 
 sealed interface HermesProfilesUiState {
     data object Loading : HermesProfilesUiState
@@ -126,6 +132,15 @@ class AssistantVM(
         }
     }
 
+    fun selectAssistant(assistantId: Uuid) {
+        viewModelScope.launch {
+            settingsStore.update { old ->
+                if (old.assistantId == assistantId) old else old.copy(assistantId = assistantId)
+            }
+            runCatching { hermesSessionHub.syncSessionsForAssistant(assistantId) }
+        }
+    }
+
     fun updateCurrentAssistantName(name: String) {
         val trimmed = name.trim()
         viewModelScope.launch {
@@ -170,5 +185,85 @@ class AssistantVM(
                 filesManager.deleteChatFiles(listOf(previous.url.toUri()))
             }
         }
+    }
+
+    suspend fun createAssistantAndSelect(
+        name: String,
+        profileName: String,
+    ): Uuid? {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) return null
+        val trimmedProfile = profileName.trim()
+        var targetAssistantId: Uuid? = null
+        var shouldSyncHermes = false
+
+        settingsStore.update { old ->
+            val readyProvider = (_profilesState.value as? HermesProfilesUiState.Ready)?.provider
+            val hermesProvider = readyProvider
+                ?: old.providers.filterIsInstance<ProviderSetting.Hermes>().firstOrNull { it.enabled }
+                ?: old.providers.filterIsInstance<ProviderSetting.Hermes>().firstOrNull()
+
+            if (trimmedProfile.isNotEmpty() && hermesProvider != null) {
+                val normalizedKey = hermesProfileKey(trimmedProfile)
+                val targetBinding = HermesProfileBindingKey(
+                    providerId = hermesProvider.id,
+                    profileKey = normalizedKey,
+                )
+                val existingIdx = old.assistants.indexOfFirst { assistant ->
+                    resolveHermesBindingKey(old, assistant) == targetBinding
+                }
+                val hermesModelId = hermesProvider.models.firstOrNull()?.id
+                shouldSyncHermes = true
+                if (existingIdx >= 0) {
+                    val existing = old.assistants[existingIdx]
+                    targetAssistantId = existing.id
+                    val updatedList = old.assistants.toMutableList()
+                    updatedList[existingIdx] = existing.copy(
+                        name = trimmedName,
+                        chatModelId = existing.chatModelId ?: hermesModelId,
+                        hermesProviderId = hermesProvider.id,
+                        hermesProfileName = normalizedKey,
+                    )
+                    old.copy(
+                        assistants = updatedList,
+                        assistantId = existing.id,
+                    )
+                } else {
+                    val newId = hermesProfileAssistantId(hermesProvider.id, normalizedKey)
+                    targetAssistantId = newId
+                    val created = Assistant(
+                        id = newId,
+                        name = trimmedName,
+                        chatModelId = hermesModelId,
+                        localTools = emptyList(),
+                        hermesProviderId = hermesProvider.id,
+                        hermesProfileName = normalizedKey,
+                    )
+                    old.copy(
+                        assistants = old.assistants + created,
+                        assistantId = newId,
+                    )
+                }
+            } else {
+                val newId = Uuid.random()
+                targetAssistantId = newId
+                val created = Assistant(
+                    id = newId,
+                    name = trimmedName,
+                )
+                old.copy(
+                    assistants = old.assistants + created,
+                    assistantId = newId,
+                )
+            }
+        }
+
+        val selectedId = targetAssistantId ?: return null
+        if (shouldSyncHermes) {
+            viewModelScope.launch {
+                runCatching { hermesSessionHub.syncSessionsForAssistant(selectedId) }
+            }
+        }
+        return selectedId
     }
 }
