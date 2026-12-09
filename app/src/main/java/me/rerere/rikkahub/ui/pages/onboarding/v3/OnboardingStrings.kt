@@ -16,6 +16,7 @@ internal object OnboardingStrings {
     const val CLEAR_INPUT = "清空输入"
 
     const val CREDENTIAL_LABEL = "登录凭据"
+    const val STAGE_STATUS_CONNECTING = "握手中"
     const val CREDENTIAL_FETCH = "点击获取登录凭据"
     const val CREDENTIAL_WAITING = "等待登录授权…"
     const val CREDENTIAL_CANCEL = "取消"

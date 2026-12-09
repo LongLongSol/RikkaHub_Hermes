@@ -404,6 +404,79 @@ internal fun ArchitecturalTextField(
 }
 
 /**
+ * 握手期状态卡片：原样沿用 v3 初版（commit 2ea67072）的 `ArchitecturalConnectingPanel` 结构——
+ * 左侧阶段词 / 右侧「握手中」+ 一条 16 段脉冲条，整体替代「登录凭据」行本身的位置。
+ */
+@Composable
+private fun HandshakeStatusPanel(
+    phaseText: String,
+    sessionId: Int,
+    onWaveStarted: () -> Unit,
+    onWaveCompleted: () -> Unit,
+    isPulsing: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(10.dp)
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = shape,
+        color = colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, colorScheme.primary.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                AnimatedContent(
+                    targetState = phaseText,
+                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
+                    label = "connecting_phase_text",
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colorScheme.onSurface,
+                    )
+                }
+                Text(
+                    text = OnboardingStrings.STAGE_STATUS_CONNECTING,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = JetbrainsMono,
+                        letterSpacing = 0.6.sp,
+                    ),
+                    color = colorScheme.primary,
+                )
+            }
+
+            if (isPulsing) {
+                CredentialSweepClockDriver(
+                    sessionId = sessionId,
+                    onWaveStarted = onWaveStarted,
+                    onWaveCompleted = onWaveCompleted,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                StructuralTelemetryBar(
+                    cyclePhaseProvider = { 1f },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+/**
  * 字段二「登录凭据」行（非输入框）：
  * - 高度恒定（20dp 固定标签栏 + 6dp 间距 + 56dp 固定行本体），所有状态（含握手期）切换零高度跳动、不换行；
  * - 左侧固定保留圆形头像图标 [HugeIcons.UserCircle]；
@@ -507,13 +580,7 @@ internal fun ArchitecturalCredentialButton(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = if (mode == CredentialButtonMode.HANDSHAKING) {
-                    OnboardingStrings.handshakeStageLabel(
-                        handshakeWaveState.stage ?: HermesOnboardingProgress.HANDSHAKING,
-                    )
-                } else {
-                    OnboardingStrings.CREDENTIAL_LABEL
-                },
+                text = OnboardingStrings.CREDENTIAL_LABEL,
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 0.3.sp,
@@ -558,6 +625,17 @@ internal fun ArchitecturalCredentialButton(
             }
         }
 
+        if (mode == CredentialButtonMode.HANDSHAKING) {
+            HandshakeStatusPanel(
+                phaseText = OnboardingStrings.handshakeStageLabel(
+                    handshakeWaveState.stage ?: HermesOnboardingProgress.HANDSHAKING,
+                ),
+                sessionId = handshakeWaveState.sessionId,
+                onWaveStarted = onWaveStarted,
+                onWaveCompleted = onWaveCompleted,
+                isPulsing = handshakeWaveState.isPulsing,
+            )
+        } else {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -599,28 +677,11 @@ internal fun ArchitecturalCredentialButton(
                         modifier = Modifier.size(20.dp),
                     )
 
-                    if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
-                        CredentialSweepClockDriver(
-                            sessionId = handshakeWaveState.sessionId,
-                            onWaveStarted = onWaveStarted,
-                            onWaveCompleted = onWaveCompleted,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-
                     AnimatedContent(
-                        targetState = if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
-                            ""
-                        } else {
-                            primaryText
-                        },
+                        targetState = primaryText,
                         transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
                         contentAlignment = Alignment.CenterStart,
-                        modifier = if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
-                            Modifier
-                        } else {
-                            Modifier.weight(1f)
-                        },
+                        modifier = Modifier.weight(1f),
                         label = "cred_row_primary_text",
                     ) { displayedText ->
                         Text(
@@ -685,6 +746,7 @@ internal fun ArchitecturalCredentialButton(
                     }
                 }
             }
+        }
         }
     }
 }
