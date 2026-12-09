@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.MemoryConsolidationStatus
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -41,7 +42,9 @@ class AssistantDetailVM(
     private val skillManager: SkillManager,
     private val workspaceRepository: WorkspaceRepository,
 ) : ViewModel() {
-    private val assistantIdFlow = MutableStateFlow(Uuid.parse(id))
+    private val assistantIdFlow = MutableStateFlow(
+        runCatching { Uuid.parse(id) }.getOrDefault(DEFAULT_ASSISTANT_ID)
+    )
 
     private val _skills = MutableStateFlow<List<SkillMetadata>>(emptyList())
     val skills = _skills.asStateFlow()
@@ -58,6 +61,13 @@ class AssistantDetailVM(
         }
     }
 
+    private fun resolveAssistant(settings: Settings, targetId: Uuid): Assistant {
+        return settings.assistants.find { it.id == targetId }
+            ?: settings.assistants.find { it.id == DEFAULT_ASSISTANT_ID }
+            ?: settings.assistants.firstOrNull()
+            ?: Assistant(id = targetId)
+    }
+
     val settings: StateFlow<Settings> =
         settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
 
@@ -72,9 +82,11 @@ class AssistantDetailVM(
         settingsStore.settingsFlow,
         assistantIdFlow,
     ) { settings, targetId ->
-        settings.assistants.find { it.id == targetId } ?: Assistant(id = targetId)
+        resolveAssistant(settings, targetId)
     }.stateIn(
-        scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = resolveAssistant(settingsStore.settingsFlow.value, assistantIdFlow.value),
     )
 
     val memories = assistant

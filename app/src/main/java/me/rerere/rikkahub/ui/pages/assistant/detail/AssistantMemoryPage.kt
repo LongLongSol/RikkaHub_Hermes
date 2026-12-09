@@ -145,7 +145,6 @@ internal fun AssistantMemoryContent(
     onDeleteMemory: (MemoryFile) -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
     innerPadding: PaddingValues = PaddingValues(0.dp),
-    onBeforeNavigate: () -> Unit = {},
     pagerState: androidx.compose.foundation.pager.PagerState = rememberPagerState { MemoryTab.entries.size },
 ) {
     val navController = LocalNavController.current
@@ -175,7 +174,6 @@ internal fun AssistantMemoryContent(
                     consolidation = consolidation.takeIf { assistant.enableMemory },
                     onOrganizeMemory = onOrganizeMemory,
                     onOpenMemory = { path ->
-                        onBeforeNavigate()
                         navController.navigate(Screen.MemoryFile(memoryId, path))
                     },
                     onDeleteMemory = onDeleteMemory,

@@ -7,12 +7,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
@@ -23,9 +32,61 @@ import me.rerere.rikkahub.ui.components.ai.LorebooksContent
 import me.rerere.rikkahub.ui.components.ai.ModeInjectionsContent
 import me.rerere.rikkahub.ui.components.ai.QuickMessagesContent
 import me.rerere.rikkahub.ui.components.ai.SkillsContent
+import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ExtensionTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.theme.CustomColors
+import org.koin.androidx.compose.koinViewModel
+import org.koin.core.parameter.parametersOf
+
+@Composable
+fun AssistantExtensionsPage(id: String) {
+    val vm: AssistantDetailVM = koinViewModel(
+        parameters = { parametersOf(id) },
+    )
+    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val skills by vm.skills.collectAsStateWithLifecycle()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val assistantDisplayName = assistant.name.ifBlank {
+        stringResource(R.string.assistant_page_default_assistant)
+    }
+
+    Scaffold(
+        topBar = {
+            LargeFlexibleTopAppBar(
+                title = {
+                    Text(stringResource(R.string.assistant_extensions_page_title))
+                },
+                subtitle = {
+                    Text(
+                        text = assistantDisplayName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                navigationIcon = {
+                    BackButton()
+                },
+                scrollBehavior = scrollBehavior,
+                colors = CustomColors.topBarColors,
+            )
+        },
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = CustomColors.topBarColors.containerColor,
+    ) { innerPadding ->
+        key(assistant.id) {
+            AssistantExtensionsContent(
+                assistant = assistant,
+                settings = settings,
+                skills = skills,
+                onUpdateAssistant = { vm.update(it) },
+                innerPadding = innerPadding,
+            )
+        }
+    }
+}
 
 @Composable
 internal fun AssistantExtensionsContent(
@@ -34,7 +95,6 @@ internal fun AssistantExtensionsContent(
     skills: List<SkillMetadata>,
     onUpdateAssistant: (Assistant) -> Unit,
     innerPadding: PaddingValues = PaddingValues(0.dp),
-    onBeforeNavigate: () -> Unit = {},
 ) {
     val navController = LocalNavController.current
     val pagerState = rememberPagerState { ExtensionTab.entries.size }
@@ -67,10 +127,7 @@ internal fun AssistantExtensionsContent(
                         ExtensionEmptyState(
                             message = stringResource(R.string.assistant_extensions_page_empty_quick_messages),
                             buttonText = stringResource(R.string.assistant_extensions_page_goto_extensions),
-                            onAction = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.QuickMessages)
-                            },
+                            onAction = { navController.navigate(Screen.QuickMessages) },
                             icon = ExtensionTab.QUICK_MESSAGES.icon,
                         )
                     } else {
@@ -84,10 +141,7 @@ internal fun AssistantExtensionsContent(
                                 else assistant.quickMessageIds - quickMessageId
                                 onUpdateAssistant(assistant.copy(quickMessageIds = newIds))
                             },
-                            onManage = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.QuickMessages)
-                            },
+                            onManage = { navController.navigate(Screen.QuickMessages) },
                         )
                     }
                 }
@@ -97,10 +151,7 @@ internal fun AssistantExtensionsContent(
                         ExtensionEmptyState(
                             message = stringResource(R.string.assistant_extensions_page_empty_mode_injections),
                             buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
-                            onAction = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Prompts)
-                            },
+                            onAction = { navController.navigate(Screen.Prompts) },
                             icon = ExtensionTab.MODE_INJECTIONS.icon,
                         )
                     } else {
@@ -114,10 +165,7 @@ internal fun AssistantExtensionsContent(
                                 else assistant.modeInjectionIds - injId
                                 onUpdateAssistant(assistant.copy(modeInjectionIds = newIds))
                             },
-                            onManage = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Prompts)
-                            },
+                            onManage = { navController.navigate(Screen.Prompts) },
                         )
                     }
                 }
@@ -127,10 +175,7 @@ internal fun AssistantExtensionsContent(
                         ExtensionEmptyState(
                             message = stringResource(R.string.assistant_extensions_page_empty_lorebooks),
                             buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
-                            onAction = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Prompts)
-                            },
+                            onAction = { navController.navigate(Screen.Prompts) },
                             icon = ExtensionTab.LOREBOOKS.icon,
                         )
                     } else {
@@ -144,10 +189,7 @@ internal fun AssistantExtensionsContent(
                                 else assistant.lorebookIds - injId
                                 onUpdateAssistant(assistant.copy(lorebookIds = newIds))
                             },
-                            onManage = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Prompts)
-                            },
+                            onManage = { navController.navigate(Screen.Prompts) },
                         )
                     }
                 }
@@ -157,10 +199,7 @@ internal fun AssistantExtensionsContent(
                         ExtensionEmptyState(
                             message = stringResource(R.string.assistant_extensions_page_empty_skills),
                             buttonText = stringResource(R.string.assistant_extensions_page_goto_extensions),
-                            onAction = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Skills)
-                            },
+                            onAction = { navController.navigate(Screen.Skills) },
                             icon = ExtensionTab.SKILLS.icon,
                         )
                     } else {
@@ -174,10 +213,7 @@ internal fun AssistantExtensionsContent(
                                 else assistant.enabledSkills - name
                                 onUpdateAssistant(assistant.copy(enabledSkills = newSkills))
                             },
-                            onManage = {
-                                onBeforeNavigate()
-                                navController.navigate(Screen.Skills)
-                            },
+                            onManage = { navController.navigate(Screen.Skills) },
                         )
                     }
                 }

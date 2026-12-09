@@ -29,7 +29,6 @@ internal fun AssistantMcpContent(
     mcpServerConfigs: List<McpServerConfig>,
     onUpdateAssistant: (Assistant) -> Unit,
     innerPadding: PaddingValues = PaddingValues(0.dp),
-    onBeforeNavigate: () -> Unit = {},
 ) {
     val navController = LocalNavController.current
     if (mcpServerConfigs.none { it.commonOptions.enable }) {
@@ -41,10 +40,7 @@ internal fun AssistantMcpContent(
             ExtensionEmptyState(
                 message = stringResource(R.string.setting_mcp_page_no_mcp_servers_found),
                 buttonText = stringResource(R.string.mcp_picker_title),
-                onAction = {
-                    onBeforeNavigate()
-                    navController.navigate(Screen.SettingMcp)
-                },
+                onAction = { navController.navigate(Screen.SettingMcp) },
                 icon = HugeIcons.McpServer,
             )
         }

@@ -1,10 +1,8 @@
 package me.rerere.rikkahub.ui.pages.assistant
 
 import android.app.Application
-import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -22,9 +20,6 @@ import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
 import me.rerere.rikkahub.data.hermes.HermesProfileFetchResult
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
 import okhttp3.OkHttpClient
-import kotlin.uuid.Uuid
-
-private const val TAG = "AssistantVM"
 
 sealed interface HermesProfilesUiState {
     data object Loading : HermesProfilesUiState
@@ -114,29 +109,13 @@ class AssistantVM(
     fun selectHermesProfile(profile: HermesChatbotProfile) {
         val current = _profilesState.value as? HermesProfilesUiState.Ready ?: return
         viewModelScope.launch {
-            var targetAssistantId: Uuid? = null
-            settingsStore.update { old ->
-                val switched = HermesProfileDirectory.switchToProfile(
-                    settings = old,
-                    provider = current.provider,
-                    target = profile,
-                    allProfiles = current.profiles,
-                )
-                if (switched != null) {
-                    targetAssistantId = switched.second
-                    switched.first
-                } else {
-                    old
-                }
-            }
-            val assistantId = targetAssistantId ?: return@launch
-            try {
-                hermesSessionHub.syncSessionsForAssistant(assistantId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed to sync Hermes sessions after profile switch to ${profile.profileName}", e)
-            }
+            HermesProfileDirectory.switchAndSyncProfile(
+                settingsStore = settingsStore,
+                hermesSessionHub = hermesSessionHub,
+                provider = current.provider,
+                target = profile,
+                allProfiles = current.profiles,
+            )
         }
     }
 }

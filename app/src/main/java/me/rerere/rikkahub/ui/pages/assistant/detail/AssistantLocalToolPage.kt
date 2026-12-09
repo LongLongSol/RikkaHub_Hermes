@@ -62,7 +62,6 @@ internal fun AssistantLocalToolContent(
     innerPadding: PaddingValues = PaddingValues(0.dp),
     assistant: Assistant,
     onUpdate: (Assistant) -> Unit,
-    onBeforeNavigate: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -108,7 +107,6 @@ internal fun AssistantLocalToolContent(
             !isFloatingChatWindowOn(context, settingsStore.settingsFlow.value)
         ) {
             toaster.show(message = floatingWindowRequiredText, type = ToastType.Warning)
-            onBeforeNavigate()
             navController.navigate(Screen.SettingPreferencesNotification)
             return
         }

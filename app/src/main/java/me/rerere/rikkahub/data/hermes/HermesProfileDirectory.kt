@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.hermes
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,7 +22,9 @@ import me.rerere.ai.provider.providers.hermes.HermesServerException
 import me.rerere.ai.provider.providers.hermes.HermesSessions
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.model.Assistant
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -85,6 +88,7 @@ sealed interface HermesProfileFetchResult {
  * - 绝不伪造本地假数据，未连接或失败时返回明确的空态/错误态。
  */
 object HermesProfileDirectory {
+    private const val TAG = "HermesProfileDirectory"
     private const val CONNECT_TIMEOUT_MS = 8_000L
     private const val READ_TIMEOUT_MS = 12_000L
     private const val CALL_TIMEOUT_MS = 15_000L
@@ -205,6 +209,60 @@ object HermesProfileDirectory {
             merged.copy(assistantId = matchedAssistant.id)
         }
         return updated to matchedAssistant.id
+    }
+
+    /** 查找指定 Hermes Profile 对应的本地映射助手（未找到时返回 null）。 */
+    fun findAssistantForProfile(
+        settings: Settings,
+        providerId: Uuid,
+        profile: HermesChatbotProfile,
+    ): Assistant? {
+        val targetKey = profile.profileKey
+        return settings.assistants.firstOrNull { assistant ->
+            assistant.hermesProviderId == providerId &&
+                hermesProfileKey(assistant.hermesProfileName) == targetKey &&
+                (targetKey != HERMES_DEFAULT_PROFILE_KEY || assistant.id == DEFAULT_ASSISTANT_ID)
+        } ?: settings.assistants.firstOrNull { assistant ->
+            assistant.hermesProviderId == providerId &&
+                hermesProfileKey(assistant.hermesProfileName) == targetKey
+        }
+    }
+
+    /**
+     * 切换当前生效的 Hermes Profile：落盘更新 `Settings.assistantId`（必要时补齐映射助手），
+     * 并触发该助手对应的 Hermes 会话同步。供设置页助手下拉等入口统一复用。
+     */
+    suspend fun switchAndSyncProfile(
+        settingsStore: SettingsStore,
+        hermesSessionHub: HermesSessionHub,
+        provider: ProviderSetting.Hermes,
+        target: HermesChatbotProfile,
+        allProfiles: List<HermesChatbotProfile>,
+    ): Uuid? {
+        var targetAssistantId: Uuid? = null
+        settingsStore.update { old ->
+            val switched = switchToProfile(
+                settings = old,
+                provider = provider,
+                target = target,
+                allProfiles = allProfiles,
+            )
+            if (switched != null) {
+                targetAssistantId = switched.second
+                switched.first
+            } else {
+                old
+            }
+        }
+        val assistantId = targetAssistantId ?: return null
+        try {
+            hermesSessionHub.syncSessionsForAssistant(assistantId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to sync Hermes sessions after profile switch to ${target.profileName}", e)
+        }
+        return assistantId
     }
 
     private fun ensureHermesModel(settings: Settings, providerId: Uuid): Settings {
