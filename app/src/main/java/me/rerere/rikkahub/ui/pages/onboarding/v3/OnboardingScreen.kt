@@ -4,10 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,7 +68,6 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ServerStack01
 import me.rerere.rikkahub.data.hermes.HermesConnectResult
-import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuth
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthResult
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthSession
@@ -79,9 +77,9 @@ import me.rerere.rikkahub.data.hermes.auth.HermesPkceToken
 import me.rerere.rikkahub.data.hermes.auth.LoopbackCallbackPayload
 import me.rerere.rikkahub.data.hermes.completeHermesPkceOnboarding
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import kotlin.math.hypot
 import kotlin.math.min
 
-private const val SUCCESS_HOLD_MS = 850L
 private const val BROWSER_RETURN_GRACE_MS = 1_200L
 
 private sealed interface CredentialState {
@@ -90,33 +88,39 @@ private sealed interface CredentialState {
     data class Verified(val token: HermesPkceToken) : CredentialState
 }
 
-private sealed interface LoginState {
-    data object Idle : LoginState
-    data class Connecting(val stage: HermesOnboardingProgress) : LoginState
-    data object Succeeded : LoginState
-}
-
 /**
- * 首次安装欢迎与 Hermes 网关单屏接入引导（方案 v3：几何结构生长与坍缩 + RFC 8252 浏览器 PKCE 授权）。
+ * 首次安装欢迎与 Hermes 网关单屏接入引导（方案 v3：GPU 渲染层位移 + 脉冲涟漪波三波门控 + RFC 8252 浏览器 PKCE 授权）。
  */
 @Composable
-fun OnboardingScreen(onCompleted: () -> Unit) {
+fun OnboardingScreen(
+    onCompleted: () -> Unit,
+    onBeginExitTransition: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
+    val currentOnCompleted by rememberUpdatedState(onCompleted)
+    val currentOnBeginExitTransition by rememberUpdatedState(onBeginExitTransition)
 
     var introCompleted by rememberSaveable { mutableStateOf(false) }
-    val introProgress = remember { Animatable(if (introCompleted) 1f else 0f) }
+    val growthProgress = remember { Animatable(if (introCompleted) 1f else 0f) }
+    val collapseProgress = remember { Animatable(if (introCompleted) 1f else 0f) }
+    val revealProgress = remember { Animatable(if (introCompleted) 1f else 0f) }
 
     var serverUrl by rememberSaveable { mutableStateOf("") }
     var urlSubmitAttempted by rememberSaveable { mutableStateOf(false) }
+    var isUrlFocused by remember { mutableStateOf(false) }
+    var isUrlTypingSettled by remember { mutableStateOf(true) }
 
     var credentialState by remember { mutableStateOf<CredentialState>(CredentialState.Idle) }
-    var loginState by remember { mutableStateOf<LoginState>(LoginState.Idle) }
     var activeError by remember { mutableStateOf<OnboardingErrorDisplay?>(null) }
     var hasFailedLoginAttempt by remember { mutableStateOf(false) }
+
+    val waveMachine = remember { LoginWaveStateMachine() }
+    val waveState by waveMachine.state.collectAsStateWithLifecycle()
+    val convergeProgress = remember { Animatable(0f) }
 
     var authJob by remember { mutableStateOf<Job?>(null) }
     var exchangeJob by remember { mutableStateOf<Job?>(null) }
@@ -135,21 +139,49 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
     val isAuthorizing = credentialState is CredentialState.Authorizing
     val verifiedToken = (credentialState as? CredentialState.Verified)?.token
         ?.takeIf { it.baseUrl == validNormalizedUrl }
-    val isConnecting = loginState is LoginState.Connecting
-    val isSucceeded = loginState is LoginState.Succeeded
-    val isLoginBusy = isConnecting || isSucceeded
+    val isLoginBusy = waveState.isBusy
 
-    // 开场动画时间轴驱动（完整播完 2.25s，不提供跳过）
-    LaunchedEffect(introCompleted) {
-        if (introCompleted) {
-            introProgress.snapTo(1f)
+    // 输入错误防抖：保持焦点且距上次按键 < 800ms 时不显示错误浮窗
+    LaunchedEffect(serverUrl, isUrlFocused) {
+        if (!isUrlFocused || serverUrl.isEmpty() || urlValidation is UrlValidationResult.Valid) {
+            isUrlTypingSettled = true
             return@LaunchedEffect
         }
-        introProgress.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = INTRO_TOTAL_DURATION_MS, easing = LinearEasing),
-        )
-        introCompleted = true
+        isUrlTypingSettled = false
+        delay(OnboardingMotionSpec.INPUT_ERROR_DEBOUNCE_MS)
+        isUrlTypingSettled = true
+    }
+
+    // 脉冲波门控满足后的合拢（320ms）→ 退场衔接（380ms）编排
+    LaunchedEffect(waveState.phase) {
+        when (waveState.phase) {
+            LoginWavePhase.CONVERGING -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                convergeProgress.snapTo(0f)
+                convergeProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = OnboardingMotionSpec.CONVERGE_DURATION_MS,
+                        easing = OnboardingMotionSpec.WaveConvergeEasing,
+                    ),
+                )
+                waveMachine.onConvergenceFinished()
+            }
+            LoginWavePhase.EXITING -> {
+                val beginExit = currentOnBeginExitTransition
+                if (beginExit != null) {
+                    beginExit()
+                } else {
+                    delay(OnboardingMotionSpec.EXIT_TRANSITION_DURATION_MS.toLong())
+                    waveMachine.onExitTransitionFinished()
+                    currentOnCompleted()
+                }
+            }
+            LoginWavePhase.IDLE -> {
+                convergeProgress.snapTo(0f)
+            }
+            LoginWavePhase.PULSING, LoginWavePhase.COMPLETED -> Unit
+        }
     }
 
     // 组件离屏时确保释放所有挂起的 loopback 监听端口
@@ -383,25 +415,22 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
         val token = verifiedToken ?: return
         focusManager.clearFocus()
         activeError = null
-        loginState = LoginState.Connecting(HermesOnboardingProgress.HANDSHAKING)
+        waveMachine.startConnecting()
 
         scope.launch {
             val result = completeHermesPkceOnboarding(
                 token = token,
                 onProgress = { stage ->
-                    loginState = LoginState.Connecting(stage)
+                    waveMachine.onStageChanged(stage)
                 },
             )
             when (result) {
                 is HermesConnectResult.Success -> {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    loginState = LoginState.Succeeded
-                    delay(SUCCESS_HOLD_MS)
-                    onCompleted()
+                    waveMachine.onConnectionReady()
                 }
                 is HermesConnectResult.Failure -> {
                     hasFailedLoginAttempt = true
-                    loginState = LoginState.Idle
+                    waveMachine.onConnectionFailed()
                     if (result.reason == HermesConnectResult.Reason.BAD_CREDENTIALS) {
                         // 令牌被服务端拒绝时退回可重新获取凭据态，保留已填网关地址
                         credentialState = CredentialState.Idle
@@ -424,27 +453,23 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
     }
 
     val emblemState = when {
-        isSucceeded -> EmblemVisualState.SUCCESS
-        isConnecting -> EmblemVisualState.CONNECTING
+        waveState.isConverging || waveState.isExitingOrCompleted -> EmblemVisualState.SUCCESS
+        waveState.isPulsing -> EmblemVisualState.CONNECTING
         activeError != null -> EmblemVisualState.ERROR
         isAuthorizing -> EmblemVisualState.AUTHORIZING
         verifiedToken != null -> EmblemVisualState.VERIFIED
         else -> EmblemVisualState.IDLE
     }
 
-    val loginButtonProgress: HermesOnboardingProgress? = when (val state = loginState) {
-        is LoginState.Connecting -> state.stage
-        LoginState.Succeeded -> HermesOnboardingProgress.READY
-        LoginState.Idle -> null
-    }
-
-    val progress = introProgress.value
-    val collapseProgress = ((progress - 0.73f) / 0.27f).coerceIn(0f, 1f)
-    val contentReveal = ((progress - 0.78f) / 0.22f).coerceIn(0f, 1f)
+    val inputFeedback = GatewayInputFeedbackPolicy.evaluate(
+        validation = urlValidation,
+        isFocused = isUrlFocused,
+        hasTypingSettled = isUrlTypingSettled,
+        submitAttempted = urlSubmitAttempted,
+    )
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedLandscape = maxWidth >= 720.dp && maxWidth > maxHeight
-        // 内层 lambda 里访问不到 BoxWithConstraintsScope，先在本作用域取出来
         val scopeMaxWidth = maxWidth
         val scopeMaxHeight = maxHeight
         val isCompactHeight = maxHeight < 500.dp
@@ -454,6 +479,16 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
 
         val density = LocalDensity.current
         val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
+
+        val viewportWidthPx = with(density) { scopeMaxWidth.toPx() }
+        val viewportHeightPx = with(density) { scopeMaxHeight.toPx() }
+
+        val startCenter = remember(viewportWidthPx, viewportHeightPx) {
+            Offset(viewportWidthPx * 0.5f, viewportHeightPx * 0.45f)
+        }
+        val startRadiusPx = remember(viewportWidthPx, viewportHeightPx, isExpandedLandscape) {
+            min(viewportWidthPx, viewportHeightPx) * if (isExpandedLandscape) 0.20f else 0.24f
+        }
 
         val targetPortraitCenter = remember(
             scopeMaxWidth,
@@ -477,194 +512,221 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
             }
         }
 
-        // 1. 精密建筑底图
-        ArchitecturalBlueprintBackground(
-            isExpandedLandscape = isExpandedLandscape,
-            collapseProgress = collapseProgress,
-        )
+        val endCenter = remember(isExpandedLandscape, viewportWidthPx, viewportHeightPx, targetPortraitCenter) {
+            if (isExpandedLandscape) {
+                Offset(viewportWidthPx * 0.21f, viewportHeightPx * 0.44f)
+            } else {
+                targetPortraitCenter
+            }
+        }
+        val endRadiusPx = remember(isExpandedLandscape, isCompactHeight, density) {
+            with(density) {
+                if (isExpandedLandscape) {
+                    if (isCompactHeight) 46.dp.toPx() else 74.dp.toPx()
+                } else {
+                    if (isCompactHeight) 19.5.dp.toPx() else 23.dp.toPx()
+                }
+            }
+        }
+        val collapseDurationMs = remember(startCenter, endCenter, viewportWidthPx, viewportHeightPx) {
+            val travelDistancePx = hypot(
+                (endCenter.x - startCenter.x).toDouble(),
+                (endCenter.y - startCenter.y).toDouble(),
+            ).toFloat()
+            OnboardingMotionSpec.computeCollapseDurationMs(
+                travelDistancePx = travelDistancePx,
+                viewportSpanPx = maxOf(viewportWidthPx, viewportHeightPx),
+            )
+        }
 
-        // 2. 单屏交互工作区（随坍缩末段错峰落位）
-        if (contentReveal > 0.001f) {
-            val formContent: @Composable () -> Unit = {
-                SingleScreenOnboardingForm(
-                    revealProgress = contentReveal,
-                    isCompactHeight = isCompactHeight,
-                    serverUrl = serverUrl,
-                    onServerUrlChange = { updated ->
-                        serverUrl = updated
-                        activeError = null
-                        val updatedNormalized = (
-                            OnboardingValidator.validateServerUrl(updated) as? UrlValidationResult.Valid
-                            )?.normalizedUrl
-                        val currentVerified = credentialState as? CredentialState.Verified
-                        if (currentVerified != null && currentVerified.token.baseUrl != updatedNormalized) {
-                            credentialState = CredentialState.Idle
-                        }
-                    },
-                    urlValidation = urlValidation,
-                    urlSubmitAttempted = urlSubmitAttempted,
-                    gatewayEditable = !isAuthorizing && !isLoginBusy,
-                    credentialButtonMode = credentialButtonMode,
-                    onAuthorizeClick = ::startInAppAuthorization,
-                    onOpenInBrowserClick = if (validNormalizedUrl != null && !isAuthorizing && !isLoginBusy) {
-                        ::startBrowserAuthorization
-                    } else {
-                        null
-                    },
-                    onCancelAuthorize = { cancelAuthorization(showNoCallbackError = false) },
-                    diagnosticPort = activeLoopbackPort,
-                    diagnosticConnectionCount = activeLoopbackConnections,
-                    activeError = activeError,
-                    loginButtonText = if (hasFailedLoginAttempt) {
-                        OnboardingStrings.ACTION_RETRY_LOGIN
-                    } else {
-                        OnboardingStrings.ACTION_LOGIN
-                    },
-                    loginEnabled = verifiedToken != null && !isAuthorizing && !isLoginBusy,
-                    loginButtonProgress = loginButtonProgress,
-                    onLoginClick = ::submitLogin,
+        // 开场动画分相驱动：原地生长 → GPU graphicsLayer 坍缩位移（420-520ms）+ 错峰显影
+        LaunchedEffect(introCompleted) {
+            if (introCompleted) {
+                growthProgress.snapTo(1f)
+                collapseProgress.snapTo(1f)
+                revealProgress.snapTo(1f)
+                return@LaunchedEffect
+            }
+            growthProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = OnboardingMotionSpec.INTRO_GROWTH_DURATION_MS,
+                    easing = LinearEasing,
+                ),
+            )
+            val revealJob = launch {
+                delay(OnboardingMotionSpec.INTRO_REVEAL_DELAY_MS)
+                revealProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = OnboardingMotionSpec.INTRO_REVEAL_DURATION_MS,
+                        easing = OnboardingMotionSpec.RevealEasing,
+                    ),
                 )
             }
+            collapseProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = collapseDurationMs,
+                    easing = OnboardingMotionSpec.CollapseEasing,
+                ),
+            )
+            revealJob.join()
+            introCompleted = true
+        }
 
-            if (isExpandedLandscape) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .imePadding(),
-                ) {
-                    LandscapeMonumentPane(
-                        emblemState = emblemState,
-                        isCompactHeight = isCompactHeight,
-                        revealProgress = contentReveal,
-                        modifier = Modifier
-                            .weight(0.42f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                            .padding(
-                                horizontal = 28.dp,
-                                vertical = if (isCompactHeight) 16.dp else 24.dp,
-                            ),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .weight(0.58f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState())
-                            .padding(
-                                horizontal = if (isCompactHeight) 24.dp else 36.dp,
-                                vertical = if (isCompactHeight) 16.dp else 24.dp,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .widthIn(max = 460.dp)
-                                .fillMaxWidth(),
-                        ) {
-                            formContent()
-                        }
+        // 1. 精密建筑底图（静态网格缓存，竖屏动画期零重绘）
+        ArchitecturalBlueprintBackground(
+            isExpandedLandscape = isExpandedLandscape,
+            collapseProgressProvider = { collapseProgress.value },
+        )
+
+        // 2. 单屏交互工作区（首帧即预挂载并隐藏于 graphicsLayer，避免位移中途突然插入表单造成卡顿掉帧）
+        val formContent: @Composable () -> Unit = {
+            SingleScreenOnboardingForm(
+                revealProgressProvider = { revealProgress.value },
+                isCompactHeight = isCompactHeight,
+                serverUrl = serverUrl,
+                onServerUrlChange = { updated ->
+                    serverUrl = updated
+                    urlSubmitAttempted = false
+                    activeError = null
+                    val updatedNormalized = (
+                        OnboardingValidator.validateServerUrl(updated) as? UrlValidationResult.Valid
+                        )?.normalizedUrl
+                    val currentVerified = credentialState as? CredentialState.Verified
+                    if (currentVerified != null && currentVerified.token.baseUrl != updatedNormalized) {
+                        credentialState = CredentialState.Idle
                     }
-                }
-            } else {
+                },
+                onUrlFocusChanged = { focused -> isUrlFocused = focused },
+                inputFeedback = inputFeedback,
+                gatewayEditable = introCompleted && !isAuthorizing && !isLoginBusy,
+                credentialButtonMode = credentialButtonMode,
+                onAuthorizeClick = ::startInAppAuthorization,
+                onOpenInBrowserClick = if (introCompleted && validNormalizedUrl != null && !isAuthorizing && !isLoginBusy) {
+                    ::startBrowserAuthorization
+                } else {
+                    null
+                },
+                onCancelAuthorize = { cancelAuthorization(showNoCallbackError = false) },
+                diagnosticPort = activeLoopbackPort,
+                diagnosticConnectionCount = activeLoopbackConnections,
+                activeError = activeError,
+                loginButtonText = if (hasFailedLoginAttempt) {
+                    OnboardingStrings.ACTION_RETRY_LOGIN
+                } else {
+                    OnboardingStrings.ACTION_LOGIN
+                },
+                loginEnabled = introCompleted && verifiedToken != null && !isAuthorizing && !isLoginBusy,
+                waveState = waveState,
+                convergeProgressProvider = { convergeProgress.value },
+                onWaveStarted = waveMachine::onWaveStarted,
+                onWaveCompleted = waveMachine::onWaveCompleted,
+                onLoginClick = ::submitLogin,
+            )
+        }
+
+        if (isExpandedLandscape) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+            ) {
+                LandscapeMonumentPane(
+                    emblemState = emblemState,
+                    isCompactHeight = isCompactHeight,
+                    collapseProgressProvider = { collapseProgress.value },
+                    revealProgressProvider = { revealProgress.value },
+                    modifier = Modifier
+                        .weight(0.42f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            horizontal = 28.dp,
+                            vertical = if (isCompactHeight) 16.dp else 24.dp,
+                        ),
+                )
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
-                        .imePadding(),
-                    contentAlignment = Alignment.TopCenter,
+                        .weight(0.58f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            horizontal = if (isCompactHeight) 24.dp else 36.dp,
+                            vertical = if (isCompactHeight) 16.dp else 24.dp,
+                        ),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(
+                    Box(
                         modifier = Modifier
-                            .widthIn(max = 480.dp)
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(
-                                start = horizontalPadding,
-                                end = horizontalPadding,
-                                top = topHeaderPadding,
-                                bottom = 24.dp,
-                            ),
+                            .widthIn(max = 460.dp)
+                            .fillMaxWidth(),
                     ) {
-                        PortraitArchitecturalHeader(
-                            emblemState = emblemState,
-                            emblemSize = portraitEmblemSize,
-                            revealProgress = contentReveal,
-                        )
-
-                        Spacer(modifier = Modifier.height(if (isCompactHeight) 14.dp else 20.dp))
-
-                        HorizontalDivider(
-                            thickness = 1.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(
-                                alpha = 0.65f * contentReveal,
-                            ),
-                        )
-
-                        Spacer(modifier = Modifier.height(if (isCompactHeight) 16.dp else 24.dp))
-
                         formContent()
                     }
                 }
             }
-        }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 480.dp)
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            start = horizontalPadding,
+                            end = horizontalPadding,
+                            top = topHeaderPadding,
+                            bottom = 24.dp,
+                        ),
+                ) {
+                    PortraitArchitecturalHeader(
+                        emblemState = emblemState,
+                        emblemSize = portraitEmblemSize,
+                        collapseProgressProvider = { collapseProgress.value },
+                        revealProgressProvider = { revealProgress.value },
+                    )
 
-        // 3. 开场几何生长与坍缩画布（无跳过按钮、无点击跳过，播完后移出组合树）
-        if (!introCompleted) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                StructuralIntroCanvas(
-                    progress = progress,
-                    isExpandedLandscape = isExpandedLandscape,
-                    isCompactHeight = isCompactHeight,
-                    targetPortraitCenter = targetPortraitCenter,
-                )
+                    Spacer(modifier = Modifier.height(if (isCompactHeight) 14.dp else 20.dp))
 
-                val wordmarkIn = ((progress - 0.56f) / 0.12f).coerceIn(0f, 1f)
-                val wordmarkOut = 1f - ((progress - 0.72f) / 0.12f).coerceIn(0f, 1f)
-                val wordmarkAlpha = wordmarkIn * wordmarkOut
-                if (wordmarkAlpha > 0.01f) {
-                    val wordmarkTopOffset = (min(scopeMaxWidth.value, scopeMaxHeight.value) * 0.56f)
-                        .coerceIn(148f, 232f)
-                        .dp
-                    // 抵消 letterSpacing 尾随空白与首尾字形光学重心偏差，仅整体右移按墨迹居中
-                    val wordmarkInkShiftPx = with(density) {
-                        2.4.sp.toPx() * 0.5f + 2.5.dp.toPx()
-                    }
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(top = wordmarkTopOffset)
-                            .graphicsLayer {
-                                alpha = wordmarkAlpha
-                                translationY = (1f - wordmarkIn) * 14f
-                            },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = OnboardingStrings.BRAND_CODE,
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontFamily = JetbrainsMono,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 2.4.sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.graphicsLayer {
-                                translationX = wordmarkInkShiftPx
-                            },
-                        )
-                        Text(
-                            text = OnboardingStrings.BRAND_SUBTITLE,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                letterSpacing = 1.2.sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.graphicsLayer {
+                            alpha = 0.65f * revealProgress.value
+                        },
+                    )
+
+                    Spacer(modifier = Modifier.height(if (isCompactHeight) 16.dp else 24.dp))
+
+                    formContent()
                 }
             }
+        }
+
+        // 3. 开场几何生长与 GPU 坍缩覆层（播完后移出组合树，期间零重组、零重排）
+        if (!introCompleted) {
+            StructuralIntroOverlay(
+                growthProgressProvider = { growthProgress.value },
+                collapseProgressProvider = { collapseProgress.value },
+                isExpandedLandscape = isExpandedLandscape,
+                viewportWidthPx = viewportWidthPx,
+                viewportHeightPx = viewportHeightPx,
+                startCenter = startCenter,
+                startRadiusPx = startRadiusPx,
+                endCenter = endCenter,
+                endRadiusPx = endRadiusPx,
+            )
         }
 
         // 4. 应用内 WebView 登录覆层（CredentialState.Authorizing 期间展示，成功/失败/取消后立即销毁并回到本屏）
@@ -685,18 +747,21 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
 private fun PortraitArchitecturalHeader(
     emblemState: EmblemVisualState,
     emblemSize: Dp,
-    revealProgress: Float,
+    collapseProgressProvider: () -> Float,
+    revealProgressProvider: () -> Float,
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val emblemAlpha = ((revealProgress - 0.25f) / 0.75f).coerceIn(0f, 1f)
-    val textAlpha = ((revealProgress - 0.15f) / 0.85f).coerceIn(0f, 1f)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(modifier = Modifier.graphicsLayer { alpha = emblemAlpha }) {
+        Box(
+            modifier = Modifier.graphicsLayer {
+                alpha = ((collapseProgressProvider() - 0.76f) / 0.24f).coerceIn(0f, 1f)
+            },
+        ) {
             HermesStructuralEmblem(
                 visualState = emblemState,
                 size = emblemSize,
@@ -706,6 +771,7 @@ private fun PortraitArchitecturalHeader(
             modifier = Modifier
                 .weight(1f)
                 .graphicsLayer {
+                    val textAlpha = ((revealProgressProvider() - 0.05f) / 0.80f).coerceIn(0f, 1f)
                     alpha = textAlpha
                     translationY = (1f - textAlpha) * 10f
                 },
@@ -737,13 +803,12 @@ private fun PortraitArchitecturalHeader(
 private fun LandscapeMonumentPane(
     emblemState: EmblemVisualState,
     isCompactHeight: Boolean,
-    revealProgress: Float,
+    collapseProgressProvider: () -> Float,
+    revealProgressProvider: () -> Float,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val density = LocalDensity.current
-    val emblemAlpha = ((revealProgress - 0.22f) / 0.78f).coerceIn(0f, 1f)
-    val metaAlpha = ((revealProgress - 0.35f) / 0.65f).coerceIn(0f, 1f)
     val wordmarkInkShiftPx = with(density) {
         2.0.sp.toPx() * 0.5f + 2.dp.toPx()
     }
@@ -753,7 +818,11 @@ private fun LandscapeMonumentPane(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Box(modifier = Modifier.graphicsLayer { alpha = emblemAlpha }) {
+        Box(
+            modifier = Modifier.graphicsLayer {
+                alpha = ((collapseProgressProvider() - 0.76f) / 0.24f).coerceIn(0f, 1f)
+            },
+        ) {
             HermesStructuralEmblem(
                 visualState = emblemState,
                 size = if (isCompactHeight) 104.dp else 168.dp,
@@ -764,6 +833,7 @@ private fun LandscapeMonumentPane(
 
         Column(
             modifier = Modifier.graphicsLayer {
+                val metaAlpha = ((revealProgressProvider() - 0.20f) / 0.75f).coerceIn(0f, 1f)
                 alpha = metaAlpha
                 translationY = (1f - metaAlpha) * 12f
             },
@@ -793,12 +863,12 @@ private fun LandscapeMonumentPane(
 
 @Composable
 private fun SingleScreenOnboardingForm(
-    revealProgress: Float,
+    revealProgressProvider: () -> Float,
     isCompactHeight: Boolean,
     serverUrl: String,
     onServerUrlChange: (String) -> Unit,
-    urlValidation: UrlValidationResult,
-    urlSubmitAttempted: Boolean,
+    onUrlFocusChanged: (Boolean) -> Unit,
+    inputFeedback: GatewayInputFeedback,
     gatewayEditable: Boolean,
     credentialButtonMode: CredentialButtonMode,
     onAuthorizeClick: () -> Unit,
@@ -809,32 +879,12 @@ private fun SingleScreenOnboardingForm(
     activeError: OnboardingErrorDisplay?,
     loginButtonText: String,
     loginEnabled: Boolean,
-    loginButtonProgress: HermesOnboardingProgress?,
+    waveState: LoginWaveState,
+    convergeProgressProvider: () -> Float,
+    onWaveStarted: () -> Unit,
+    onWaveCompleted: () -> Unit,
     onLoginClick: () -> Unit,
 ) {
-    val headingAlpha = (revealProgress / 0.55f).coerceIn(0f, 1f)
-    val fieldsAlpha = ((revealProgress - 0.16f) / 0.65f).coerceIn(0f, 1f)
-    val actionAlpha = ((revealProgress - 0.30f) / 0.70f).coerceIn(0f, 1f)
-
-    val trimmed = serverUrl.trim()
-    val typingSchemePrefix = !urlSubmitAttempted && trimmed.isNotEmpty() && (
-        "https://".startsWith(trimmed.lowercase()) ||
-            "http://".startsWith(trimmed.lowercase())
-        )
-    val urlError = when (urlValidation) {
-        is UrlValidationResult.Invalid -> !typingSchemePrefix
-        UrlValidationResult.Empty -> urlSubmitAttempted
-        is UrlValidationResult.Valid -> false
-    }
-    val urlReady = urlValidation is UrlValidationResult.Valid
-
-    val urlSupportingText = when {
-        urlError && urlValidation is UrlValidationResult.Invalid -> urlValidation.message
-        urlError -> OnboardingStrings.VALIDATION_URL_EMPTY
-        urlReady -> OnboardingStrings.GATEWAY_URL_READY
-        else -> OnboardingStrings.GATEWAY_URL_HINT
-    }
-
     var lastError by remember { mutableStateOf<OnboardingErrorDisplay?>(null) }
     SideEffect {
         if (activeError != null) lastError = activeError
@@ -846,6 +896,7 @@ private fun SingleScreenOnboardingForm(
     ) {
         Box(
             modifier = Modifier.graphicsLayer {
+                val headingAlpha = (revealProgressProvider() / 0.60f).coerceIn(0f, 1f)
                 alpha = headingAlpha
                 translationY = (1f - headingAlpha) * 14f
             },
@@ -860,12 +911,13 @@ private fun SingleScreenOnboardingForm(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer {
+                    val fieldsAlpha = ((revealProgressProvider() - 0.14f) / 0.68f).coerceIn(0f, 1f)
                     alpha = fieldsAlpha
                     translationY = (1f - fieldsAlpha) * 16f
                 },
-            verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 14.dp else 18.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 16.dp else 20.dp),
         ) {
-            // 字段一：目标网关（保留左侧服务器图标）
+            // 字段一：目标网关（固定高度，浮窗提示不占布局空间）
             ArchitecturalTextField(
                 value = serverUrl,
                 onValueChange = onServerUrlChange,
@@ -873,9 +925,9 @@ private fun SingleScreenOnboardingForm(
                 placeholder = OnboardingStrings.GATEWAY_URL_PLACEHOLDER,
                 leadingIcon = HugeIcons.ServerStack01,
                 enabled = gatewayEditable,
-                isError = urlError,
-                isSuccessHint = urlReady,
-                supportingText = urlSupportingText,
+                isError = inputFeedback.showErrorStyle,
+                floatingBadgeText = inputFeedback.floatingBadgeText,
+                onFocusChanged = onUrlFocusChanged,
                 useMonospace = true,
                 showClearButton = true,
                 keyboardOptions = KeyboardOptions(
@@ -891,7 +943,7 @@ private fun SingleScreenOnboardingForm(
                 ),
             )
 
-            // 字段二：登录凭据按钮（保留左侧圆形头像图标）
+            // 字段二：登录凭据按钮（固定高度，状态切换不引起下方登录按钮移位）
             ArchitecturalCredentialButton(
                 mode = credentialButtonMode,
                 onAuthorizeClick = onAuthorizeClick,
@@ -900,33 +952,15 @@ private fun SingleScreenOnboardingForm(
                 diagnosticPort = diagnosticPort,
                 diagnosticConnectionCount = diagnosticConnectionCount,
             )
-
-            // 错误反馈槽位（保留当前屏与输入，可随时重试；支持次要入口用系统浏览器打开）
-            AnimatedVisibility(
-                visible = activeError != null,
-                enter = fadeIn(tween(200)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
-            ) {
-                (activeError ?: lastError)?.let { error ->
-                    ArchitecturalErrorPanel(
-                        error = error,
-                        secondaryActionLabel = if (onOpenInBrowserClick != null) {
-                            OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER
-                        } else {
-                            null
-                        },
-                        onSecondaryAction = onOpenInBrowserClick,
-                    )
-                }
-            }
         }
 
-        // 登录按钮（全宽亮金色；点击后自身变为分段金色进度条 + 状态文字）
+        // 登录按钮（全宽亮金色；连接时内置脉冲涟漪波与固定居中状态文字）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 4.dp)
                 .graphicsLayer {
+                    val actionAlpha = ((revealProgressProvider() - 0.28f) / 0.72f).coerceIn(0f, 1f)
                     alpha = actionAlpha
                     translationY = (1f - actionAlpha) * 18f
                 },
@@ -934,9 +968,31 @@ private fun SingleScreenOnboardingForm(
             ArchitecturalLoginButton(
                 text = loginButtonText,
                 enabled = loginEnabled,
-                activeProgress = loginButtonProgress,
+                waveState = waveState,
+                convergeProgressProvider = convergeProgressProvider,
+                onWaveStarted = onWaveStarted,
+                onWaveCompleted = onWaveCompleted,
                 onClick = onLoginClick,
             )
+        }
+
+        // 错误诊断面板置于最末，出现或消失均不挤压上方输入区与按钮位置
+        AnimatedVisibility(
+            visible = activeError != null,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(150)),
+        ) {
+            (activeError ?: lastError)?.let { error ->
+                ArchitecturalErrorPanel(
+                    error = error,
+                    secondaryActionLabel = if (onOpenInBrowserClick != null) {
+                        OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER
+                    } else {
+                        null
+                    },
+                    onSecondaryAction = onOpenInBrowserClick,
+                )
+            }
         }
     }
 }

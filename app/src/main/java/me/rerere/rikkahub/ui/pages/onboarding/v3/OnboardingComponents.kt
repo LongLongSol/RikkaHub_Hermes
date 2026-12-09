@@ -1,16 +1,22 @@
 package me.rerere.rikkahub.ui.pages.onboarding.v3
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -22,6 +28,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -43,21 +50,33 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AlertCircle
@@ -92,9 +111,9 @@ internal data class OnboardingErrorDisplay(
 
 /**
  * 精密建筑输入框（用于「目标网关」字段）：
- * - 聚焦时边框加粗并点亮左上/右下直角工程角标
- * - 使用 heightIn(min = 56.dp)，在 1.3x 系统字体下不截断
- * - 内置 BringIntoViewRequester，软键盘弹出时自动滚入可视区
+ * - 布局高度恒定（固定 20dp 标签栏 + 6dp 间距 + 56dp 输入框），下方不挂提示文，绝不触发布局跳动；
+ * - 校验提示以小胶囊浮窗（overlay/badge）形式浮在输入框上方，由自定义 `Layout` 锚定，不占任何布局空间；
+ * - 边框粗细与直角工程角标均在 `drawWithContent` 绘制期渲染，避免聚焦/报错触发重排。
  */
 @Composable
 internal fun ArchitecturalTextField(
@@ -106,26 +125,29 @@ internal fun ArchitecturalTextField(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     isError: Boolean = false,
-    isSuccessHint: Boolean = false,
-    supportingText: String? = null,
+    floatingBadgeText: String? = null,
+    onFocusChanged: (Boolean) -> Unit = {},
     useMonospace: Boolean = false,
     showClearButton: Boolean = false,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val density = LocalDensity.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    val currentOnFocusChanged by rememberUpdatedState(onFocusChanged)
 
     LaunchedEffect(isFocused) {
+        currentOnFocusChanged(isFocused)
         if (isFocused) {
             delay(140)
             bringIntoViewRequester.bringIntoView()
         }
     }
 
-    val borderColor by animateColorAsState(
+    val borderColorState = animateColorAsState(
         targetValue = when {
             isError -> colorScheme.error
             isFocused -> colorScheme.primary
@@ -135,10 +157,10 @@ internal fun ArchitecturalTextField(
         animationSpec = tween(180),
         label = "field_border_color",
     )
-    val borderWidth by animateDpAsState(
-        targetValue = if (isFocused || isError) 1.5.dp else 1.dp,
+    val borderEmphasisState = animateFloatAsState(
+        targetValue = if (isFocused || isError) 1f else 0f,
         animationSpec = tween(180),
-        label = "field_border_width",
+        label = "field_border_emphasis",
     )
     val containerColor by animateColorAsState(
         targetValue = when {
@@ -159,12 +181,14 @@ internal fun ArchitecturalTextField(
         animationSpec = tween(180),
         label = "field_icon_tint",
     )
-    val cornerTickAlpha by animateFloatAsState(
-        targetValue = if (isFocused || isError) 1f else 0f,
-        animationSpec = tween(180),
-        label = "field_tick_alpha",
-    )
     val cornerTickColor = if (isError) colorScheme.error else colorScheme.primary
+
+    var lastBadgeText by remember { mutableStateOf("") }
+    SideEffect {
+        if (floatingBadgeText != null) {
+            lastBadgeText = floatingBadgeText
+        }
+    }
 
     val shape = RoundedCornerShape(10.dp)
     val textStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -172,156 +196,196 @@ internal fun ArchitecturalTextField(
         color = if (enabled) colorScheme.onSurface else colorScheme.onSurface.copy(alpha = 0.55f),
         fontSize = if (useMonospace) 15.sp else MaterialTheme.typography.bodyLarge.fontSize,
     )
+    val labelHeightPx = with(density) { 20.dp.roundToPx() }
+    val badgeSlidePx = with(density) { 4.dp.roundToPx() }
 
-    Column(
+    // 自定义 Layout 锚定浮窗：整体测量尺寸完全由字段本体决定，浮窗零占位且无 onGloballyPositioned 延迟
+    Layout(
         modifier = modifier
             .fillMaxWidth()
             .bringIntoViewRequester(bringIntoViewRequester),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.3.sp,
-                ),
-                color = when {
-                    isError -> colorScheme.error
-                    isFocused -> colorScheme.primary
-                    else -> colorScheme.onSurfaceVariant
-                },
-            )
-            if (isSuccessHint && !isError && supportingText != null) {
-                Text(
-                    text = supportingText,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = JetbrainsMono,
-                    ),
-                    color = colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clip(shape)
-                .background(containerColor)
-                .border(width = borderWidth, color = borderColor, shape = shape)
-                .drawWithContent {
-                    drawContent()
-                    if (cornerTickAlpha > 0.01f) {
-                        val arm = 8.dp.toPx()
-                        val stroke = 2.dp.toPx()
-                        val inset = 1.dp.toPx()
-                        val tickColor = cornerTickColor.copy(alpha = cornerTickAlpha)
-                        drawLine(tickColor, Offset(inset, inset), Offset(inset + arm, inset), stroke)
-                        drawLine(tickColor, Offset(inset, inset), Offset(inset, inset + arm), stroke)
-                        val r = size.width - inset
-                        val b = size.height - inset
-                        drawLine(tickColor, Offset(r, b), Offset(r - arm, b), stroke)
-                        drawLine(tickColor, Offset(r, b), Offset(r, b - arm), stroke)
-                    }
-                }
-                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Row(
+        content = {
+            // Child 0: 固定高度的字段主体（20dp 标签行 + 6dp 间距 + 56dp 输入框）
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = leadingIcon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-
                 Box(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(20.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    if (value.isEmpty()) {
-                        Text(
-                            text = placeholder,
-                            style = textStyle.copy(
-                                color = colorScheme.onSurfaceVariant.copy(alpha = 0.52f),
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.3.sp,
+                        ),
+                        color = when {
+                            isError -> colorScheme.error
+                            isFocused -> colorScheme.primary
+                            else -> colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clip(shape)
+                        .background(containerColor)
+                        .drawWithContent {
+                            drawContent()
+                            val emphasis = borderEmphasisState.value
+                            val strokeW = (1f + 0.5f * emphasis).dp.toPx()
+                            val halfStroke = strokeW * 0.5f
+                            val cornerPx = 10.dp.toPx()
+                            drawRoundRect(
+                                color = borderColorState.value,
+                                topLeft = Offset(halfStroke, halfStroke),
+                                size = Size(size.width - strokeW, size.height - strokeW),
+                                cornerRadius = CornerRadius(cornerPx, cornerPx),
+                                style = Stroke(width = strokeW),
+                            )
+                            if (emphasis > 0.01f) {
+                                val arm = 8.dp.toPx()
+                                val tickStroke = 2.dp.toPx()
+                                val inset = 1.dp.toPx()
+                                val tickColor = cornerTickColor.copy(alpha = emphasis)
+                                drawLine(tickColor, Offset(inset, inset), Offset(inset + arm, inset), tickStroke)
+                                drawLine(tickColor, Offset(inset, inset), Offset(inset, inset + arm), tickStroke)
+                                val r = size.width - inset
+                                val b = size.height - inset
+                                drawLine(tickColor, Offset(r, b), Offset(r - arm, b), tickStroke)
+                                drawLine(tickColor, Offset(r, b), Offset(r, b - arm), tickStroke)
+                            }
+                        }
+                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = enabled,
-                        singleLine = true,
-                        textStyle = textStyle,
-                        cursorBrush = SolidColor(if (isError) colorScheme.error else colorScheme.primary),
-                        keyboardOptions = keyboardOptions,
-                        keyboardActions = keyboardActions,
-                        interactionSource = interactionSource,
-                    )
-                }
-
-                if (showClearButton && value.isNotEmpty() && enabled) {
-                    IconButton(onClick = { onValueChange("") }) {
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Icon(
-                            imageVector = HugeIcons.Cancel01,
-                            contentDescription = OnboardingStrings.CLEAR_INPUT,
-                            tint = colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                            imageVector = leadingIcon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(20.dp),
                         )
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-            }
-        }
+                        Spacer(modifier = Modifier.width(12.dp))
 
-        if (supportingText != null && !(isSuccessHint && !isError)) {
-            Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(horizontal = 2.dp),
-            ) {
-                if (isError) {
-                    Icon(
-                        imageVector = HugeIcons.AlertCircle,
-                        contentDescription = null,
-                        tint = colorScheme.error,
-                        modifier = Modifier
-                            .padding(top = 1.dp)
-                            .size(14.dp),
-                    )
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (value.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = textStyle.copy(
+                                        color = colorScheme.onSurfaceVariant.copy(alpha = 0.52f),
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            BasicTextField(
+                                value = value,
+                                onValueChange = onValueChange,
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = enabled,
+                                singleLine = true,
+                                textStyle = textStyle,
+                                cursorBrush = SolidColor(if (isError) colorScheme.error else colorScheme.primary),
+                                keyboardOptions = keyboardOptions,
+                                keyboardActions = keyboardActions,
+                                interactionSource = interactionSource,
+                            )
+                        }
+
+                        if (showClearButton && value.isNotEmpty() && enabled) {
+                            IconButton(onClick = { onValueChange("") }) {
+                                Icon(
+                                    imageVector = HugeIcons.Cancel01,
+                                    contentDescription = OnboardingStrings.CLEAR_INPUT,
+                                    tint = colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                    }
                 }
-                Text(
-                    text = supportingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) colorScheme.error else colorScheme.onSurfaceVariant,
-                )
             }
+
+            // Child 1: 浮在输入框上方的小胶囊浮窗（不占布局空间）
+            Box(modifier = Modifier.zIndex(2f)) {
+                AnimatedVisibility(
+                    visible = floatingBadgeText != null,
+                    enter = fadeIn(tween(180)) + slideInVertically(
+                        animationSpec = tween(180, easing = OnboardingMotionSpec.CollapseEasing),
+                        initialOffsetY = { badgeSlidePx },
+                    ),
+                    exit = fadeOut(tween(140)) + slideOutVertically(
+                        animationSpec = tween(140),
+                        targetOffsetY = { badgeSlidePx },
+                    ),
+                ) {
+                    val displayedText = floatingBadgeText ?: lastBadgeText
+                    if (displayedText.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, colorScheme.error.copy(alpha = 0.30f)),
+                            shadowElevation = 1.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.AlertCircle,
+                                    contentDescription = null,
+                                    tint = colorScheme.error,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = displayedText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colorScheme.error,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        val fieldPlaceable = measurables[0].measure(constraints)
+        val badgePlaceable = measurables[1].measure(
+            constraints.copy(minWidth = 0, minHeight = 0),
+        )
+        layout(fieldPlaceable.width, fieldPlaceable.height) {
+            fieldPlaceable.placeRelative(0, 0)
+            val badgeX = (fieldPlaceable.width - badgePlaceable.width).coerceAtLeast(0)
+            val badgeY = ((labelHeightPx - badgePlaceable.height) / 2).coerceAtMost(0)
+            badgePlaceable.placeRelative(badgeX, badgeY)
         }
     }
 }
 
 /**
  * 字段二「登录凭据」按钮（非输入框）：
- * - 左侧固定保留圆形头像图标 [HugeIcons.UserCircle]
- * - 初始 LOCKED：灰色、不可点
- * - 网关有效后 READY：底色与目标网关输入框同档（surfaceContainerLow），明显区分于下方亮金色「登录」按钮
- * - 授权等待 AUTHORIZING：同档底色 + 细线高亮，右侧提供「取消」出口，绝不卡死
- * - 授权回来 VERIFIED：文案变「登录凭据已验证」并退回灰色不可点，表示该动作已完成
+ * - 高度恒定（20dp 固定标签栏 + 6dp 间距 + 56dp 按钮本体），所有状态间切换零高度跳动；
+ * - 左侧固定保留圆形头像图标 [HugeIcons.UserCircle]；
+ * - 授权等待期的回环诊断信息收拢至顶部标签栏右侧，不额外撑开下方高度。
  */
 @Composable
 internal fun ArchitecturalCredentialButton(
@@ -382,19 +446,15 @@ internal fun ArchitecturalCredentialButton(
         CredentialButtonMode.AUTHORIZING -> OnboardingStrings.CREDENTIAL_WAITING
         CredentialButtonMode.VERIFIED -> OnboardingStrings.CREDENTIAL_VERIFIED
     }
-    val supportingHint = when (mode) {
-        CredentialButtonMode.LOCKED -> OnboardingStrings.CREDENTIAL_HINT_LOCKED
-        CredentialButtonMode.READY -> OnboardingStrings.CREDENTIAL_HINT_READY
-        CredentialButtonMode.AUTHORIZING -> null
-        CredentialButtonMode.VERIFIED -> null
-    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -409,19 +469,35 @@ internal fun ArchitecturalCredentialButton(
                 } else {
                     colorScheme.onSurfaceVariant
                 },
+                maxLines = 1,
             )
-            if (mode == CredentialButtonMode.READY && onOpenInBrowserClick != null) {
-                Text(
-                    text = OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    color = colorScheme.primary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable(role = Role.Button, onClick = onOpenInBrowserClick)
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                )
+            when {
+                mode == CredentialButtonMode.READY && onOpenInBrowserClick != null -> {
+                    Text(
+                        text = OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colorScheme.primary,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(role = Role.Button, onClick = onOpenInBrowserClick)
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
+                }
+                mode == CredentialButtonMode.AUTHORIZING && diagnosticPort != null -> {
+                    Text(
+                        text = "${HermesLoopbackListener.LOOPBACK_HOST}:$diagnosticPort · " +
+                            "${OnboardingStrings.WEBVIEW_AUTH_CONNECTIONS_PREFIX} $diagnosticConnectionCount",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetbrainsMono,
+                        ),
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 
@@ -472,7 +548,7 @@ internal fun ArchitecturalCredentialButton(
                     ),
                     color = contentColor,
                     modifier = Modifier.weight(1f),
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
 
@@ -510,31 +586,11 @@ internal fun ArchitecturalCredentialButton(
                 }
             }
         }
-
-        if (supportingHint != null) {
-            Text(
-                text = supportingHint,
-                style = MaterialTheme.typography.bodySmall,
-                color = colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 2.dp),
-            )
-        } else if (mode == CredentialButtonMode.AUTHORIZING && diagnosticPort != null) {
-            Text(
-                text = "${OnboardingStrings.WEBVIEW_AUTH_LOOPBACK_PREFIX} " +
-                    "${HermesLoopbackListener.LOOPBACK_HOST}:$diagnosticPort · " +
-                    "${OnboardingStrings.WEBVIEW_AUTH_CONNECTIONS_PREFIX} $diagnosticConnectionCount",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = JetbrainsMono,
-                ),
-                color = colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 2.dp),
-            )
-        }
     }
 }
 
 /**
- * 错误诊断面板：保留在当前屏、不清空已填地址，支持授权错误与连接错误两种来源。
+ * 错误诊断面板：保留在登录按钮下方，出现/消失不改变输入框、凭据按钮与登录按钮位置。
  */
 @Composable
 internal fun ArchitecturalErrorPanel(
@@ -630,20 +686,26 @@ internal fun ArchitecturalErrorPanel(
 
 /**
  * 全宽亮金色登录按钮：
- * - 常态：亮金色（primary）全宽主按钮（凭据未验证时为灰态不可点）
- * - 连接中 / 就绪：按钮自身平滑变形为内置连接条（左：分段式金色进度条，右：状态文字），不另起独立进度框
+ * - 常态：亮金色（primary）全宽主按钮（凭据未验证时为灰态不可点）；
+ * - 连接中（PULSING）：内置底边脉冲涟漪波（每波 900ms + 间隔 250ms，`infiniteRepeatable` 循环），
+ *   由波形动画驱动 `onWaveStarted` / `onWaveCompleted` 推进状态机波次；
+ * - 合拢中（CONVERGING，320ms）：所有波向中心回收增亮；
+ * - 阶段文字（`stage.statusLabel`）固定居中与字号，不随波形摆动或缩放。
  */
 @Composable
 internal fun ArchitecturalLoginButton(
     text: String,
     enabled: Boolean,
-    activeProgress: HermesOnboardingProgress?,
+    waveState: LoginWaveState,
+    convergeProgressProvider: () -> Float,
+    onWaveStarted: () -> Unit,
+    onWaveCompleted: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(12.dp)
-    val inProgress = activeProgress != null
+    val inProgress = waveState.isBusy
 
     AnimatedContent(
         targetState = inProgress,
@@ -652,35 +714,56 @@ internal fun ArchitecturalLoginButton(
         label = "login_button_morph",
     ) { connecting ->
         if (connecting) {
-            val stage = activeProgress ?: HermesOnboardingProgress.HANDSHAKING
-            val isReady = stage == HermesOnboardingProgress.READY
+            val stage = waveState.stage ?: HermesOnboardingProgress.HANDSHAKING
+            val isConvergingOrAfter = waveState.isConverging || waveState.isExitingOrCompleted
+            val borderColor by animateColorAsState(
+                targetValue = if (isConvergingOrAfter) {
+                    colorScheme.primary
+                } else {
+                    colorScheme.primary.copy(alpha = 0.56f)
+                },
+                animationSpec = tween(220),
+                label = "login_wave_border",
+            )
 
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 54.dp),
+                    .height(54.dp),
                 shape = shape,
                 color = colorScheme.surfaceContainerLow,
                 border = BorderStroke(
-                    width = if (isReady) 1.5.dp else 1.2.dp,
-                    color = colorScheme.primary.copy(alpha = if (isReady) 0.9f else 0.55f),
+                    width = if (isConvergingOrAfter) 1.6.dp else 1.2.dp,
+                    color = borderColor,
                 ),
             ) {
-                Row(
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        .fillMaxSize()
+                        .clip(shape),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    SegmentedLoginProgressTrack(
-                        progress = stage.fraction,
-                        isReady = isReady,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (waveState.isPulsing) {
+                        PulseWaveClockDriver(
+                            sessionId = waveState.sessionId,
+                            onWaveStarted = onWaveStarted,
+                            onWaveCompleted = onWaveCompleted,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        PulseWaveLoginCanvas(
+                            cyclePhaseProvider = { 0f },
+                            isConverging = true,
+                            convergeProgressProvider = convergeProgressProvider,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    // 阶段文字固定居中与字号，绝不随脉冲波位移或缩放
                     AnimatedContent(
                         targetState = stage.statusLabel,
-                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
+                        contentAlignment = Alignment.Center,
                         label = "login_stage_text",
                     ) { statusText ->
                         Text(
@@ -688,9 +771,9 @@ internal fun ArchitecturalLoginButton(
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontFamily = JetbrainsMono,
                                 fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.5.sp,
+                                letterSpacing = 0.6.sp,
                             ),
-                            color = colorScheme.primary,
+                            color = colorScheme.onSurface,
                             maxLines = 1,
                         )
                     }
@@ -702,7 +785,7 @@ internal fun ArchitecturalLoginButton(
                 enabled = enabled,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 54.dp),
+                    .height(54.dp),
                 shape = shape,
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -731,5 +814,63 @@ internal fun ArchitecturalLoginButton(
                 }
             }
         }
+    }
+}
+
+/**
+ * 脉冲波周期驱动器：
+ * 通过 `infiniteRepeatable(tween(WAVE_CYCLE_MS, LinearEasing))` 驱动每波 900ms + 间隔 250ms 的循环，
+ * 并在波扩散完毕及回绕起点时回调状态机推进 `waveIndex` / `wavesCompleted`。
+ */
+@Composable
+private fun PulseWaveClockDriver(
+    sessionId: Int,
+    onWaveStarted: () -> Unit,
+    onWaveCompleted: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val currentOnWaveStarted by rememberUpdatedState(onWaveStarted)
+    val currentOnWaveCompleted by rememberUpdatedState(onWaveCompleted)
+
+    key(sessionId) {
+        val infinite = rememberInfiniteTransition(label = "login_pulse_wave")
+        val cyclePhaseState = infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = OnboardingMotionSpec.WAVE_CYCLE_MS,
+                    easing = LinearEasing,
+                ),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "login_wave_cycle",
+        )
+
+        LaunchedEffect(sessionId) {
+            var lastPhase = 0f
+            var completedThisLap = false
+            snapshotFlow { cyclePhaseState.value }.collect { phase ->
+                if (phase < lastPhase - 0.25f) {
+                    if (!completedThisLap) {
+                        currentOnWaveCompleted()
+                    }
+                    completedThisLap = false
+                    currentOnWaveStarted()
+                }
+                if (!completedThisLap && phase >= OnboardingMotionSpec.WAVE_ACTIVE_FRACTION) {
+                    completedThisLap = true
+                    currentOnWaveCompleted()
+                }
+                lastPhase = phase
+            }
+        }
+
+        PulseWaveLoginCanvas(
+            cyclePhaseProvider = { cyclePhaseState.value },
+            isConverging = false,
+            convergeProgressProvider = { 0f },
+            modifier = modifier,
+        )
     }
 }

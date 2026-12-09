@@ -8,12 +8,10 @@ internal object OnboardingStrings {
     const val BRAND_SUBTITLE = "客户端接入引导"
 
     const val PAGE_TITLE = "接入 Hermes 网关"
-    const val PAGE_SUBTITLE = "填写目标网关地址、获取登录凭据，随后连接进入工作台。"
+    const val PAGE_SUBTITLE = "输入网关地址并授权凭据，即可接入工作台。"
 
     const val GATEWAY_URL_LABEL = "目标网关"
     const val GATEWAY_URL_PLACEHOLDER = "https://hermes.example.com"
-    const val GATEWAY_URL_HINT = "支持 http:// 或 https://，可附带端口号"
-    const val GATEWAY_URL_READY = "地址格式有效"
     const val CLEAR_INPUT = "清空输入"
 
     const val CREDENTIAL_LABEL = "登录凭据"
@@ -21,8 +19,6 @@ internal object OnboardingStrings {
     const val CREDENTIAL_WAITING = "等待登录授权…"
     const val CREDENTIAL_CANCEL = "取消"
     const val CREDENTIAL_VERIFIED = "登录凭据已验证"
-    const val CREDENTIAL_HINT_LOCKED = "请先填写有效的目标网关地址"
-    const val CREDENTIAL_HINT_READY = "将在应用内打开网关登录页完成安全授权，客户端不保存密码"
     const val CREDENTIAL_OPEN_IN_BROWSER = "用系统浏览器打开"
 
     const val WEBVIEW_AUTH_TITLE = "网关登录"
@@ -36,12 +32,12 @@ internal object OnboardingStrings {
     const val ACTION_LOGIN = "登录"
     const val ACTION_RETRY_LOGIN = "重试登录"
 
-    const val VALIDATION_URL_EMPTY = "请输入目标网关地址"
-    const val VALIDATION_URL_WHITESPACE = "地址中不能包含空格或换行"
-    const val VALIDATION_URL_BRACKETS = "地址中包含多余的括号字符"
-    const val VALIDATION_URL_MISSING_SCHEME = "请以 http:// 或 https:// 开头"
-    const val VALIDATION_URL_UNSUPPORTED_SCHEME = "仅支持 http:// 或 https:// 协议"
-    const val VALIDATION_URL_INVALID = "无法解析该地址，请检查主机名与端口"
+    const val VALIDATION_URL_EMPTY = "请填网关地址"
+    const val VALIDATION_URL_WHITESPACE = "不能含空格"
+    const val VALIDATION_URL_BRACKETS = "含非法括号"
+    const val VALIDATION_URL_MISSING_SCHEME = "需 http:// 或 https://"
+    const val VALIDATION_URL_UNSUPPORTED_SCHEME = "仅支持 http:// 或 https://"
+    const val VALIDATION_URL_INVALID = "地址格式无效"
 
     const val ERROR_NO_BROWSER_CALLBACK_TITLE = "未收到浏览器授权回调"
     const val ERROR_NO_BROWSER_CALLBACK_GUIDANCE =

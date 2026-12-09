@@ -27,6 +27,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import me.rerere.rikkahub.ui.pages.onboarding.v3.OnboardingScreen
+import me.rerere.rikkahub.ui.pages.onboarding.v3.OnboardingTransitionHost
 import me.rerere.rikkahub.data.hermes.shouldShowOnboarding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -314,12 +315,31 @@ class RouteActivity : ComponentActivity() {
     fun AppRoutes() {
         val toastState = rememberToasterState()
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
-        // 首次安装：先接管 Hermes 网关，连上再进主界面。
-        var onboardingCleared by remember { mutableStateOf(false) }
-        if (!onboardingCleared && shouldShowOnboarding(settings)) {
-            OnboardingScreen(onCompleted = { onboardingCleared = true })
-            return
+        // 首次安装：先接管 Hermes 网关，等三波节拍与 320ms 合拢 + 380ms 退场衔接完成后再卸下引导页。
+        val needsOnboarding = shouldShowOnboarding(settings)
+        var onboardingLatched by remember { mutableStateOf(false) }
+        var onboardingExiting by remember { mutableStateOf(false) }
+        var onboardingFinished by remember { mutableStateOf(false) }
+        LaunchedEffect(needsOnboarding, onboardingFinished) {
+            if (needsOnboarding && !onboardingFinished) {
+                onboardingLatched = true
+            }
         }
+        val showOnboarding = (needsOnboarding || onboardingLatched) && !onboardingFinished
+        OnboardingTransitionHost(
+            showOnboarding = showOnboarding,
+            isExiting = onboardingExiting,
+            onExitCompleted = {
+                onboardingFinished = true
+                onboardingLatched = false
+            },
+            onboardingContent = {
+                OnboardingScreen(
+                    onCompleted = { onboardingFinished = true },
+                    onBeginExitTransition = { onboardingExiting = true },
+                )
+            },
+            mainContent = {
         val tts = rememberCustomTtsState()
         val asr = rememberCustomAsrState()
         val eventBus = koinInject<AppEventBus>()
@@ -678,6 +698,8 @@ class RouteActivity : ComponentActivity() {
                 }
             }
         }
+            },
+        )
     }
 }
 
