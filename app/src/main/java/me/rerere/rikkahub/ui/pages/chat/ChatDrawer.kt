@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -164,6 +165,7 @@ private const val DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS = 3
 private val DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT =
     DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT * DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
 private const val DRAWER_ASSISTANT_EXPAND_ANIM_MS = 200
+private val DRAWER_BOTTOM_BAR_SPACING = 8.dp
 
 private data class PendingArchiveSession(
     val sessionId: String,
@@ -683,31 +685,51 @@ fun ChatDrawerContent(
 
             var pullRefreshing by remember { mutableStateOf(false) }
             val pullToRefreshState = rememberPullToRefreshState()
-            PullToRefreshBox(
-                isRefreshing = pullRefreshing,
-                onRefresh = {
-                    if (pullRefreshing) return@PullToRefreshBox
-                    scope.launch {
-                        pullRefreshing = true
-                        try {
-                            drawerVm.refreshConversations()
-                            conversations.refresh()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            Log.w("ChatDrawer", "Pull-to-refresh conversations failed", e)
-                        } finally {
-                            pullRefreshing = false
-                        }
-                    }
-                },
-                state = pullToRefreshState,
+            var assistantCandidatesExpanded by remember { mutableStateOf(false) }
+            val openBot = { openHermesBot() }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    ConversationList(
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    // 候选块宽度严格对齐内容列（底部助手胶囊宽度），排除右侧间距 + 「…」/设置列 + 右侧内边距
+                    val candidateContentWidth = (
+                        maxWidth -
+                            DrawerTrailingEndPadding * 2 -
+                            DrawerTrailingButtonSize -
+                            DRAWER_BOTTOM_BAR_SPACING
+                        ).coerceAtLeast(0.dp)
+
+                    PullToRefreshBox(
+                        isRefreshing = pullRefreshing,
+                        onRefresh = {
+                            if (pullRefreshing) return@PullToRefreshBox
+                            scope.launch {
+                                pullRefreshing = true
+                                try {
+                                    drawerVm.refreshConversations()
+                                    conversations.refresh()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Throwable) {
+                                    Log.w("ChatDrawer", "Pull-to-refresh conversations failed", e)
+                                } finally {
+                                    pullRefreshing = false
+                                }
+                            }
+                        },
+                        state = pullToRefreshState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(bottom = 8.dp),
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            ConversationList(
                         conversations = conversations,
                         listState = conversationListState,
                         pinned = pinned,
@@ -1020,34 +1042,52 @@ fun ChatDrawerContent(
                     )
                 }
             }
-                }
-            }
+                        }
+                    }
 
-            var assistantCandidatesExpanded by remember { mutableStateOf(false) }
-            val openBot = { openHermesBot() }
-            Column(modifier = Modifier.fillMaxWidth()) {
-                AnimatedVisibility(
-                    visible = assistantCandidatesExpanded,
-                    enter = expandVertically(
-                        expandFrom = Alignment.Bottom,
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                    ) + fadeIn(
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                    ),
-                    exit = shrinkVertically(
-                        shrinkTowards = Alignment.Bottom,
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                    ) + fadeOut(
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                    ),
-                ) {
-                    DrawerAssistantCandidatePanel(
-                        settings = settings,
-                        onClickCandidate = { assistant ->
-                            assistantCandidatesExpanded = false
-                            if (assistant.id == settings.assistantId || assistant.id == hermesBot?.id) {
-                                openBot()
-                            } else {
+                    // 仅在左下内容列展开，右侧（「…」列 + 右侧内边距）不绘制任何元素，让底层对话列表自然可见
+                    AnimatedVisibility(
+                        visible = assistantCandidatesExpanded,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .width(DrawerTrailingEndPadding + candidateContentWidth),
+                        enter = expandVertically(
+                            expandFrom = Alignment.Bottom,
+                            animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                        ) + fadeIn(
+                            animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                        ),
+                        exit = shrinkVertically(
+                            shrinkTowards = Alignment.Bottom,
+                            animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                        ) + fadeOut(
+                            animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                        ),
+                    ) {
+                        DrawerAssistantCandidatePanel(
+                            settings = settings,
+                            onClickCandidate = { assistant ->
+                                assistantCandidatesExpanded = false
+                                if (assistant.id == settings.assistantId || assistant.id == hermesBot?.id) {
+                                    openBot()
+                                } else {
+                                    val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
+                                    scope.launch {
+                                        updateJob.join()
+                                        val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                                            Uuid.random()
+                                        } else {
+                                            repo.getConversationsOfAssistant(assistant.id)
+                                                .first()
+                                                .firstOrNull()
+                                                ?.id ?: Uuid.random()
+                                        }
+                                        navigateToChatPage(navController, id)
+                                    }
+                                }
+                            },
+                            onSwitchAssistant = { assistant ->
+                                assistantCandidatesExpanded = false
                                 val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
                                 scope.launch {
                                     updateJob.join()
@@ -1061,41 +1101,31 @@ fun ChatDrawerContent(
                                     }
                                     navigateToChatPage(navController, id)
                                 }
-                            }
-                        },
-                        onSwitchAssistant = { assistant ->
-                            assistantCandidatesExpanded = false
-                            val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
-                            scope.launch {
-                                updateJob.join()
-                                val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                                    Uuid.random()
-                                } else {
-                                    repo.getConversationsOfAssistant(assistant.id)
-                                        .first()
-                                        .firstOrNull()
-                                        ?.id ?: Uuid.random()
+                            },
+                            onOpenAssistantSettings = { assistant ->
+                                assistantCandidatesExpanded = false
+                                if (assistant.id != settings.assistantId) {
+                                    vm.updateSettings { it.copy(assistantId = assistant.id) }
                                 }
-                                navigateToChatPage(navController, id)
-                            }
-                        },
-                        onOpenAssistantSettings = { assistant ->
-                            assistantCandidatesExpanded = false
-                            if (assistant.id != settings.assistantId) {
-                                vm.updateSettings { it.copy(assistantId = assistant.id) }
-                            }
-                            onCloseDrawer()
-                            SettingPageNavigationHint.requestFocusModelServices()
-                            navController.navigate(Screen.Setting)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = DrawerTrailingEndPadding),
-                    )
+                                onCloseDrawer()
+                                SettingPageNavigationHint.requestFocusModelServices()
+                                navController.navigate(Screen.Setting)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(DrawerDefaults.modalContainerColor)
+                                .clickable(
+                                    interactionSource = null,
+                                    indication = null,
+                                    onClick = {},
+                                )
+                                .padding(start = DrawerTrailingEndPadding),
+                        )
+                    }
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(DRAWER_BOTTOM_BAR_SPACING),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2499,7 +2529,7 @@ private fun DrawerAssistantCandidatePanel(
         )
     }
 
-    // 与抽屉同底色（透明），无卡片/无阴影，高度严格等于 候选行数 × 44dp + 4dp 上下内边距（>3 项封顶 132dp 并内部滚动）
+    // 与抽屉同底色、无卡片/无阴影，宽度由外部约束在内容列内，高度严格等于 候选行数 × 44dp + 4dp 上下内边距（>3 项封顶 132dp 并内部滚动）
     Column(modifier = modifier) {
         HorizontalDivider(
             thickness = 0.5.dp,
@@ -2528,7 +2558,7 @@ private fun DrawerAssistantCandidatePanel(
                         .height(DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT)
                         .clip(MaterialTheme.shapes.medium)
                         .clickable { onClickCandidate(assistant) }
-                        .padding(start = 8.dp, end = 0.dp),
+                        .padding(start = 8.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
