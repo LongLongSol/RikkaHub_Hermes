@@ -5,6 +5,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,11 +49,13 @@ internal data class LoopbackCallbackPayload(
  */
 internal class HermesLoopbackListener private constructor(
     private val serverSocket: ServerSocket,
+    private val onConnectionAccepted: ((Int) -> Unit)? = null,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
     private val callbackClaimed = AtomicBoolean(false)
     private val acceptedConnections = AtomicInteger(0)
+    private val _acceptedConnectionCount = MutableStateFlow(0)
     private val workerThreadIndex = AtomicInteger(0)
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val acceptThread = AtomicReference<Thread?>(null)
@@ -61,6 +66,7 @@ internal class HermesLoopbackListener private constructor(
     val redirectUri: String = "http://$LOOPBACK_HOST:$port$CALLBACK_PATH"
     val acceptedConnectionCount: Int
         get() = acceptedConnections.get()
+    val acceptedConnectionCountFlow: StateFlow<Int> = _acceptedConnectionCount.asStateFlow()
 
     private val workerPool = ThreadPoolExecutor(
         WORKER_POOL_SIZE,
@@ -164,10 +170,12 @@ internal class HermesLoopbackListener private constructor(
 
             consecutiveErrors = 0
             val connId = acceptedConnections.incrementAndGet()
+            _acceptedConnectionCount.value = connId
+            runCatching { onConnectionAccepted?.invoke(connId) }
             try {
                 workerPool.execute { handleConnection(connId, client) }
             } catch (_: RejectedExecutionException) {
-                logDebug("conn #$connId path=<none> action=pool_shutdown -> close")
+                logDebug("conn #$connId path=<none> action=pool_shutdown -> close (total=$connId)")
                 runCatching { client.close() }
                 break
             }
@@ -190,9 +198,14 @@ internal class HermesLoopbackListener private constructor(
 
     private fun handleConnection(connId: Int, client: Socket) {
         var winningPayload: LoopbackCallbackPayload? = null
+        var parsedPath = "<none>"
         activeClientSockets.add(client)
         try {
             if (closed.get()) {
+                logDebug(
+                    "conn #$connId path=$parsedPath action=listener_closed -> close " +
+                        "(total=${acceptedConnections.get()})",
+                )
                 return
             }
             client.soTimeout = CLIENT_READ_TIMEOUT_MS
@@ -250,6 +263,7 @@ internal class HermesLoopbackListener private constructor(
             }
 
             val (path, query) = extractPathAndQuery(target)
+            parsedPath = path
 
             val headersCompleted = readRemainingHeaders(
                 reader = reader,
@@ -352,12 +366,10 @@ internal class HermesLoopbackListener private constructor(
                     "error=${error ?: "none"}) -> 200 (total=${acceptedConnections.get()})",
             )
         } catch (e: IOException) {
-            if (!closed.get()) {
-                logDebug(
-                    "conn #$connId action=io_error(${e.javaClass.simpleName}: ${e.message}) " +
-                        "(total=${acceptedConnections.get()})",
-                )
-            }
+            logDebug(
+                "conn #$connId path=$parsedPath action=io_error(${e.javaClass.simpleName}: ${e.message}) " +
+                    "-> close (total=${acceptedConnections.get()})",
+            )
         } finally {
             activeClientSockets.remove(client)
             runCatching { client.close() }
@@ -448,8 +460,8 @@ internal class HermesLoopbackListener private constructor(
 
     companion object {
         private const val LOG_TAG = "HermesLoopback"
-        private const val LOOPBACK_HOST = "127.0.0.1"
-        private const val CALLBACK_PATH = "/callback"
+        const val LOOPBACK_HOST = "127.0.0.1"
+        const val CALLBACK_PATH = "/callback"
         private const val BACKLOG = 16
         private const val CLIENT_READ_TIMEOUT_MS = 300
         private const val WORKER_POOL_SIZE = 16
@@ -460,9 +472,13 @@ internal class HermesLoopbackListener private constructor(
 
         fun bindRandomPort(
             onPortBound: ((Int) -> Unit)? = null,
+            onConnectionAccepted: ((Int) -> Unit)? = null,
         ): HermesLoopbackListener {
             val socket = ServerSocket(0, BACKLOG, InetAddress.getByName(LOOPBACK_HOST))
-            return HermesLoopbackListener(socket).also { listener ->
+            return HermesLoopbackListener(
+                serverSocket = socket,
+                onConnectionAccepted = onConnectionAccepted,
+            ).also { listener ->
                 runCatching { onPortBound?.invoke(listener.port) }
             }
         }

@@ -8,7 +8,7 @@ internal object OnboardingStrings {
     const val BRAND_SUBTITLE = "客户端接入引导"
 
     const val PAGE_TITLE = "接入 Hermes 网关"
-    const val PAGE_SUBTITLE = "填写目标网关地址、在浏览器获取登录凭据，随后连接进入工作台。"
+    const val PAGE_SUBTITLE = "填写目标网关地址、获取登录凭据，随后连接进入工作台。"
 
     const val GATEWAY_URL_LABEL = "目标网关"
     const val GATEWAY_URL_PLACEHOLDER = "https://hermes.example.com"
@@ -18,11 +18,20 @@ internal object OnboardingStrings {
 
     const val CREDENTIAL_LABEL = "登录凭据"
     const val CREDENTIAL_FETCH = "点击获取登录凭据"
-    const val CREDENTIAL_WAITING = "等待浏览器授权…"
+    const val CREDENTIAL_WAITING = "等待登录授权…"
     const val CREDENTIAL_CANCEL = "取消"
     const val CREDENTIAL_VERIFIED = "登录凭据已验证"
     const val CREDENTIAL_HINT_LOCKED = "请先填写有效的目标网关地址"
-    const val CREDENTIAL_HINT_READY = "将打开系统浏览器完成安全授权，客户端不保存密码"
+    const val CREDENTIAL_HINT_READY = "将在应用内打开网关登录页完成安全授权，客户端不保存密码"
+    const val CREDENTIAL_OPEN_IN_BROWSER = "用系统浏览器打开"
+
+    const val WEBVIEW_AUTH_TITLE = "网关登录"
+    const val WEBVIEW_AUTH_EXCHANGING = "正在验证登录凭据…"
+    const val WEBVIEW_AUTH_CLOSE = "关闭"
+    const val WEBVIEW_AUTH_RELOAD = "刷新"
+    const val WEBVIEW_AUTH_RETRY = "重试"
+    const val WEBVIEW_AUTH_CONNECTIONS_PREFIX = "连接"
+    const val WEBVIEW_AUTH_LOOPBACK_PREFIX = "回环监听"
 
     const val ACTION_LOGIN = "登录"
     const val ACTION_RETRY_LOGIN = "重试登录"

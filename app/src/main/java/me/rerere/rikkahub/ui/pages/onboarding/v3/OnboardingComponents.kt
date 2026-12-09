@@ -66,6 +66,7 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Connect
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.UserCircle
+import me.rerere.rikkahub.data.hermes.auth.HermesLoopbackListener
 import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 
@@ -328,6 +329,9 @@ internal fun ArchitecturalCredentialButton(
     onAuthorizeClick: () -> Unit,
     onCancelAuthorize: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenInBrowserClick: (() -> Unit)? = null,
+    diagnosticPort: Int? = null,
+    diagnosticConnectionCount: Int = 0,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
@@ -389,18 +393,37 @@ internal fun ArchitecturalCredentialButton(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = OnboardingStrings.CREDENTIAL_LABEL,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 0.3.sp,
-            ),
-            color = if (mode == CredentialButtonMode.AUTHORIZING) {
-                colorScheme.primary
-            } else {
-                colorScheme.onSurfaceVariant
-            },
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = OnboardingStrings.CREDENTIAL_LABEL,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.3.sp,
+                ),
+                color = if (mode == CredentialButtonMode.AUTHORIZING) {
+                    colorScheme.primary
+                } else {
+                    colorScheme.onSurfaceVariant
+                },
+            )
+            if (mode == CredentialButtonMode.READY && onOpenInBrowserClick != null) {
+                Text(
+                    text = OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(role = Role.Button, onClick = onOpenInBrowserClick)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
 
         Surface(
             modifier = Modifier
@@ -495,6 +518,17 @@ internal fun ArchitecturalCredentialButton(
                 color = colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 2.dp),
             )
+        } else if (mode == CredentialButtonMode.AUTHORIZING && diagnosticPort != null) {
+            Text(
+                text = "${OnboardingStrings.WEBVIEW_AUTH_LOOPBACK_PREFIX} " +
+                    "${HermesLoopbackListener.LOOPBACK_HOST}:$diagnosticPort · " +
+                    "${OnboardingStrings.WEBVIEW_AUTH_CONNECTIONS_PREFIX} $diagnosticConnectionCount",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = JetbrainsMono,
+                ),
+                color = colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
         }
     }
 }
@@ -506,6 +540,8 @@ internal fun ArchitecturalCredentialButton(
 internal fun ArchitecturalErrorPanel(
     error: OnboardingErrorDisplay,
     modifier: Modifier = Modifier,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
@@ -571,6 +607,20 @@ internal fun ArchitecturalErrorPanel(
                         color = colorScheme.onErrorContainer.copy(alpha = 0.72f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    Text(
+                        text = secondaryActionLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable(role = Role.Button, onClick = onSecondaryAction)
+                            .padding(vertical = 2.dp),
                     )
                 }
             }

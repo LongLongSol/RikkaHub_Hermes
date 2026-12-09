@@ -2023,10 +2023,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="hermes_onboarding_retry_login">重试登录</string>
   <string name="hermes_onboarding_error_no_callback">未收到浏览器授权回调（服务端可能未配置交互式登录提供方，或你已取消授权），请重试。</string>
   <string name="hermes_gateway_relogin">重新登录</string>
+  <string name="hermes_gateway_open_in_browser">用系统浏览器打开</string>
+  <string name="hermes_gateway_loopback_diag">回环监听 127.0.0.1:%1$d · 连接 %2$d</string>
   <string name="hermes_gateway_status_not_logged_in">未登录</string>
-  <string name="hermes_gateway_status_not_logged_in_desc">填写服务器地址后点击「重新登录」通过浏览器授权</string>
-  <string name="hermes_gateway_status_authorizing">等待浏览器授权…</string>
-  <string name="hermes_gateway_status_authorizing_desc">请在打开的浏览器中完成登录，也可随时取消等待</string>
+  <string name="hermes_gateway_status_not_logged_in_desc">填写服务器地址后点击「重新登录」完成授权</string>
+  <string name="hermes_gateway_status_authorizing">等待登录授权…</string>
+  <string name="hermes_gateway_status_authorizing_desc">请在登录页或浏览器中完成授权，也可随时取消等待</string>
   <string name="hermes_gateway_status_syncing_desc">正在校验网关连接并同步模型与会话…</string>
   <string name="hermes_gateway_token_expiry">令牌到期：%1$s</string>
   <string name="hermes_gateway_token_expired">令牌已过期（%1$s）</string>

@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -71,7 +72,11 @@ import me.rerere.rikkahub.data.hermes.HermesConnectResult
 import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuth
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthResult
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthSession
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceErrorReason
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceSessionStartResult
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceToken
+import me.rerere.rikkahub.data.hermes.auth.LoopbackCallbackPayload
 import me.rerere.rikkahub.data.hermes.completeHermesPkceOnboarding
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import kotlin.math.min
@@ -114,9 +119,15 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
     var hasFailedLoginAttempt by remember { mutableStateOf(false) }
 
     var authJob by remember { mutableStateOf<Job?>(null) }
+    var exchangeJob by remember { mutableStateOf<Job?>(null) }
     var returnGraceJob by remember { mutableStateOf<Job?>(null) }
     var browserLaunched by remember { mutableStateOf(false) }
     var pausedInBrowser by remember { mutableStateOf(false) }
+    var activeWebViewSession by remember { mutableStateOf<HermesPkceAuthSession?>(null) }
+    var webViewExchanging by remember { mutableStateOf(false) }
+
+    val activeLoopbackPort by HermesPkceAuth.activeLoopbackPort.collectAsStateWithLifecycle()
+    val activeLoopbackConnections by HermesPkceAuth.activeLoopbackConnectionCount.collectAsStateWithLifecycle()
 
     val urlValidation = remember(serverUrl) { OnboardingValidator.validateServerUrl(serverUrl) }
     val validNormalizedUrl = (urlValidation as? UrlValidationResult.Valid)?.normalizedUrl
@@ -146,17 +157,52 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
         onDispose {
             returnGraceJob?.cancel()
             authJob?.cancel()
+            exchangeJob?.cancel()
+            activeWebViewSession?.close()
+            activeWebViewSession = null
+        }
+    }
+
+    fun handleAuthResult(result: HermesPkceAuthResult) {
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        browserLaunched = false
+        pausedInBrowser = false
+        webViewExchanging = false
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+
+        when (result) {
+            is HermesPkceAuthResult.Success -> {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                credentialState = CredentialState.Verified(result.token)
+                activeError = null
+            }
+            is HermesPkceAuthResult.Failure -> {
+                credentialState = CredentialState.Idle
+                activeError = OnboardingErrorDisplay(
+                    title = OnboardingStrings.pkceFailureTitle(result.reason),
+                    guidance = result.message,
+                    detail = result.detail,
+                )
+            }
         }
     }
 
     fun cancelAuthorization(showNoCallbackError: Boolean) {
         returnGraceJob?.cancel()
         returnGraceJob = null
-        val pending = authJob
+        val pendingAuth = authJob
         authJob = null
+        val pendingExchange = exchangeJob
+        exchangeJob = null
         browserLaunched = false
         pausedInBrowser = false
-        pending?.cancel()
+        webViewExchanging = false
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+        pendingAuth?.cancel()
+        pendingExchange?.cancel()
         if (credentialState is CredentialState.Authorizing) {
             credentialState = CredentialState.Idle
         }
@@ -197,6 +243,105 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
         }
     }
 
+    fun startInAppAuthorization() {
+        if (isAuthorizing || isLoginBusy) return
+        urlSubmitAttempted = true
+        val targetUrl = validNormalizedUrl ?: return
+        serverUrl = targetUrl
+        focusManager.clearFocus()
+        activeError = null
+        hasFailedLoginAttempt = false
+        browserLaunched = false
+        pausedInBrowser = false
+        webViewExchanging = false
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        exchangeJob?.cancel()
+        exchangeJob = null
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+        credentialState = CredentialState.Authorizing
+
+        authJob?.cancel()
+        authJob = scope.launch {
+            try {
+                val session = when (val started = HermesPkceAuth.startAuthorizationSession(targetUrl)) {
+                    is HermesPkceSessionStartResult.Ready -> started.session
+                    is HermesPkceSessionStartResult.Failure -> {
+                        handleAuthResult(started.failure)
+                        return@launch
+                    }
+                }
+                activeWebViewSession = session
+
+                // 后台保持回环监听活跃：实时统计外部连接数，并兼容用户在内嵌页点击「用系统浏览器打开」后的回环回传
+                val payload = try {
+                    session.awaitLoopbackCallback(timeoutMs = HermesPkceAuth.WEBVIEW_LOOPBACK_TIMEOUT_MS)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (payload != null && session.claimCallback()) {
+                    webViewExchanging = true
+                    session.close()
+                    val result = session.completeCallback(
+                        code = payload.code,
+                        state = payload.state,
+                        error = payload.error,
+                        errorDescription = payload.errorDescription,
+                    )
+                    handleAuthResult(result)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                authJob = null
+            }
+        }
+    }
+
+    fun handleWebViewCallbackIntercepted(payload: LoopbackCallbackPayload) {
+        val session = activeWebViewSession ?: return
+        if (!session.claimCallback()) return
+        webViewExchanging = true
+        authJob?.cancel()
+        authJob = null
+        session.close()
+
+        exchangeJob?.cancel()
+        exchangeJob = scope.launch {
+            try {
+                val result = session.completeCallback(
+                    code = payload.code,
+                    state = payload.state,
+                    error = payload.error,
+                    errorDescription = payload.errorDescription,
+                )
+                handleAuthResult(result)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                exchangeJob = null
+            }
+        }
+    }
+
+    fun openCurrentWebViewSessionInBrowser() {
+        val session = activeWebViewSession ?: return
+        val launchResult = HermesPkceAuth.launchAuthorizationBrowser(context, session.authorizeUrl)
+        if (launchResult.isFailure) {
+            handleAuthResult(
+                HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
+                    message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
+                    detail = launchResult.exceptionOrNull()?.message,
+                ),
+            )
+        }
+    }
+
     fun startBrowserAuthorization() {
         if (isAuthorizing || isLoginBusy) return
         urlSubmitAttempted = true
@@ -207,8 +352,13 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
         hasFailedLoginAttempt = false
         browserLaunched = false
         pausedInBrowser = false
+        webViewExchanging = false
         returnGraceJob?.cancel()
         returnGraceJob = null
+        exchangeJob?.cancel()
+        exchangeJob = null
+        activeWebViewSession?.close()
+        activeWebViewSession = null
         credentialState = CredentialState.Authorizing
 
         authJob?.cancel()
@@ -219,26 +369,7 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
                     baseUrl = targetUrl,
                     onBrowserLaunched = { browserLaunched = true },
                 )
-                returnGraceJob?.cancel()
-                returnGraceJob = null
-                browserLaunched = false
-                pausedInBrowser = false
-
-                when (result) {
-                    is HermesPkceAuthResult.Success -> {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        credentialState = CredentialState.Verified(result.token)
-                        activeError = null
-                    }
-                    is HermesPkceAuthResult.Failure -> {
-                        credentialState = CredentialState.Idle
-                        activeError = OnboardingErrorDisplay(
-                            title = OnboardingStrings.pkceFailureTitle(result.reason),
-                            guidance = result.message,
-                            detail = result.detail,
-                        )
-                    }
-                }
+                handleAuthResult(result)
             } catch (e: CancellationException) {
                 throw e
             } finally {
@@ -374,8 +505,15 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
                     urlSubmitAttempted = urlSubmitAttempted,
                     gatewayEditable = !isAuthorizing && !isLoginBusy,
                     credentialButtonMode = credentialButtonMode,
-                    onAuthorizeClick = ::startBrowserAuthorization,
+                    onAuthorizeClick = ::startInAppAuthorization,
+                    onOpenInBrowserClick = if (validNormalizedUrl != null && !isAuthorizing && !isLoginBusy) {
+                        ::startBrowserAuthorization
+                    } else {
+                        null
+                    },
                     onCancelAuthorize = { cancelAuthorization(showNoCallbackError = false) },
+                    diagnosticPort = activeLoopbackPort,
+                    diagnosticConnectionCount = activeLoopbackConnections,
                     activeError = activeError,
                     loginButtonText = if (hasFailedLoginAttempt) {
                         OnboardingStrings.ACTION_RETRY_LOGIN
@@ -528,6 +666,18 @@ fun OnboardingScreen(onCompleted: () -> Unit) {
                 }
             }
         }
+
+        // 4. 应用内 WebView 登录覆层（CredentialState.Authorizing 期间展示，成功/失败/取消后立即销毁并回到本屏）
+        val currentWebViewSession = activeWebViewSession
+        if (isAuthorizing && currentWebViewSession != null) {
+            HermesWebViewAuthOverlay(
+                session = currentWebViewSession,
+                isExchanging = webViewExchanging,
+                onCallbackIntercepted = ::handleWebViewCallbackIntercepted,
+                onOpenInSystemBrowser = ::openCurrentWebViewSessionInBrowser,
+                onCancel = { cancelAuthorization(showNoCallbackError = false) },
+            )
+        }
     }
 }
 
@@ -652,7 +802,10 @@ private fun SingleScreenOnboardingForm(
     gatewayEditable: Boolean,
     credentialButtonMode: CredentialButtonMode,
     onAuthorizeClick: () -> Unit,
+    onOpenInBrowserClick: (() -> Unit)?,
     onCancelAuthorize: () -> Unit,
+    diagnosticPort: Int?,
+    diagnosticConnectionCount: Int,
     activeError: OnboardingErrorDisplay?,
     loginButtonText: String,
     loginEnabled: Boolean,
@@ -743,16 +896,27 @@ private fun SingleScreenOnboardingForm(
                 mode = credentialButtonMode,
                 onAuthorizeClick = onAuthorizeClick,
                 onCancelAuthorize = onCancelAuthorize,
+                onOpenInBrowserClick = onOpenInBrowserClick,
+                diagnosticPort = diagnosticPort,
+                diagnosticConnectionCount = diagnosticConnectionCount,
             )
 
-            // 错误反馈槽位（保留当前屏与输入，可随时重试）
+            // 错误反馈槽位（保留当前屏与输入，可随时重试；支持次要入口用系统浏览器打开）
             AnimatedVisibility(
                 visible = activeError != null,
                 enter = fadeIn(tween(200)) + expandVertically(tween(220)),
                 exit = fadeOut(tween(150)) + shrinkVertically(tween(180)),
             ) {
                 (activeError ?: lastError)?.let { error ->
-                    ArchitecturalErrorPanel(error = error)
+                    ArchitecturalErrorPanel(
+                        error = error,
+                        secondaryActionLabel = if (onOpenInBrowserClick != null) {
+                            OnboardingStrings.CREDENTIAL_OPEN_IN_BROWSER
+                        } else {
+                            null
+                        },
+                        onSecondaryAction = onOpenInBrowserClick,
+                    )
                 }
             }
         }

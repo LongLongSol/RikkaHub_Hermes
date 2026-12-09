@@ -2021,10 +2021,12 @@
   <string name="hermes_onboarding_retry_login">Retry sign in</string>
   <string name="hermes_onboarding_error_no_callback">No browser callback received (the server may have no interactive provider configured, or authorization was canceled). Try again.</string>
   <string name="hermes_gateway_relogin">Sign in again</string>
+  <string name="hermes_gateway_open_in_browser">Open in system browser</string>
+  <string name="hermes_gateway_loopback_diag">Loopback 127.0.0.1:%1$d · %2$d conn</string>
   <string name="hermes_gateway_status_not_logged_in">Not signed in</string>
-  <string name="hermes_gateway_status_not_logged_in_desc">Enter the server URL and tap Sign in again to authorize in your browser</string>
-  <string name="hermes_gateway_status_authorizing">Waiting for browser authorization…</string>
-  <string name="hermes_gateway_status_authorizing_desc">Complete sign-in in your browser, or cancel waiting at any time</string>
+  <string name="hermes_gateway_status_not_logged_in_desc">Enter the server URL and tap Sign in again to authorize</string>
+  <string name="hermes_gateway_status_authorizing">Waiting for authorization…</string>
+  <string name="hermes_gateway_status_authorizing_desc">Complete sign-in in the login page or browser, or cancel at any time</string>
   <string name="hermes_gateway_status_syncing_desc">Verifying gateway connection and syncing models and sessions…</string>
   <string name="hermes_gateway_token_expiry">Token expires: %1$s</string>
   <string name="hermes_gateway_token_expired">Token expired (%1$s)</string>

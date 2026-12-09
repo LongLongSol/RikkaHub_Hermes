@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.setting
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -76,6 +77,10 @@ import me.rerere.rikkahub.data.hermes.HermesConnectResult
 import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuth
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthResult
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceAuthSession
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceErrorReason
+import me.rerere.rikkahub.data.hermes.auth.HermesPkceSessionStartResult
+import me.rerere.rikkahub.data.hermes.auth.LoopbackCallbackPayload
 import me.rerere.rikkahub.data.hermes.completeHermesPkceOnboarding
 import me.rerere.rikkahub.data.hermes.findPrimaryHermesProvider
 import me.rerere.rikkahub.data.hermes.formatMessage
@@ -85,7 +90,9 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.onboarding.v3.HermesWebViewAuthOverlay
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.rikkahub.utils.plus
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -123,9 +130,15 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     var hermesSyncStage by remember { mutableStateOf<HermesOnboardingProgress?>(null) }
     var hermesErrorMessage by remember { mutableStateOf<String?>(null) }
     var hermesAuthJob by remember { mutableStateOf<Job?>(null) }
+    var hermesExchangeJob by remember { mutableStateOf<Job?>(null) }
     var returnGraceJob by remember { mutableStateOf<Job?>(null) }
     var browserLaunched by remember { mutableStateOf(false) }
     var pausedInBrowser by remember { mutableStateOf(false) }
+    var activeWebViewSession by remember { mutableStateOf<HermesPkceAuthSession?>(null) }
+    var webViewExchanging by remember { mutableStateOf(false) }
+
+    val activeLoopbackPort by HermesPkceAuth.activeLoopbackPort.collectAsStateWithLifecycle()
+    val activeLoopbackConnections by HermesPkceAuth.activeLoopbackConnectionCount.collectAsStateWithLifecycle()
 
     val isHermesBusy = hermesAuthorizing || hermesSyncStage != null
     val hermesServerUrlInvalid = hermesServerUrl.isNotBlank() && !HermesAuthClient.isValidServerUrl(hermesServerUrl)
@@ -161,11 +174,17 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     fun cancelHermesAuthorization(showNoCallbackError: Boolean) {
         returnGraceJob?.cancel()
         returnGraceJob = null
-        val pending = hermesAuthJob
+        val pendingAuth = hermesAuthJob
         hermesAuthJob = null
+        val pendingExchange = hermesExchangeJob
+        hermesExchangeJob = null
         browserLaunched = false
         pausedInBrowser = false
-        pending?.cancel()
+        webViewExchanging = false
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+        pendingAuth?.cancel()
+        pendingExchange?.cancel()
         hermesAuthorizing = false
         if (showNoCallbackError) {
             hermesErrorMessage = resources.getString(R.string.hermes_onboarding_error_no_callback)
@@ -176,6 +195,9 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
         onDispose {
             returnGraceJob?.cancel()
             hermesAuthJob?.cancel()
+            hermesExchangeJob?.cancel()
+            activeWebViewSession?.close()
+            activeWebViewSession = null
         }
     }
 
@@ -207,6 +229,52 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
         }
     }
 
+    suspend fun handleHermesAuthResult(authResult: HermesPkceAuthResult) {
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        browserLaunched = false
+        pausedInBrowser = false
+        webViewExchanging = false
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+        hermesAuthorizing = false
+
+        when (authResult) {
+            is HermesPkceAuthResult.Failure -> {
+                hermesErrorMessage = listOfNotNull(
+                    authResult.message,
+                    authResult.detail?.takeIf { it.isNotBlank() && it != authResult.message },
+                ).joinToString("：")
+            }
+            is HermesPkceAuthResult.Success -> {
+                hermesSyncStage = HermesOnboardingProgress.HANDSHAKING
+                try {
+                    val connectResult = completeHermesPkceOnboarding(
+                        token = authResult.token,
+                        onProgress = { stage -> hermesSyncStage = stage },
+                    )
+                    when (connectResult) {
+                        is HermesConnectResult.Success -> {
+                            hermesErrorMessage = null
+                            val displayName = connectResult.username.trim()
+                            val toastText = if (displayName.isNotEmpty()) {
+                                resources.getString(R.string.hermes_gateway_status_connected_user, displayName)
+                            } else {
+                                resources.getString(R.string.hermes_gateway_status_connected)
+                            }
+                            toaster.show(toastText, type = ToastType.Success)
+                        }
+                        is HermesConnectResult.Failure -> {
+                            hermesErrorMessage = connectResult.formatMessage(appContext)
+                        }
+                    }
+                } finally {
+                    hermesSyncStage = null
+                }
+            }
+        }
+    }
+
     fun reloginHermes() {
         if (isHermesBusy || !canReloginHermes) return
         val normalizedUrl = hermesServerUrl.trim().trimEnd('/')
@@ -215,8 +283,114 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
         hermesSyncStage = null
         browserLaunched = false
         pausedInBrowser = false
+        webViewExchanging = false
         returnGraceJob?.cancel()
         returnGraceJob = null
+        hermesExchangeJob?.cancel()
+        hermesExchangeJob = null
+        activeWebViewSession?.close()
+        activeWebViewSession = null
+        hermesAuthorizing = true
+
+        hermesAuthJob?.cancel()
+        hermesAuthJob = scope.launch {
+            try {
+                val session = when (val started = HermesPkceAuth.startAuthorizationSession(normalizedUrl)) {
+                    is HermesPkceSessionStartResult.Ready -> started.session
+                    is HermesPkceSessionStartResult.Failure -> {
+                        handleHermesAuthResult(started.failure)
+                        return@launch
+                    }
+                }
+                activeWebViewSession = session
+
+                // 后台保持回环监听活跃：实时统计外部连接数，并兼容用户在内嵌页切去系统浏览器后的回环回传
+                val payload = try {
+                    session.awaitLoopbackCallback(timeoutMs = HermesPkceAuth.WEBVIEW_LOOPBACK_TIMEOUT_MS)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+
+                if (payload != null && session.claimCallback()) {
+                    webViewExchanging = true
+                    session.close()
+                    val authResult = session.completeCallback(
+                        code = payload.code,
+                        state = payload.state,
+                        error = payload.error,
+                        errorDescription = payload.errorDescription,
+                        httpClient = httpClient,
+                    )
+                    handleHermesAuthResult(authResult)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                hermesAuthJob = null
+            }
+        }
+    }
+
+    fun handleWebViewCallbackIntercepted(payload: LoopbackCallbackPayload) {
+        val session = activeWebViewSession ?: return
+        if (!session.claimCallback()) return
+        webViewExchanging = true
+        hermesAuthJob?.cancel()
+        hermesAuthJob = null
+        session.close()
+
+        hermesExchangeJob?.cancel()
+        hermesExchangeJob = scope.launch {
+            try {
+                val authResult = session.completeCallback(
+                    code = payload.code,
+                    state = payload.state,
+                    error = payload.error,
+                    errorDescription = payload.errorDescription,
+                    httpClient = httpClient,
+                )
+                handleHermesAuthResult(authResult)
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                hermesExchangeJob = null
+            }
+        }
+    }
+
+    fun openCurrentWebViewSessionInBrowser() {
+        val session = activeWebViewSession ?: return
+        val launchResult = HermesPkceAuth.launchAuthorizationBrowser(activityContext, session.authorizeUrl)
+        if (launchResult.isFailure) {
+            scope.launch {
+                handleHermesAuthResult(
+                    HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
+                        message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
+                        detail = launchResult.exceptionOrNull()?.message,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun reloginHermesInBrowser() {
+        if (isHermesBusy || !canReloginHermes) return
+        val normalizedUrl = hermesServerUrl.trim().trimEnd('/')
+        hermesServerUrl = normalizedUrl
+        hermesErrorMessage = null
+        hermesSyncStage = null
+        browserLaunched = false
+        pausedInBrowser = false
+        webViewExchanging = false
+        returnGraceJob?.cancel()
+        returnGraceJob = null
+        hermesExchangeJob?.cancel()
+        hermesExchangeJob = null
+        activeWebViewSession?.close()
+        activeWebViewSession = null
         hermesAuthorizing = true
 
         hermesAuthJob?.cancel()
@@ -228,48 +402,13 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                     httpClient = httpClient,
                     onBrowserLaunched = { browserLaunched = true },
                 )
-                returnGraceJob?.cancel()
-                returnGraceJob = null
-                browserLaunched = false
-                pausedInBrowser = false
-                hermesAuthorizing = false
-
-                when (authResult) {
-                    is HermesPkceAuthResult.Failure -> {
-                        hermesErrorMessage = listOfNotNull(
-                            authResult.message,
-                            authResult.detail?.takeIf { it.isNotBlank() && it != authResult.message },
-                        ).joinToString("：")
-                    }
-                    is HermesPkceAuthResult.Success -> {
-                        hermesSyncStage = HermesOnboardingProgress.HANDSHAKING
-                        val connectResult = completeHermesPkceOnboarding(
-                            token = authResult.token,
-                            onProgress = { stage -> hermesSyncStage = stage },
-                        )
-                        hermesSyncStage = null
-                        when (connectResult) {
-                            is HermesConnectResult.Success -> {
-                                hermesErrorMessage = null
-                                val displayName = connectResult.username.trim()
-                                val toastText = if (displayName.isNotEmpty()) {
-                                    resources.getString(R.string.hermes_gateway_status_connected_user, displayName)
-                                } else {
-                                    resources.getString(R.string.hermes_gateway_status_connected)
-                                }
-                                toaster.show(toastText, type = ToastType.Success)
-                            }
-                            is HermesConnectResult.Failure -> {
-                                hermesErrorMessage = connectResult.formatMessage(appContext)
-                            }
-                        }
-                    }
-                }
+                handleHermesAuthResult(authResult)
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                hermesAuthorizing = false
-                hermesSyncStage = null
+                if (!webViewExchanging) {
+                    hermesAuthorizing = false
+                }
                 hermesAuthJob = null
             }
         }
@@ -439,18 +578,19 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
         )
     }
 
-    Scaffold(
-        topBar = {
-            LargeFlexibleTopAppBar(
-                title = { Text(stringResource(R.string.setting_page_preferences_network)) },
-                navigationIcon = { BackButton() },
-                scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
-            )
-        },
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = CustomColors.topBarColors.containerColor,
-    ) { contentPadding ->
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                LargeFlexibleTopAppBar(
+                    title = { Text(stringResource(R.string.setting_page_preferences_network)) },
+                    navigationIcon = { BackButton() },
+                    scrollBehavior = scrollBehavior,
+                    colors = CustomColors.topBarColors,
+                )
+            },
+            modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+            containerColor = CustomColors.topBarColors.containerColor,
+        ) { contentPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -523,9 +663,24 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                             },
                             supportingContent = {
                                 when {
-                                    hermesAuthorizing -> Text(
-                                        stringResource(R.string.hermes_gateway_status_authorizing_desc)
-                                    )
+                                    hermesAuthorizing -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            stringResource(R.string.hermes_gateway_status_authorizing_desc)
+                                        )
+                                        activeLoopbackPort?.let { port ->
+                                            Text(
+                                                text = stringResource(
+                                                    R.string.hermes_gateway_loopback_diag,
+                                                    port,
+                                                    activeLoopbackConnections,
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetbrainsMono,
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
                                     hermesSyncStage != null -> Text(
                                         stringResource(R.string.hermes_gateway_status_syncing_desc)
                                     )
@@ -636,6 +791,14 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Text(stringResource(R.string.hermes_gateway_cancel_auth))
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = ::reloginHermesInBrowser,
+                                        enabled = canReloginHermes,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(stringResource(R.string.hermes_gateway_open_in_browser))
                                     }
                                 }
                             }
@@ -755,6 +918,18 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                     )
                 }
             }
+        }
+        }
+
+        val currentWebViewSession = activeWebViewSession
+        if (hermesAuthorizing && currentWebViewSession != null) {
+            HermesWebViewAuthOverlay(
+                session = currentWebViewSession,
+                isExchanging = webViewExchanging,
+                onCallbackIntercepted = ::handleWebViewCallbackIntercepted,
+                onOpenInSystemBrowser = ::openCurrentWebViewSessionInBrowser,
+                onCancel = { cancelHermesAuthorization(showNoCallbackError = false) },
+            )
         }
     }
 }

@@ -35,6 +35,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.koin.core.context.GlobalContext
+import java.io.Closeable
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -49,6 +50,8 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLException
 
 private const val TAG = "HermesPkceAuth"
@@ -70,6 +73,7 @@ object HermesPkceAuth {
     private const val CODE_VERIFIER_BYTES = 64
     private const val STATE_BYTES = 32
     private const val DEFAULT_CALLBACK_TIMEOUT_MS = 120_000L
+    const val WEBVIEW_LOOPBACK_TIMEOUT_MS = 600_000L
     private const val HTTP_CONNECT_TIMEOUT_MS = 10_000L
     private const val HTTP_READ_TIMEOUT_MS = 15_000L
     private const val HTTP_CALL_TIMEOUT_MS = 20_000L
@@ -87,12 +91,20 @@ object HermesPkceAuth {
     /** 当前正在监听的本机 loopback 回调端口（无活跃授权时为 `null`，供引导页/诊断小字展示）。 */
     val activeLoopbackPort: StateFlow<Int?> = _activeLoopbackPort.asStateFlow()
 
+    private val _activeLoopbackConnectionCount = MutableStateFlow(0)
+
+    /** 当前活跃回环监听器已收到的连接计数（供内嵌页标题栏与等待态诊断小字展示）。 */
+    val activeLoopbackConnectionCount: StateFlow<Int> = _activeLoopbackConnectionCount.asStateFlow()
+
     /** 可注入的端口变化钩子（绑定端口时回调端口号，释放关闭时回调 `null`）。 */
     @Volatile
     var onLoopbackPortChanged: ((Int?) -> Unit)? = null
 
     private fun notifyLoopbackPortChanged(port: Int?) {
         _activeLoopbackPort.value = port
+        if (port == null) {
+            _activeLoopbackConnectionCount.value = 0
+        }
         runCatching { onLoopbackPortChanged?.invoke(port) }
     }
 
@@ -257,8 +269,148 @@ object HermesPkceAuth {
     // ---- 对外能力 1：拿到可用 token（浏览器授权 + 运行时读取/自动刷新） ----
 
     /**
+     * 启动一次 PKCE 授权会话（应用内 WebView 通道与外部浏览器通道共用）：
+     * 校验网关地址 → 生成 PKCE/state → 绑定本机 `127.0.0.1` 随机端口监听器 → 构造 `authorizeUrl`。
+     * 调用方必须在使用完毕或取消时调用 [HermesPkceAuthSession.close] 释放端口。
+     */
+    suspend fun startAuthorizationSession(baseUrl: String): HermesPkceSessionStartResult {
+        val normalizedUrl = baseUrl.trim().trimEnd('/')
+        if (normalizedUrl.isBlank() || !HermesAuthClient.isValidServerUrl(normalizedUrl)) {
+            return HermesPkceSessionStartResult.Failure(
+                HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.INVALID_URL,
+                    message = "服务器地址格式不合法，请以 http:// 或 https:// 开头",
+                ),
+            )
+        }
+
+        val codeVerifier = generateCodeVerifier()
+        val codeChallenge = deriveCodeChallenge(codeVerifier)
+        val expectedState = generateState()
+        val boundPortRef = AtomicInteger(0)
+
+        val listener = try {
+            withContext(Dispatchers.IO) {
+                HermesLoopbackListener.bindRandomPort(
+                    onPortBound = { port -> boundPortRef.set(port) },
+                    onConnectionAccepted = { count ->
+                        val port = boundPortRef.get()
+                        if (port > 0 && _activeLoopbackPort.value == port) {
+                            _activeLoopbackConnectionCount.value = count
+                        }
+                    },
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to bind loopback callback port", e)
+            return HermesPkceSessionStartResult.Failure(
+                HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.NETWORK_ERROR,
+                    message = "无法启动本地回调监听端口",
+                    detail = e.message,
+                ),
+            )
+        }
+
+        val authorizeUrl = buildAuthorizeUrl(
+            baseUrl = normalizedUrl,
+            codeChallenge = codeChallenge,
+            state = expectedState,
+            redirectUri = listener.redirectUri,
+        )
+        if (authorizeUrl == null) {
+            listener.close()
+            return HermesPkceSessionStartResult.Failure(
+                HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.INVALID_URL,
+                    message = "无法构造授权地址，请检查网关 URL",
+                ),
+            )
+        }
+
+        _activeLoopbackConnectionCount.value = 0
+        notifyLoopbackPortChanged(listener.port)
+
+        val session = HermesPkceAuthSession(
+            baseUrl = normalizedUrl,
+            authorizeUrl = authorizeUrl,
+            redirectUri = listener.redirectUri,
+            loopbackPort = listener.port,
+            expectedState = expectedState,
+            codeVerifier = codeVerifier,
+            listener = listener,
+            onClosed = { port ->
+                if (_activeLoopbackPort.compareAndSet(port, null)) {
+                    _activeLoopbackConnectionCount.value = 0
+                    runCatching { onLoopbackPortChanged?.invoke(null) }
+                }
+            },
+        )
+        return HermesPkceSessionStartResult.Ready(session)
+    }
+
+    /**
+     * 应用内 WebView 拦截与外部浏览器回环回调共用的唯一换码入口：
+     * 先校验 error → 严格校验 state → 校验 code 非空 → 调用 [exchangeAuthorizationCode] 换取令牌。
+     */
+    suspend fun completeAuthorizationCallback(
+        baseUrl: String,
+        code: String?,
+        state: String?,
+        codeVerifier: String,
+        expectedState: String,
+        error: String? = null,
+        errorDescription: String? = null,
+        httpClient: OkHttpClient = GlobalContext.get().get(),
+    ): HermesPkceAuthResult {
+        val normalizedUrl = baseUrl.trim().trimEnd('/')
+        if (normalizedUrl.isBlank() || !HermesAuthClient.isValidServerUrl(normalizedUrl)) {
+            return HermesPkceAuthResult.Failure(
+                reason = HermesPkceErrorReason.INVALID_URL,
+                message = "服务器地址格式不合法，请以 http:// 或 https:// 开头",
+            )
+        }
+
+        // 先校验 error，再严格校验 state，再校验 code
+        if (!error.isNullOrBlank()) {
+            val detail = listOfNotNull(error, errorDescription).joinToString(": ")
+            return HermesPkceAuthResult.Failure(
+                reason = HermesPkceErrorReason.CALLBACK_ERROR,
+                message = formatCallbackErrorMessage(error, errorDescription),
+                detail = detail.takeIf { it.isNotBlank() },
+            )
+        }
+
+        if (state != expectedState) {
+            return HermesPkceAuthResult.Failure(
+                reason = HermesPkceErrorReason.STATE_MISMATCH,
+                message = "授权状态校验失败（state 不匹配），请重试",
+            )
+        }
+
+        val cleanCode = code?.takeIf { it.isNotBlank() }
+        if (cleanCode == null) {
+            return HermesPkceAuthResult.Failure(
+                reason = HermesPkceErrorReason.CALLBACK_ERROR,
+                message = "浏览器回调未携带授权码，请重试",
+            )
+        }
+
+        // POST /auth/native/token 换取 access_token / refresh_token / expires_at
+        return exchangeAuthorizationCode(
+            baseUrl = normalizedUrl,
+            code = cleanCode,
+            codeVerifier = codeVerifier,
+            httpClient = httpClient,
+        )
+    }
+
+    /**
      * 执行完整 RFC 8252 浏览器 PKCE 授权：
-     * 生成 PKCE/state → 起 `127.0.0.1` 随机端口单次监听 → 拉起浏览器 → 等回调校验 `state` → 换取 token。
+     * 复用 [startAuthorizationSession] 起 `127.0.0.1` 随机端口单次监听 → 拉起浏览器 → 等回调 →
+     * 调用 [completeAuthorizationCallback] 校验 `state` 并换取 token。
      *
      * 无论成功、失败、超时、无 provider 404 或用户直接返回，都会立即关闭监听端口，绝不滞留。
      */
@@ -269,115 +421,52 @@ object HermesPkceAuth {
         timeoutMs: Long = DEFAULT_CALLBACK_TIMEOUT_MS,
         onBrowserLaunched: () -> Unit = {},
     ): HermesPkceAuthResult {
-        val normalizedUrl = baseUrl.trim().trimEnd('/')
-        if (normalizedUrl.isBlank() || !HermesAuthClient.isValidServerUrl(normalizedUrl)) {
-            return HermesPkceAuthResult.Failure(
-                reason = HermesPkceErrorReason.INVALID_URL,
-                message = "服务器地址格式不合法，请以 http:// 或 https:// 开头",
-            )
+        val session = when (val started = startAuthorizationSession(baseUrl)) {
+            is HermesPkceSessionStartResult.Ready -> started.session
+            is HermesPkceSessionStartResult.Failure -> return started.failure
         }
 
-        val codeVerifier = generateCodeVerifier()
-        val codeChallenge = deriveCodeChallenge(codeVerifier)
-        val expectedState = generateState()
+        return session.use { activeSession ->
+            val launchResult = withContext(Dispatchers.Main.immediate) {
+                launchAuthorizationBrowser(context, activeSession.authorizeUrl)
+            }
+            if (launchResult.isFailure) {
+                Log.w(TAG, "Failed to launch browser for PKCE auth", launchResult.exceptionOrNull())
+                return@use HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
+                    message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
+                    detail = launchResult.exceptionOrNull()?.message,
+                )
+            }
+            onBrowserLaunched()
 
-        val listener = try {
-            withContext(Dispatchers.IO) { HermesLoopbackListener.bindRandomPort() }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to bind loopback callback port", e)
-            return HermesPkceAuthResult.Failure(
-                reason = HermesPkceErrorReason.NETWORK_ERROR,
-                message = "无法启动本地回调监听端口",
-                detail = e.message,
+            val payload = try {
+                activeSession.awaitLoopbackCallback(timeoutMs = timeoutMs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Loopback callback listener failed", e)
+                return@use HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.NETWORK_ERROR,
+                    message = "等待浏览器授权回调失败",
+                    detail = e.message,
+                )
+            }
+
+            if (payload == null) {
+                return@use HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.TIMEOUT,
+                    message = "浏览器授权超时，请重新获取登录凭据",
+                )
+            }
+
+            activeSession.completeCallback(
+                code = payload.code,
+                state = payload.state,
+                error = payload.error,
+                errorDescription = payload.errorDescription,
+                httpClient = httpClient,
             )
-        }
-
-        return try {
-            listener.use { activeListener ->
-                notifyLoopbackPortChanged(activeListener.port)
-                val redirectUri = activeListener.redirectUri
-                val authorizeUrl = buildAuthorizeUrl(
-                    baseUrl = normalizedUrl,
-                    codeChallenge = codeChallenge,
-                    state = expectedState,
-                    redirectUri = redirectUri,
-                ) ?: return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.INVALID_URL,
-                    message = "无法构造授权地址，请检查网关 URL",
-                )
-
-                val launchResult = withContext(Dispatchers.Main.immediate) {
-                    launchAuthorizationBrowser(context, authorizeUrl)
-                }
-                if (launchResult.isFailure) {
-                    Log.w(TAG, "Failed to launch browser for PKCE auth", launchResult.exceptionOrNull())
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
-                        message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
-                        detail = launchResult.exceptionOrNull()?.message,
-                    )
-                }
-                onBrowserLaunched()
-
-                val payload = try {
-                    activeListener.awaitSingleCallback(timeoutMs = timeoutMs)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Loopback callback listener failed", e)
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.NETWORK_ERROR,
-                        message = "等待浏览器授权回调失败",
-                        detail = e.message,
-                    )
-                }
-
-                if (payload == null) {
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.TIMEOUT,
-                        message = "浏览器授权超时，请重新获取登录凭据",
-                    )
-                }
-
-                // 第 6 步：先校验 error，再严格校验 state，再校验 code
-                if (!payload.error.isNullOrBlank()) {
-                    val detail = listOfNotNull(payload.error, payload.errorDescription).joinToString(": ")
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.CALLBACK_ERROR,
-                        message = formatCallbackErrorMessage(payload.error, payload.errorDescription),
-                        detail = detail.takeIf { it.isNotBlank() },
-                    )
-                }
-
-                if (payload.state != expectedState) {
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.STATE_MISMATCH,
-                        message = "授权状态校验失败（state 不匹配），请重试",
-                    )
-                }
-
-                val code = payload.code
-                if (code.isNullOrBlank()) {
-                    return@use HermesPkceAuthResult.Failure(
-                        reason = HermesPkceErrorReason.CALLBACK_ERROR,
-                        message = "浏览器回调未携带授权码，请重试",
-                    )
-                }
-
-                // 第 6–7 步：POST /auth/native/token 换取 access_token / refresh_token / expires_at
-                exchangeAuthorizationCode(
-                    baseUrl = normalizedUrl,
-                    code = code,
-                    codeVerifier = codeVerifier,
-                    httpClient = httpClient,
-                )
-            }
-        } finally {
-            if (_activeLoopbackPort.compareAndSet(listener.port, null)) {
-                runCatching { onLoopbackPortChanged?.invoke(null) }
-            }
         }
     }
 
@@ -778,4 +867,63 @@ object HermesPkceAuth {
         val padded = raw + "=".repeat((4 - raw.length % 4) % 4)
         return Base64.getUrlDecoder().decode(padded)
     }
+}
+
+/**
+ * 一次 PKCE 授权会话（应用内 WebView 与外部浏览器共用同一套 PKCE 参数、回环监听器与换码逻辑）。
+ */
+class HermesPkceAuthSession internal constructor(
+    val baseUrl: String,
+    val authorizeUrl: String,
+    val redirectUri: String,
+    val loopbackPort: Int,
+    val expectedState: String,
+    val codeVerifier: String,
+    private val listener: HermesLoopbackListener,
+    private val onClosed: (Int) -> Unit,
+) : Closeable {
+    private val closed = AtomicBoolean(false)
+    private val callbackClaimed = AtomicBoolean(false)
+
+    /** 本机回环地址（如 `127.0.0.1:41234`），供等待态小字与内嵌页标题栏展示。 */
+    val loopbackAddress: String = "${HermesLoopbackListener.LOOPBACK_HOST}:$loopbackPort"
+
+    /** 回环监听器已收到的连接计数 StateFlow，供内嵌页标题栏右侧实时展示。 */
+    val acceptedConnectionCount: StateFlow<Int> = listener.acceptedConnectionCountFlow
+
+    /** 原子抢占回调完成权，避免 WebView 拦截与回环监听重复触发换码。 */
+    fun claimCallback(): Boolean = callbackClaimed.compareAndSet(false, true)
+
+    internal suspend fun awaitLoopbackCallback(timeoutMs: Long): LoopbackCallbackPayload? =
+        listener.awaitSingleCallback(timeoutMs = timeoutMs)
+
+    /** 统一调用 [HermesPkceAuth.completeAuthorizationCallback] 完成 state 校验与授权码兑换。 */
+    suspend fun completeCallback(
+        code: String?,
+        state: String?,
+        error: String? = null,
+        errorDescription: String? = null,
+        httpClient: OkHttpClient = GlobalContext.get().get(),
+    ): HermesPkceAuthResult = HermesPkceAuth.completeAuthorizationCallback(
+        baseUrl = baseUrl,
+        code = code,
+        state = state,
+        codeVerifier = codeVerifier,
+        expectedState = expectedState,
+        error = error,
+        errorDescription = errorDescription,
+        httpClient = httpClient,
+    )
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            listener.close()
+            onClosed(loopbackPort)
+        }
+    }
+}
+
+sealed interface HermesPkceSessionStartResult {
+    data class Ready(val session: HermesPkceAuthSession) : HermesPkceSessionStartResult
+    data class Failure(val failure: HermesPkceAuthResult.Failure) : HermesPkceSessionStartResult
 }
