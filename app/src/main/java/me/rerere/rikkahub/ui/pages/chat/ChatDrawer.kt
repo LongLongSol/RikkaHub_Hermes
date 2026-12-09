@@ -10,7 +10,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -35,7 +34,6 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -992,57 +990,97 @@ fun ChatDrawerContent(
                 }
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = DrawerTrailingEndPadding),
-            ) {
-                val openBot = { openHermesBot() }
-                DrawerBottomAssistantPill(
-                    settings = settings,
-                    openingBot = openingHermes,
-                    onOpenBot = openBot,
-                    onSelectAssistant = { assistant ->
-                        val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
-                        scope.launch {
-                            updateJob.join()
-                            val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
-                                Uuid.random()
+            var assistantCandidatesExpanded by remember { mutableStateOf(false) }
+            val openBot = { openHermesBot() }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                AnimatedVisibility(
+                    visible = assistantCandidatesExpanded,
+                    enter = expandVertically(
+                        expandFrom = Alignment.Bottom,
+                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    ) + fadeIn(
+                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    ),
+                    exit = shrinkVertically(
+                        shrinkTowards = Alignment.Bottom,
+                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    ) + fadeOut(
+                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    ),
+                ) {
+                    DrawerAssistantCandidatePanel(
+                        settings = settings,
+                        onClickCandidate = { assistant ->
+                            assistantCandidatesExpanded = false
+                            if (assistant.id == settings.assistantId || assistant.id == hermesBot?.id) {
+                                openBot()
                             } else {
-                                repo.getConversationsOfAssistant(assistant.id)
-                                    .first()
-                                    .firstOrNull()
-                                    ?.id ?: Uuid.random()
+                                val updateJob = vm.updateSettings { it.copy(assistantId = assistant.id) }
+                                scope.launch {
+                                    updateJob.join()
+                                    val id = if (context.readBooleanPreference("create_new_conversation_on_start", true)) {
+                                        Uuid.random()
+                                    } else {
+                                        repo.getConversationsOfAssistant(assistant.id)
+                                            .first()
+                                            .firstOrNull()
+                                            ?.id ?: Uuid.random()
+                                    }
+                                    navigateToChatPage(navController, id)
+                                }
                             }
-                            navigateToChatPage(navController, id)
-                        }
-                    },
-                    onOpenAssistantSettings = { assistant ->
-                        if (assistant.id != settings.assistantId) {
-                            vm.updateSettings { it.copy(assistantId = assistant.id) }
-                        }
-                        onCloseDrawer()
-                        SettingPageNavigationHint.requestFocusModelServices()
-                        navController.navigate(Screen.Setting)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
+                        },
+                        onOpenAssistantSettings = { assistant ->
+                            assistantCandidatesExpanded = false
+                            if (assistant.id != settings.assistantId) {
+                                vm.updateSettings { it.copy(assistantId = assistant.id) }
+                            }
+                            onCloseDrawer()
+                            SettingPageNavigationHint.requestFocusModelServices()
+                            navController.navigate(Screen.Setting)
+                        },
+                        onDismiss = { assistantCandidatesExpanded = false },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = DrawerTrailingEndPadding)
+                            .padding(bottom = 8.dp),
+                    )
+                }
 
-                DrawerAction(
-                    icon = {
-                        Icon(
-                            HugeIcons.Settings03,
-                            stringResource(R.string.settings),
-                            modifier = Modifier.size(DrawerTrailingIconSize),
-                        )
-                    },
-                    label = { Text(stringResource(R.string.settings)) },
-                    onClick = {
-                        navController.navigate(Screen.Setting)
-                    },
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = DrawerTrailingEndPadding),
+                ) {
+                    DrawerBottomAssistantPill(
+                        settings = settings,
+                        openingBot = openingHermes,
+                        expanded = assistantCandidatesExpanded,
+                        onToggleExpanded = { assistantCandidatesExpanded = !assistantCandidatesExpanded },
+                        onOpenBot = {
+                            assistantCandidatesExpanded = false
+                            openBot()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    DrawerAction(
+                        icon = {
+                            Icon(
+                                HugeIcons.Settings03,
+                                stringResource(R.string.settings),
+                                modifier = Modifier.size(DrawerTrailingIconSize),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.settings)) },
+                        onClick = {
+                            assistantCandidatesExpanded = false
+                            navController.navigate(Screen.Setting)
+                        },
+                    )
+                }
             }
         }
     }
@@ -2392,19 +2430,18 @@ private fun ProjectSwitcher(
 }
 
 @Composable
-private fun DrawerBottomAssistantPill(
+private fun DrawerAssistantCandidatePanel(
     settings: Settings,
-    openingBot: Boolean,
-    onOpenBot: () -> Unit,
-    onSelectAssistant: (Assistant) -> Unit,
+    onClickCandidate: (Assistant) -> Unit,
     onOpenAssistantSettings: (Assistant) -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val dedupedSettings = remember(settings) { dedupeHermesProfileAssistants(settings).settings }
     val assistants = dedupedSettings.assistants
     val currentAssistant = remember(dedupedSettings) { dedupedSettings.getCurrentAssistant() }
     val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
-    var expanded by remember { mutableStateOf(false) }
+    val blankInteraction = remember { MutableInteractionSource() }
 
     fun displayNameOf(assistant: Assistant): String {
         val target = dedupedSettings.resolveHermesTarget(assistant)
@@ -2416,210 +2453,213 @@ private fun DrawerBottomAssistantPill(
         )
     }
 
-    val currentDisplayName = displayNameOf(currentAssistant)
-
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(26.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = if (expanded) {
-            BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-        } else {
-            null
-        },
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            AnimatedVisibility(
-                visible = expanded,
-                enter = expandVertically(
-                    expandFrom = Alignment.Bottom,
-                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                ) + fadeIn(
-                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+    // 与抽屉同底色（透明），无卡片/无阴影/无独立圆角，仅顶部极淡分隔线并就地挤压上方对话列表
+    Column(modifier = modifier) {
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(DRAWER_ASSISTANT_CANDIDATE_BOX_HEIGHT)
+                .clickable(
+                    interactionSource = blankInteraction,
+                    indication = null,
+                    onClick = onDismiss,
                 ),
-                exit = shrinkVertically(
-                    shrinkTowards = Alignment.Bottom,
-                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                ) + fadeOut(
-                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                ),
+            contentAlignment = Alignment.TopStart,
+        ) {
+            val scrollEnabled = assistants.size > DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState(), enabled = scrollEnabled),
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    val blankInteraction = remember { MutableInteractionSource() }
+                assistants.forEachIndexed { index, assistant ->
+                    val selected = assistant.id == currentAssistant.id
+                    val itemDisplayName = displayNameOf(assistant)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(DRAWER_ASSISTANT_CANDIDATE_BOX_HEIGHT)
-                            .clickable(
-                                interactionSource = blankInteraction,
-                                indication = null,
-                                onClick = { expanded = false },
-                            ),
+                            .height(DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT),
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .verticalScroll(rememberScrollState()),
+                                .clip(MaterialTheme.shapes.medium)
+                                .clickable { onClickCandidate(assistant) }
+                                .padding(start = 8.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            assistants.forEach { assistant ->
-                                val selected = assistant.id == currentAssistant.id
-                                val itemDisplayName = displayNameOf(assistant)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT)
-                                        .clickable {
-                                            expanded = false
-                                            if (!selected) {
-                                                onSelectAssistant(assistant)
-                                            }
-                                        }
-                                        .padding(start = 10.dp, end = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    UIAvatar(
-                                        name = itemDisplayName,
-                                        value = assistant.avatar,
-                                        shape = CircleShape,
-                                        modifier = Modifier.size(28.dp),
-                                        onClick = {
-                                            expanded = false
-                                            if (!selected) {
-                                                onSelectAssistant(assistant)
-                                            }
-                                        },
+                            UIAvatar(
+                                name = itemDisplayName,
+                                value = assistant.avatar,
+                                shape = CircleShape,
+                                modifier = Modifier.size(28.dp),
+                                onClick = { onClickCandidate(assistant) },
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            ) {
+                                Text(
+                                    text = itemDisplayName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                assistant.hermesProfileName?.takeIf { it.isNotBlank() }?.let { profileName ->
+                                    Text(
+                                        text = profileName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(1.dp),
-                                    ) {
-                                        Text(
-                                            text = itemDisplayName,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        assistant.hermesProfileName?.takeIf { it.isNotBlank() }?.let { profileName ->
-                                            Text(
-                                                text = profileName,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = HugeIcons.Tick01,
-                                            contentDescription = stringResource(R.string.setting_page_assistant_selected),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            expanded = false
-                                            onOpenAssistantSettings(assistant)
-                                        },
-                                        modifier = Modifier.size(32.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = HugeIcons.Edit03,
-                                            contentDescription = stringResource(R.string.setting_page_model_and_services),
-                                            modifier = Modifier.size(15.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
                                 }
                             }
+                            if (selected) {
+                                Icon(
+                                    imageVector = HugeIcons.Tick01,
+                                    contentDescription = stringResource(R.string.setting_page_assistant_selected),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { onOpenAssistantSettings(assistant) },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = HugeIcons.Edit03,
+                                    contentDescription = stringResource(R.string.setting_page_model_and_services),
+                                    modifier = Modifier.size(15.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (index < assistants.lastIndex || assistants.size < DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS) {
+                            HorizontalDivider(
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.14f),
+                            )
                         }
                     }
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                }
+                val emptySlots = (DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS - assistants.size).coerceAtLeast(0)
+                repeat(emptySlots) { slotIndex ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                    ) {
+                        if (slotIndex < emptySlots - 1) {
+                            HorizontalDivider(
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.12f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerBottomAssistantPill(
+    settings: Settings,
+    openingBot: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onOpenBot: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dedupedSettings = remember(settings) { dedupeHermesProfileAssistants(settings).settings }
+    val currentAssistant = remember(dedupedSettings) { dedupedSettings.getCurrentAssistant() }
+    val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
+    val target = dedupedSettings.resolveHermesTarget(currentAssistant)
+    val fallbackBotTitle = if (target != null && target.profileName == null) HERMES_BOT_NAME else null
+    val currentDisplayName = resolveAssistantDisplayName(
+        assistant = currentAssistant,
+        fallbackDefaultName = defaultAssistantName,
+        profileBotTitle = fallbackBotTitle,
+    )
+
+    Surface(
+        modifier = modifier.height(52.dp),
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clickable(
+                        enabled = !openingBot,
+                        onClick = onOpenBot,
+                    )
+                    .padding(start = 10.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Crossfade(
+                    targetState = currentDisplayName to currentAssistant.avatar,
+                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    label = "drawerAssistantAvatar",
+                ) { (avatarName, avatarValue) ->
+                    UIAvatar(
+                        name = avatarName,
+                        value = avatarValue,
+                        shape = CircleShape,
+                        modifier = Modifier.size(32.dp),
+                        onClick = if (!openingBot) onOpenBot else null,
+                    )
+                }
+                Crossfade(
+                    targetState = currentDisplayName,
+                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    label = "drawerAssistantName",
+                ) { name ->
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .size(width = 44.dp, height = 52.dp)
+                    .clickable(onClick = onToggleExpanded),
+                contentAlignment = Alignment.Center,
             ) {
-                Row(
+                val arrowRotation by animateFloatAsState(
+                    targetValue = if (expanded) 0f else 180f,
+                    animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
+                    label = "drawerAssistantArrow",
+                )
+                Icon(
+                    imageVector = HugeIcons.ArrowDown01,
+                    contentDescription = stringResource(R.string.chat_page_drawer_switch_assistant),
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable(
-                            enabled = !openingBot,
-                            onClick = {
-                                expanded = false
-                                onOpenBot()
-                            },
-                        )
-                        .padding(start = 10.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Crossfade(
-                        targetState = currentDisplayName to currentAssistant.avatar,
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                        label = "drawerAssistantAvatar",
-                    ) { (avatarName, avatarValue) ->
-                        UIAvatar(
-                            name = avatarName,
-                            value = avatarValue,
-                            shape = CircleShape,
-                            modifier = Modifier.size(32.dp),
-                            onClick = if (!openingBot) {
-                                {
-                                    expanded = false
-                                    onOpenBot()
-                                }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                    Crossfade(
-                        targetState = currentDisplayName,
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                        label = "drawerAssistantName",
-                    ) { name ->
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(width = 44.dp, height = 52.dp)
-                        .clickable { expanded = !expanded },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val arrowRotation by animateFloatAsState(
-                        targetValue = if (expanded) 0f else 180f,
-                        animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
-                        label = "drawerAssistantArrow",
-                    )
-                    Icon(
-                        imageVector = HugeIcons.ArrowDown01,
-                        contentDescription = stringResource(R.string.chat_page_drawer_switch_assistant),
-                        modifier = Modifier
-                            .size(18.dp)
-                            .rotate(arrowRotation),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                        .size(18.dp)
+                        .rotate(arrowRotation),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }
