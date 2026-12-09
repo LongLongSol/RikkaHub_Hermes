@@ -213,7 +213,6 @@
   <string name="assistant_page_tab_memory">ความจำ</string>
   <string name="assistant_page_tab_prompt">พรอมต์</string>
   <string name="assistant_page_tab_request">คำขอกำหนดเอง</string>
-  <string name="assistant_page_tags">แท็ก</string>
   <string name="assistant_page_temperature">Temperature</string>
   <string name="assistant_page_temperature_warning">โดยปกติคือ 1 ไม่แนะนำให้เปลี่ยนสำหรับโมเดลการให้เหตุผล</string>
   <string name="assistant_page_template_preview">ดูตัวอย่าง:</string>
@@ -852,7 +851,6 @@
   <string name="setting_page_about">เกี่ยวกับ</string>
   <string name="setting_page_about_desc">เกี่ยวกับแอปนี้</string>
   <string name="setting_page_assistant">ผู้ช่วย</string>
-  <string name="setting_page_assistant_desc">ตั้งค่าผู้ช่วยส่วนบุคคล (เอเจนต์)</string>
   <string name="setting_page_built_in_tools">เครื่องมือในตัว</string>
   <string name="setting_page_preferences_network_proxy_invalid">กรอก URL พร็อกซีที่ถูกต้องซึ่งมีโฮสต์และพอร์ต</string>
   <string name="setting_page_preferences_network_auto_retry">ลองใหม่อัตโนมัติ</string>

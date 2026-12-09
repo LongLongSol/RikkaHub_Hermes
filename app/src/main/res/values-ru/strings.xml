@@ -123,7 +123,6 @@
   <string name="assistant_page_tab_memory">Память</string>
   <string name="assistant_page_tab_prompt">Подсказки</string>
   <string name="assistant_page_tab_request">Пользовательский запрос</string>
-  <string name="assistant_page_tags">Теги</string>
   <string name="assistant_page_temperature">Температура</string>
   <string name="assistant_page_temperature_warning">Обычно 1. Для моделей рассуждения изменение не рекомендуется.</string>
   <string name="assistant_page_template_preview">Предпросмотр:</string>
@@ -736,7 +735,6 @@
   <string name="setting_page_about">О приложении</string>
   <string name="setting_page_about_desc">Об этом приложении</string>
   <string name="setting_page_assistant">Ассистент</string>
-  <string name="setting_page_assistant_desc">Настроить персонализированных ассистентов (агентов)</string>
   <string name="setting_page_built_in_tools">Встроенные инструменты</string>
   <string name="setting_page_built_in_tools_desc">Выберите встроенные инструменты, поддерживаемые моделью. Эти инструменты предоставляются напрямую API и не требуют поддержки со стороны приложения. В настоящее время эта функция поддерживается только официальным API Gemini.</string>
   <string name="setting_page_built_in_tools_image_generation">Генерация изображений</string>

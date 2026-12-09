@@ -34,6 +34,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,12 +98,22 @@ fun AssistantMemoryPage(id: String) {
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val pagerState = rememberPagerState { MemoryTab.entries.size }
+    val assistantDisplayName = assistant.name.ifBlank {
+        stringResource(R.string.assistant_page_default_assistant)
+    }
 
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
                 title = {
                     Text(stringResource(R.string.assistant_page_tab_memory))
+                },
+                subtitle = {
+                    Text(
+                        text = assistantDisplayName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 },
                 navigationIcon = {
                     BackButton()
@@ -121,22 +132,24 @@ fun AssistantMemoryPage(id: String) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
-        AssistantMemoryContent(
-            assistant = assistant,
-            memories = memories,
-            consolidation = consolidation,
-            memoryId = vm.memoryId,
-            onOrganizeMemory = { vm.organizeMemory() },
-            onDeleteMemory = { vm.deleteMemory(it) },
-            onUpdateAssistant = { vm.update(it) },
-            innerPadding = innerPadding,
-            pagerState = pagerState,
-        )
+        key(assistant.id) {
+            AssistantMemoryContent(
+                assistant = assistant,
+                memories = memories,
+                consolidation = consolidation,
+                memoryId = vm.memoryId,
+                onOrganizeMemory = { vm.organizeMemory() },
+                onDeleteMemory = { vm.deleteMemory(it) },
+                onUpdateAssistant = { vm.update(it) },
+                innerPadding = innerPadding,
+                pagerState = pagerState,
+            )
+        }
     }
 }
 
 @Composable
-internal fun AssistantMemoryContent(
+private fun AssistantMemoryContent(
     assistant: Assistant,
     memories: List<MemoryFile>,
     consolidation: MemoryConsolidationStatus,

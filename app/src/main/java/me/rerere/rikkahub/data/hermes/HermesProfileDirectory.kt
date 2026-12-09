@@ -190,7 +190,15 @@ object HermesProfileDirectory {
         val merged = mergeHermesProfileAssistants(
             settings = ensuredSettings,
             provider = latestProvider,
-            profiles = profilesToMerge.map { it.toProfileSummary() },
+            profiles = profilesToMerge.map { profile ->
+                val localCustomName = findAssistantForProfile(
+                    settings = ensuredSettings,
+                    providerId = latestProvider.id,
+                    profile = profile,
+                )?.name?.takeIf { it.isNotBlank() }
+                val summary = profile.toProfileSummary()
+                if (localCustomName != null) summary.copy(displayName = localCustomName) else summary
+            },
         )
 
         val targetKey = target.profileKey

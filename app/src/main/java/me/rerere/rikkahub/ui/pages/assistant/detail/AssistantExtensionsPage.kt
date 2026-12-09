@@ -89,7 +89,7 @@ fun AssistantExtensionsPage(id: String) {
 }
 
 @Composable
-internal fun AssistantExtensionsContent(
+private fun AssistantExtensionsContent(
     assistant: Assistant,
     settings: Settings,
     skills: List<SkillMetadata>,

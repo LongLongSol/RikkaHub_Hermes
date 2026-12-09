@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.assistant
 
 import android.app.Application
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -14,11 +15,14 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
 import me.rerere.rikkahub.data.hermes.HermesProfileDataSource
 import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
 import me.rerere.rikkahub.data.hermes.HermesProfileFetchResult
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.model.Avatar
 import okhttp3.OkHttpClient
 
 sealed interface HermesProfilesUiState {
@@ -116,6 +120,52 @@ class AssistantVM(
                 target = profile,
                 allProfiles = current.profiles,
             )
+        }
+    }
+
+    fun updateCurrentAssistantName(name: String) {
+        val trimmed = name.trim()
+        viewModelScope.launch {
+            settingsStore.update { settings ->
+                val current = settings.getCurrentAssistant()
+                if (current.name == trimmed) return@update settings
+                settings.copy(
+                    assistants = settings.assistants.map { assistant ->
+                        if (assistant.id == current.id) {
+                            assistant.copy(name = trimmed)
+                        } else {
+                            assistant
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    fun updateCurrentAssistantAvatar(
+        avatar: Avatar,
+        filesManager: FilesManager,
+    ) {
+        viewModelScope.launch {
+            var oldAvatar: Avatar? = null
+            settingsStore.update { settings ->
+                val current = settings.getCurrentAssistant()
+                if (current.avatar == avatar) return@update settings
+                oldAvatar = current.avatar
+                settings.copy(
+                    assistants = settings.assistants.map { assistant ->
+                        if (assistant.id == current.id) {
+                            assistant.copy(avatar = avatar)
+                        } else {
+                            assistant
+                        }
+                    },
+                )
+            }
+            val previous = oldAvatar
+            if (previous is Avatar.Image && previous != avatar) {
+                filesManager.deleteChatFiles(listOf(previous.url.toUri()))
+            }
         }
     }
 }

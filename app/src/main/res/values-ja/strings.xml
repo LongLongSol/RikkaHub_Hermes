@@ -123,7 +123,6 @@
   <string name="assistant_page_tab_memory">記憶</string>
   <string name="assistant_page_tab_prompt">プロンプト</string>
   <string name="assistant_page_tab_request">カスタムリクエスト</string>
-  <string name="assistant_page_tags">タグ</string>
   <string name="assistant_page_temperature">温度</string>
   <string name="assistant_page_temperature_warning">通常は 1 です。推論モデルでは変更を推奨しません。</string>
   <string name="assistant_page_template_preview">プレビュー:</string>
@@ -736,7 +735,6 @@
   <string name="setting_page_about">アプリについて</string>
   <string name="setting_page_about_desc">このアプリについて</string>
   <string name="setting_page_assistant">アシスタント</string>
-  <string name="setting_page_assistant_desc">カスタムアシスタント（エージェント）を設定</string>
   <string name="setting_page_built_in_tools">組み込みツール</string>
   <string name="setting_page_built_in_tools_desc">モデルがサポートする組み込みツールを選択します。これらのツールはAPIに直接組み込まれており、アプリのサポートは不要です。現在、この機能は公式Gemini APIでのみサポートされています。</string>
   <string name="setting_page_built_in_tools_image_generation">画像生成</string>

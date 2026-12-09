@@ -150,7 +150,7 @@ fun AssistantPromptPage(id: String) {
 }
 
 @Composable
-internal fun AssistantPromptContent(
+private fun AssistantPromptContent(
     innerPadding: PaddingValues = PaddingValues(0.dp),
     assistant: Assistant,
     settings: Settings,
