@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -30,6 +31,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -55,11 +58,13 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -90,18 +95,18 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.launch
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.modifier.shimmer
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 
 internal const val INLINE_SEARCH_MAX_RESULTS = 20
 private const val INLINE_SEARCH_VISIBLE_ROWS = 3
-private const val SEARCH_WINGS_DURATION_MS = 220
-private const val SEARCH_ICON_DURATION_MS = 80
+private const val SEARCH_BAR_DURATION_MS = 240
 
 internal val ChatTopBarButtonSize = 48.dp
 internal val ChatTopBarIconSize = 24.dp
@@ -141,17 +146,13 @@ data class InlineSearchState(
 
 @Stable
 internal class InlineSearchTransitionState(initialExpanded: Boolean = false) {
-    val wings = Animatable(if (initialExpanded) 1f else 0f)
-    val icon = Animatable(if (initialExpanded) 1f else 0f)
+    val progressAnim = Animatable(if (initialExpanded) 1f else 0f)
 
-    val wingsProgress: Float
-        get() = wings.value
-
-    val iconProgress: Float
-        get() = icon.value
+    val progress: Float
+        get() = progressAnim.value
 
     val isVisible: Boolean
-        get() = wings.value > 0f || icon.value > 0f
+        get() = progressAnim.value > 0f
 }
 
 @Composable
@@ -170,38 +171,38 @@ internal fun ChatSearchInline(
     val navigationBars = WindowInsets.navigationBars
 
     LaunchedEffect(state.expanded, transitionState) {
-        val wingsSpec = tween<Float>(SEARCH_WINGS_DURATION_MS, easing = FastOutSlowInEasing)
-        val iconSpec = tween<Float>(SEARCH_ICON_DURATION_MS, easing = FastOutSlowInEasing)
-        if (state.expanded) {
-            // 先把右侧 1 号按钮切为搜索图标，同时左右两翼从两端锚点内缘向中间合拢。
-            coroutineScope {
-                launch {
-                    if (transitionState.icon.value < 1f) {
-                        transitionState.icon.animateTo(1f, iconSpec)
-                    }
-                }
-                launch {
-                    if (transitionState.wings.value < 1f) {
-                        transitionState.wings.animateTo(1f, wingsSpec)
-                    }
-                }
-            }
-        } else {
-            // 收起时反向：搜索条从中间向两端缩短，随后 1 号按钮恢复原图标。
-            if (transitionState.wings.value > 0f) {
-                transitionState.wings.animateTo(0f, wingsSpec)
-            }
-            if (transitionState.icon.value > 0f) {
-                transitionState.icon.animateTo(0f, iconSpec)
-            }
+        val target = if (state.expanded) 1f else 0f
+        val current = transitionState.progressAnim.value
+        if (current != target) {
+            val durationMs = (SEARCH_BAR_DURATION_MS * abs(target - current))
+                .roundToInt()
+                .coerceAtLeast(1)
+            transitionState.progressAnim.animateTo(
+                targetValue = target,
+                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+            )
         }
     }
     BackHandler(enabled = state.expanded, onBack = onCollapse)
 
+    fun submitSearch() {
+        val first = state.results.firstOrNull().takeUnless { state.loading }
+        if (first != null) {
+            onSelectResult(first)
+        } else if (state.query.isNotBlank()) {
+            onSearchImmediate()
+        }
+    }
+
     val inputReady by remember(state.expanded, transitionState) {
-        derivedStateOf { state.expanded && transitionState.wingsProgress == 1f && transitionState.iconProgress == 1f }
+        derivedStateOf { state.expanded && transitionState.progress == 1f }
+    }
+    val showEndAction by remember(transitionState) {
+        derivedStateOf { transitionState.isVisible }
     }
     val containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    val wingPath = remember { Path() }
     val barBoundsState = remember { mutableStateOf(IntRect.Zero) }
     val hasBarBounds by remember { derivedStateOf { barBoundsState.value.width > 0 } }
 
@@ -224,30 +225,71 @@ internal fun ChatSearchInline(
                 }
             }
             .drawBehind {
-                val progress = transitionState.wingsProgress
+                val progress = transitionState.progress
                 if (progress > 0f) {
+                    val radius = size.height / 2f
                     val halfWidth = size.width / 2f
-                    val wingWidth = lerp(0f, halfWidth, progress)
-                    val cornerRadius = CornerRadius(size.height / 2f)
-                    val fillColor = containerColor.copy(alpha = (progress * 4f).coerceAtMost(1f))
-                    if (progress >= 1f || wingWidth >= halfWidth) {
-                        // Draw one unbroken pill once the two wings meet so there is never a seam.
+                    val startWidth = size.height.coerceAtMost(halfWidth)
+                    val wingWidth = lerp(startWidth, halfWidth, progress)
+                    val gap = (size.width - wingWidth * 2f).coerceAtLeast(0f)
+                    val fillAlpha = (progress / 0.15f).coerceIn(0f, 1f)
+                    val fillColor = containerColor.copy(alpha = fillAlpha)
+                    val outerCorner = CornerRadius(radius, radius)
+
+                    if (progress >= 1f || gap <= 0.5f) {
+                        // 两半在中点合拢后改为整条圆角胶囊，确保接合处无缝隙。
                         drawRoundRect(
                             color = fillColor,
-                            cornerRadius = cornerRadius,
+                            cornerRadius = outerCorner,
                         )
                     } else {
-                        // Reveal both ends of a single shape so outer corners stay round and inner edges stay flush.
-                        clipRect(
-                            left = wingWidth,
-                            right = size.width - wingWidth,
-                            clipOp = ClipOp.Difference,
-                        ) {
-                            drawRoundRect(
-                                color = fillColor,
-                                cornerRadius = cornerRadius,
-                            )
-                        }
+                        // 左半从左端点 1 向右延长，右半从右端点 2 向左延长；
+                        // 临近中点时内侧圆角随剩余间距平滑收平，合拢成完整搜索栏。
+                        val innerRadius = (gap / 2f).coerceIn(0f, radius)
+                        val innerCorner = CornerRadius(innerRadius, innerRadius)
+                        wingPath.rewind()
+                        wingPath.addRoundRect(
+                            RoundRect(
+                                left = 0f,
+                                top = 0f,
+                                right = wingWidth,
+                                bottom = size.height,
+                                topLeftCornerRadius = outerCorner,
+                                topRightCornerRadius = innerCorner,
+                                bottomRightCornerRadius = innerCorner,
+                                bottomLeftCornerRadius = outerCorner,
+                            ),
+                        )
+                        wingPath.addRoundRect(
+                            RoundRect(
+                                left = size.width - wingWidth,
+                                top = 0f,
+                                right = size.width,
+                                bottom = size.height,
+                                topLeftCornerRadius = innerCorner,
+                                topRightCornerRadius = outerCorner,
+                                bottomRightCornerRadius = outerCorner,
+                                bottomLeftCornerRadius = innerCorner,
+                            ),
+                        )
+                        drawPath(path = wingPath, color = fillColor)
+                    }
+
+                    val borderAlpha = ((progress - 0.85f) / 0.15f).coerceIn(0f, 1f)
+                    if (borderAlpha > 0f) {
+                        val strokePx = 1.dp.toPx()
+                        val halfStroke = strokePx / 2f
+                        val insetRadius = (radius - halfStroke).coerceAtLeast(0f)
+                        drawRoundRect(
+                            color = borderColor.copy(alpha = borderColor.alpha * borderAlpha),
+                            topLeft = Offset(halfStroke, halfStroke),
+                            size = Size(
+                                width = (size.width - strokePx).coerceAtLeast(0f),
+                                height = (size.height - strokePx).coerceAtLeast(0f),
+                            ),
+                            cornerRadius = CornerRadius(insetRadius, insetRadius),
+                            style = Stroke(width = strokePx),
+                        )
                     }
                 }
             },
@@ -260,7 +302,7 @@ internal fun ChatSearchInline(
                     .fillMaxSize()
                     .pointerInput(Unit) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
                             waitForUpOrCancellation()?.consume()
                         }
@@ -275,12 +317,11 @@ internal fun ChatSearchInline(
                 onCollapse = onCollapse,
                 onFocusLost = onFocusLost,
                 onQueryChange = onQueryChange,
-                onSelectResult = onSelectResult,
-                onSearchImmediate = onSearchImmediate,
+                onSubmit = { submitSearch() },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(ChatTopBarButtonSize)
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = ChatTopBarButtonSize),
             )
             if (state.query.isNotBlank() && hasBarBounds) {
                 val windowInfo = LocalWindowInfo.current
@@ -345,6 +386,46 @@ internal fun ChatSearchInline(
                 }
             }
         }
+        if (showEndAction) {
+            IconButton(
+                onClick = { submitSearch() },
+                enabled = inputReady,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .size(ChatTopBarButtonSize),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = RightBrowserPanelIcon,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(ChatTopBarIconSize)
+                            .graphicsLayer {
+                                val t = (transitionState.progress * 2f).coerceIn(0f, 1f)
+                                alpha = 1f - t
+                                val scale = lerp(1f, 0.72f, t)
+                                scaleX = scale
+                                scaleY = scale
+                            },
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Icon(
+                        imageVector = HugeIcons.Search01,
+                        contentDescription = if (inputReady) stringResource(R.string.chat_page_search_chats) else null,
+                        modifier = Modifier
+                            .size(ChatTopBarIconSize)
+                            .graphicsLayer {
+                                val t = ((transitionState.progress - 0.4f) / 0.6f).coerceIn(0f, 1f)
+                                alpha = t
+                                val scale = lerp(0.72f, 1f, t)
+                                scaleX = scale
+                                scaleY = scale
+                            },
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -356,8 +437,7 @@ private fun InlineSearchInput(
     onCollapse: () -> Unit,
     onFocusLost: () -> Unit,
     onQueryChange: (String) -> Unit,
-    onSelectResult: (InlineSearchResultItem) -> Unit,
-    onSearchImmediate: () -> Unit,
+    onSubmit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val textFieldState = remember { TextFieldState(initialText = state.query) }
@@ -407,15 +487,6 @@ private fun InlineSearchInput(
         }
     }
 
-    fun submitFirstResult() {
-        val first = state.results.firstOrNull().takeUnless { state.loading }
-        if (first != null) {
-            onSelectResult(first)
-        } else if (state.query.isNotBlank()) {
-            onSearchImmediate()
-        }
-    }
-
     val textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface)
     BasicTextField(
         state = textFieldState,
@@ -436,7 +507,7 @@ private fun InlineSearchInput(
             }
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
-                    submitFirstResult()
+                    onSubmit()
                     true
                 } else {
                     false
@@ -446,7 +517,7 @@ private fun InlineSearchInput(
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         lineLimits = TextFieldLineLimits.SingleLine,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        onKeyboardAction = { submitFirstResult() },
+        onKeyboardAction = { onSubmit() },
         decorator = { innerTextField ->
             Box(
                 modifier = Modifier.fillMaxHeight(),
