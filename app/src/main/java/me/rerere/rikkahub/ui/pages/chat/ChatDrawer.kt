@@ -74,6 +74,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -147,6 +148,7 @@ import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.pages.setting.SettingPageNavigationHint
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.components.Tooltip
@@ -156,14 +158,16 @@ import kotlin.uuid.Uuid
 
 private const val HERMES_BOT_NAME = "珑"
 private const val MAX_GREETING_LENGTH = 24
-private val DRAWER_ASSISTANT_CURRENT_ROW_HEIGHT = 60.dp
+private val DRAWER_ASSISTANT_TRAY_CONTAINER = Color(0xFF302921)
+private val DRAWER_ASSISTANT_ROW_HEIGHT = 60.dp
 private val DRAWER_ASSISTANT_CURRENT_AVATAR_SIZE = 40.dp
 private val DRAWER_ASSISTANT_ARROW_TOUCH_WIDTH = 44.dp
-private val DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT = 52.dp
 private val DRAWER_ASSISTANT_CANDIDATE_AVATAR_SIZE = 34.dp
-private const val DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS = 3
-private val DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT =
-    DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT * DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
+private const val DRAWER_ASSISTANT_EXPANDED_TOTAL_ROWS = 3
+private const val DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS =
+    DRAWER_ASSISTANT_EXPANDED_TOTAL_ROWS - 1
+private val DRAWER_ASSISTANT_CANDIDATE_AREA_HEIGHT =
+    DRAWER_ASSISTANT_ROW_HEIGHT * DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS
 private const val DRAWER_ASSISTANT_EXPAND_ANIM_MS = 200
 private val DRAWER_BOTTOM_BAR_SPACING = 8.dp
 
@@ -1072,7 +1076,9 @@ fun ChatDrawerContent(
                 )
 
                 Box(
-                    modifier = Modifier.height(DRAWER_ASSISTANT_CURRENT_ROW_HEIGHT),
+                    modifier = Modifier
+                        .width(DrawerTrailingButtonSize)
+                        .height(DRAWER_ASSISTANT_ROW_HEIGHT),
                     contentAlignment = Alignment.Center,
                 ) {
                     DrawerAction(
@@ -2476,11 +2482,16 @@ private fun DrawerAssistantTray(
     }
 
     val currentDisplayName = displayNameOf(currentAssistant)
+    val trayContainerColor = if (LocalDarkMode.current) {
+        DRAWER_ASSISTANT_TRAY_CONTAINER
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
 
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.large,
-        color = DrawerDefaults.modalContainerColor,
+        color = trayContainerColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -2499,15 +2510,19 @@ private fun DrawerAssistantTray(
                     animationSpec = tween(durationMillis = DRAWER_ASSISTANT_EXPAND_ANIM_MS),
                 ),
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    val scrollable = candidates.size > DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
+                // 展开总高固定三栏（2 栏候选区 + 1 栏钉底当前行），不随 profile 数量伸缩；超出两栏候选时内部垂直滚动
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(DRAWER_ASSISTANT_CANDIDATE_AREA_HEIGHT),
+                ) {
+                    val scrollable = candidates.size > DRAWER_ASSISTANT_CANDIDATE_VISIBLE_ROWS
                     val listModifier = if (scrollable) {
                         Modifier
-                            .fillMaxWidth()
-                            .height(DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT)
+                            .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                     } else {
-                        Modifier.fillMaxWidth()
+                        Modifier.fillMaxSize()
                     }
                     Column(modifier = listModifier) {
                         candidates.forEach { assistant ->
@@ -2516,7 +2531,7 @@ private fun DrawerAssistantTray(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                    .height(DRAWER_ASSISTANT_ROW_HEIGHT)
                                     .clip(MaterialTheme.shapes.medium)
                                     .clickable { onSwitchAssistant(assistant) }
                                     .padding(start = 13.dp, end = 2.dp),
@@ -2604,6 +2619,7 @@ private fun DrawerAssistantTray(
                         HorizontalDivider(
                             thickness = 0.5.dp,
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                            modifier = Modifier.align(Alignment.BottomCenter),
                         )
                     }
                 }
@@ -2612,7 +2628,7 @@ private fun DrawerAssistantTray(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(DRAWER_ASSISTANT_CURRENT_ROW_HEIGHT),
+                    .height(DRAWER_ASSISTANT_ROW_HEIGHT),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -2661,7 +2677,7 @@ private fun DrawerAssistantTray(
                     modifier = Modifier
                         .size(
                             width = DRAWER_ASSISTANT_ARROW_TOUCH_WIDTH,
-                            height = DRAWER_ASSISTANT_CURRENT_ROW_HEIGHT,
+                            height = DRAWER_ASSISTANT_ROW_HEIGHT,
                         )
                         .clip(MaterialTheme.shapes.medium)
                         .clickable(
