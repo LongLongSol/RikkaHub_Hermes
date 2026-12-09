@@ -56,6 +56,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.contentColorFor
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
@@ -157,7 +159,7 @@ import kotlin.uuid.Uuid
 private const val HERMES_BOT_NAME = "珑"
 private const val MAX_GREETING_LENGTH = 24
 private val DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT = 44.dp
-private val DRAWER_ASSISTANT_CANDIDATE_VERTICAL_PADDING = 4.dp
+private val DRAWER_ASSISTANT_CANDIDATE_VERTICAL_PADDING = 2.dp
 private const val DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS = 3
 private val DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT =
     DRAWER_ASSISTANT_CANDIDATE_ROW_HEIGHT * DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
@@ -679,16 +681,44 @@ fun ChatDrawerContent(
                 }
             }
 
-            ConversationList(
-                conversations = conversations,
-                listState = conversationListState,
-                pinned = pinned,
-                onNewChat = if (useHermesProjects) {
-                    { navigateToChatPage(navController) }
-                } else null,
-                emptyContent = emptyContent,
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                header = {
+            var pullRefreshing by remember { mutableStateOf(false) }
+            val pullToRefreshState = rememberPullToRefreshState()
+            PullToRefreshBox(
+                isRefreshing = pullRefreshing,
+                onRefresh = {
+                    if (pullRefreshing) return@PullToRefreshBox
+                    scope.launch {
+                        pullRefreshing = true
+                        try {
+                            drawerVm.refreshConversations()
+                            conversations.refresh()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            Log.w("ChatDrawer", "Pull-to-refresh conversations failed", e)
+                        } finally {
+                            pullRefreshing = false
+                        }
+                    }
+                },
+                state = pullToRefreshState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    ConversationList(
+                        conversations = conversations,
+                        listState = conversationListState,
+                        pinned = pinned,
+                        onNewChat = if (useHermesProjects) {
+                            { navigateToChatPage(navController) }
+                        } else null,
+                        emptyContent = emptyContent,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        header = {
                     item(key = "drawer_actions") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (updateChecksEnabled && !BuildConfig.IS_PLAY_STORE) {
@@ -990,6 +1020,8 @@ fun ChatDrawerContent(
                     )
                 }
             }
+                }
+            }
 
             var assistantCandidatesExpanded by remember { mutableStateOf(false) }
             val openBot = { openHermesBot() }
@@ -1058,8 +1090,7 @@ fun ChatDrawerContent(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = DrawerTrailingEndPadding)
-                            .padding(bottom = 8.dp),
+                            .padding(horizontal = DrawerTrailingEndPadding),
                     )
                 }
 
@@ -2468,20 +2499,25 @@ private fun DrawerAssistantCandidatePanel(
         )
     }
 
-    // 与抽屉同底色（透明），无卡片/无阴影，按实际候选数紧凑收拢高度，超过 3 项才内部滚动
+    // 与抽屉同底色（透明），无卡片/无阴影，高度严格等于 候选行数 × 44dp + 4dp 上下内边距（>3 项封顶 132dp 并内部滚动）
     Column(modifier = modifier) {
         HorizontalDivider(
             thickness = 0.5.dp,
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
         )
-        val scrollEnabled = assistants.size > DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
-        Column(
-            modifier = Modifier
+        val scrollable = assistants.size > DRAWER_ASSISTANT_CANDIDATE_MAX_VISIBLE_ROWS
+        val listModifier = if (scrollable) {
+            Modifier
                 .fillMaxWidth()
                 .padding(vertical = DRAWER_ASSISTANT_CANDIDATE_VERTICAL_PADDING)
-                .heightIn(max = DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT)
-                .verticalScroll(rememberScrollState(), enabled = scrollEnabled),
-        ) {
+                .height(DRAWER_ASSISTANT_CANDIDATE_MAX_HEIGHT)
+                .verticalScroll(rememberScrollState())
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .padding(vertical = DRAWER_ASSISTANT_CANDIDATE_VERTICAL_PADDING)
+        }
+        Column(modifier = listModifier) {
             assistants.forEach { assistant ->
                 val selected = assistant.id == currentAssistant.id
                 val itemDisplayName = displayNameOf(assistant)

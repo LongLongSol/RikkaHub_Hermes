@@ -576,6 +576,7 @@ class ChatDrawerVM(
         assistantId: Uuid,
         includeProfiles: Boolean,
         force: Boolean,
+        showOverlayOverride: Boolean? = null,
     ) {
         val settings = settingsStore.awaitLoaded()
         val assistant = settings.getAssistantById(assistantId) ?: return
@@ -589,7 +590,7 @@ class ChatDrawerVM(
             return
         }
 
-        val showOverlay = !hasLocalCache || force
+        val showOverlay = showOverlayOverride ?: (!hasLocalCache || force)
         if (showOverlay) {
             LoadingCoordinator.show(
                 source = "drawer_sessions_sync",
@@ -630,6 +631,55 @@ class ChatDrawerVM(
                 includeProfiles = includeProfiles,
                 force = includeProfiles,
             )
+        }
+    }
+
+    /**
+     * 左屏下拉刷新对话列表：复用现有 Hermes 同步路径（会话标志、项目树、归档列表、会话列表），
+     * 强制刷新但不弹全屏加载遮罩；失败时仅记录日志并保留原列表，让指示器静默收起。
+     */
+    suspend fun refreshConversations() {
+        try {
+            val assistantId = assistantIdFlow.first()
+            pinnedRefresh.update { it + 1 }
+            coroutineScope {
+                launch {
+                    runCatching { syncHermesSessionFlags(assistantId, force = true) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "Pull-to-refresh session flags failed", e)
+                        }
+                }
+                launch {
+                    runCatching { syncHermesProjectsForAssistant(assistantId, force = true) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "Pull-to-refresh projects failed", e)
+                        }
+                }
+                if (_hermesArchivedState.value.loaded && !_hermesArchivedState.value.unsupported) {
+                    runCatching { loadArchivedHermesSessions(force = true) }
+                        .onFailure { e ->
+                            if (e is CancellationException) throw e
+                            Log.w(TAG, "Pull-to-refresh archived sessions failed", e)
+                        }
+                }
+                runCatching {
+                    syncHermesSessionsWithCache(
+                        assistantId = assistantId,
+                        includeProfiles = false,
+                        force = true,
+                        showOverlayOverride = false,
+                    )
+                }.onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Pull-to-refresh sessions failed", e)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Pull-to-refresh conversations failed", e)
         }
     }
 
