@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -1073,4 +1074,52 @@ private fun DrawScope.drawCornerBrackets(
     drawLine(color, Offset(r, b), Offset(r, b - armLength), strokeWidth)
     drawLine(color, Offset(l, b), Offset(l + armLength, b), strokeWidth)
     drawLine(color, Offset(l, b), Offset(l, b - armLength), strokeWidth)
+}
+
+/**
+ * v3 原始脉冲条（原样搬自 commit 2ea67072 的 `StructuralTelemetryBar`）：
+ * 16 段竖条，波头自左向右扫过，波峰处抬高变亮，其余保持基高与低透明。
+ * 节奏由外部 `cyclePhaseProvider`（0..1）驱动，波头位置映射到 -0.25..1.25。
+ */
+@Composable
+internal fun StructuralTelemetryBar(
+    cyclePhaseProvider: () -> Float,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val activeColor = colorScheme.primary
+    val baseColor = colorScheme.outlineVariant.copy(alpha = 0.45f)
+
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(10.dp),
+    ) {
+        val waveHead = lerpF(-0.25f, 1.25f, cyclePhaseProvider().coerceIn(0f, 1f))
+        val count = 16
+        val gap = 4.dp.toPx()
+        val segWidth = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
+        val baseHeight = 4.dp.toPx()
+        val maxHeight = size.height
+
+        for (i in 0 until count) {
+            val norm = i.toFloat() / (count - 1).coerceAtLeast(1)
+            val dist = abs(norm - waveHead)
+            val intensity = (1f - (dist / 0.28f)).coerceIn(0f, 1f)
+            val barHeight = lerpF(baseHeight, maxHeight, intensity * intensity)
+            val left = i * (segWidth + gap)
+            val top = (size.height - barHeight) * 0.5f
+
+            drawRoundRect(
+                color = if (intensity > 0.05f) {
+                    activeColor.copy(alpha = lerpF(0.28f, 1f, intensity))
+                } else {
+                    baseColor
+                },
+                topLeft = Offset(left, top),
+                size = Size(segWidth, barHeight),
+                cornerRadius = CornerRadius(1.dp.toPx(), 1.dp.toPx()),
+            )
+        }
+    }
 }

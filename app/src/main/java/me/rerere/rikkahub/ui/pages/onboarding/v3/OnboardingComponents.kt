@@ -507,7 +507,13 @@ internal fun ArchitecturalCredentialButton(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = OnboardingStrings.CREDENTIAL_LABEL,
+                text = if (mode == CredentialButtonMode.HANDSHAKING) {
+                    OnboardingStrings.handshakeStageLabel(
+                        handshakeWaveState.stage ?: HermesOnboardingProgress.HANDSHAKING,
+                    )
+                } else {
+                    OnboardingStrings.CREDENTIAL_LABEL
+                },
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 0.3.sp,
@@ -579,15 +585,6 @@ internal fun ArchitecturalCredentialButton(
                     .fillMaxSize()
                     .clip(shape),
             ) {
-                if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
-                    CredentialSweepClockDriver(
-                        sessionId = handshakeWaveState.sessionId,
-                        onWaveStarted = onWaveStarted,
-                        onWaveCompleted = onWaveCompleted,
-                        modifier = Modifier.matchParentSize(),
-                    )
-                }
-
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
@@ -602,11 +599,28 @@ internal fun ArchitecturalCredentialButton(
                         modifier = Modifier.size(20.dp),
                     )
 
+                    if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
+                        CredentialSweepClockDriver(
+                            sessionId = handshakeWaveState.sessionId,
+                            onWaveStarted = onWaveStarted,
+                            onWaveCompleted = onWaveCompleted,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
                     AnimatedContent(
-                        targetState = primaryText,
+                        targetState = if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
+                            ""
+                        } else {
+                            primaryText
+                        },
                         transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
                         contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier.weight(1f),
+                        modifier = if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
+                            Modifier
+                        } else {
+                            Modifier.weight(1f)
+                        },
                         label = "cred_row_primary_text",
                     ) { displayedText ->
                         Text(
@@ -870,7 +884,7 @@ private fun CredentialSweepClockDriver(
             }
         }
 
-        CredentialSweepWaveCanvas(
+        StructuralTelemetryBar(
             cyclePhaseProvider = { cyclePhaseState.value },
             modifier = modifier,
         )
