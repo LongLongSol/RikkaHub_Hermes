@@ -70,6 +70,7 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -210,6 +211,9 @@ class HermesSessionHub(
     private val _projectSelectionRequests = MutableSharedFlow<HermesProjectSelection>(extraBufferCapacity = 8)
     val projectSelectionRequests: SharedFlow<HermesProjectSelection> = _projectSelectionRequests.asSharedFlow()
 
+    private val _modelSwitchNotices = MutableSharedFlow<HermesModelSwitchNotice>(extraBufferCapacity = 8)
+    val modelSwitchNotices: SharedFlow<HermesModelSwitchNotice> = _modelSwitchNotices.asSharedFlow()
+
     private val handles = ConcurrentHashMap<Uuid, LiveHandle>()
     private val searchDatabase by lazy { GlobalContext.get().get<AppDatabase>() }
     private val searchCache by lazy { HermesSearchCache(searchDatabase) }
@@ -245,6 +249,20 @@ class HermesSessionHub(
                 }
                 resetConnections()
                 runCatching { syncProfilesAndSessions() }
+            }
+        }
+        // 草稿会话在任意入口（首次发送、Composer 命令或外部绑定）获得 serverSessionId 后立即补发待同步的 config.set。
+        hubScope.launch {
+            registry.sessionBoundFlow.collect { binding ->
+                val convId = runCatching { Uuid.parse(binding.conversationId) }.getOrNull() ?: return@collect
+                val state = registry.getModelState(convId) ?: return@collect
+                if (!state.pendingModelSync && !state.pendingReasoningSync) return@collect
+                val settings = settingsStore.awaitLoaded()
+                val target = resolveTargetForBinding(settings, binding) ?: return@collect
+                if (!hasCredentials(target.provider)) return@collect
+                launch {
+                    getOrCreateHandle(convId).flushPendingSessionConfigIfNeeded(target, binding.serverSessionId)
+                }
             }
         }
     }
@@ -645,6 +663,13 @@ class HermesSessionHub(
 
     fun observeSessionMetrics(conversationId: Uuid): StateFlow<HermesSessionMetrics?> =
         getOrCreateHandle(conversationId).sessionMetrics
+
+    fun observeSessionModelState(conversationId: Uuid): Flow<HermesSessionModelState?> =
+        registry.observeModelState(conversationId)
+
+    fun recordSessionModelOverride(conversationId: Uuid, model: String, provider: String?) {
+        handles[conversationId]?.recordSessionModelOverride(model, provider)
+    }
 
     fun observeTodoState(conversationId: Uuid): StateFlow<HermesTodoState?> =
         getOrCreateHandle(conversationId).todoState
@@ -1287,6 +1312,7 @@ class HermesSessionHub(
         handle.turnMutex.withLock {
             gateway.ensureConnected()
             currentCoroutineContext().ensureActive()
+            handle.flushPendingSessionConfigIfNeeded(target, gateway.currentStoredSessionId)
             val liveTurn = try {
                 if (attachmentParts.isEmpty()) {
                     gateway.submitLive(text)
@@ -1405,6 +1431,7 @@ class HermesSessionHub(
         handle.turnMutex.withLock {
             gateway.ensureConnected()
             currentCoroutineContext().ensureActive()
+            handle.flushPendingSessionConfigIfNeeded(target, gateway.currentStoredSessionId)
             val truncatedTurn = try {
                 gateway.submitWithTruncation(
                     text = promptText,
@@ -1577,7 +1604,97 @@ class HermesSessionHub(
         private val _error = MutableStateFlow<Throwable?>(null)
         val error: StateFlow<Throwable?> = _error.asStateFlow()
 
+        private val modelSyncMutex = Mutex()
+        @Volatile
+        private var lastGatewayObservedModel: String? = null
+
         val isReferenced: Boolean get() = refCount.get() > 0
+
+        fun recordSessionModelOverride(model: String, provider: String?) {
+            val cleanModel = model.trim().takeIf { it.isNotEmpty() } ?: return
+            val cleanProvider = provider?.trim()?.takeIf { it.isNotEmpty() }
+            _sessionMetrics.update { existing ->
+                (existing ?: HermesSessionMetrics()).copy(
+                    model = cleanModel,
+                    provider = cleanProvider ?: existing?.provider,
+                )
+            }
+        }
+
+        /**
+         * 若草稿期暂存了会话级模型/推理档位，在会话创建并拿到 `serverSessionId` 后立即补发一次 `config.set`；
+         * 失败时回滚本地暂存并通过 [modelSwitchNotices] 弹出可见提示。
+         */
+        suspend fun flushPendingSessionConfigIfNeeded(target: HermesTarget, serverSessionId: String?) {
+            val sid = serverSessionId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: registry.getByConversationId(conversationId)?.serverSessionId
+                ?: return
+            modelSyncMutex.withLock {
+                val state = registry.getModelState(conversationId) ?: return
+                if (state.pendingModelSync && !state.model.isNullOrBlank()) {
+                    try {
+                        val outcome = HermesSessionModelConfig.setSessionModel(
+                            context = context,
+                            target = target,
+                            client = okHttpClient,
+                            serverSessionId = sid,
+                            upstreamProvider = state.provider.orEmpty(),
+                            modelId = state.model,
+                        )
+                        if (outcome.confirmRequired) {
+                            registry.rollbackPendingModel(conversationId)
+                            val msg = outcome.confirmMessage?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.hermes_model_switch_confirm_fallback)
+                            _modelSwitchNotices.tryEmit(
+                                HermesModelSwitchNotice(conversationId, msg, isError = true),
+                            )
+                        } else {
+                            val resolvedModel = outcome.model ?: state.model
+                            val resolvedProvider = outcome.provider ?: state.provider
+                            registry.recordSessionModelSwitch(
+                                conversationId = conversationId,
+                                provider = resolvedProvider,
+                                model = resolvedModel,
+                            )
+                            recordSessionModelOverride(resolvedModel, resolvedProvider)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to flush pending Hermes model for $conversationId", e)
+                        registry.rollbackPendingModel(conversationId)
+                        val msg = e.message?.takeIf { it.isNotBlank() }
+                            ?: context.getString(R.string.hermes_model_switch_failed)
+                        _modelSwitchNotices.tryEmit(
+                            HermesModelSwitchNotice(conversationId, msg, isError = true),
+                        )
+                    }
+                }
+                val latestState = registry.getModelState(conversationId) ?: return
+                if (latestState.pendingReasoningSync && !latestState.reasoningEffort.isNullOrBlank()) {
+                    try {
+                        val applied = HermesSessionModelConfig.setSessionReasoningEffort(
+                            context = context,
+                            target = target,
+                            client = okHttpClient,
+                            serverSessionId = sid,
+                            effort = latestState.reasoningEffort,
+                        )
+                        registry.recordSessionReasoningEffort(conversationId, applied)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to flush pending Hermes reasoning for $conversationId", e)
+                        registry.rollbackPendingReasoning(conversationId)
+                        val msg = e.message?.takeIf { it.isNotBlank() }
+                            ?: context.getString(R.string.hermes_reasoning_switch_failed)
+                        _modelSwitchNotices.tryEmit(
+                            HermesModelSwitchNotice(conversationId, msg, isError = true),
+                        )
+                    }
+                }
+            }
+        }
 
         fun clearError() {
             _error.value = null
@@ -1969,6 +2086,12 @@ class HermesSessionHub(
             if (watchJob?.isActive != true || forceReconnect) {
                 startWatchLoop(gw, target, serverSessionId)
             }
+            val pendingState = registry.getModelState(conversationId)
+            if (pendingState != null && (pendingState.pendingModelSync || pendingState.pendingReasoningSync)) {
+                scope.launch {
+                    flushPendingSessionConfigIfNeeded(target, serverSessionId)
+                }
+            }
             if (forceReloadHistory && initialFetchJob?.isActive != true) {
                 initialFetchJob = scope.launch {
                     fetchInitialHistoryPage(target, serverSessionId)
@@ -2311,7 +2434,44 @@ class HermesSessionHub(
             activeGatewayKey = key
             gatewayForwardJobs = listOf(
                 scope.launch { gw.connectionState.collect { _connectionState.value = it } },
-                scope.launch { gw.sessionMetrics.collect { _sessionMetrics.value = it } },
+                scope.launch {
+                    gw.sessionMetrics.collect { incoming ->
+                        val incomingModel = incoming?.model?.trim()?.takeIf { it.isNotEmpty() }
+                        val prevObserved = lastGatewayObservedModel
+                        if (incomingModel != null) {
+                            lastGatewayObservedModel = incomingModel
+                        }
+                        val storedState = registry.getModelState(conversationId)
+                        val activeOverride = storedState?.serverModelOverride?.trim()?.takeIf { it.isNotEmpty() }
+                        if (incomingModel != null && storedState?.pendingModelSync != true) {
+                            if (prevObserved == null || incomingModel != prevObserved) {
+                                if (activeOverride == null || incomingModel != prevObserved) {
+                                    registry.syncServerObservedModel(
+                                        conversationId = conversationId,
+                                        model = incomingModel,
+                                        provider = incoming.provider,
+                                    )
+                                }
+                            }
+                        }
+                        val refreshed = registry.getModelState(conversationId)
+                        val refreshedOverride = refreshed?.serverModelOverride?.trim()?.takeIf { it.isNotEmpty() }
+                        val refreshedProvider = refreshed?.serverProviderOverride?.trim()?.takeIf { it.isNotEmpty() }
+                        _sessionMetrics.value = if (
+                            refreshedOverride != null &&
+                            incoming != null &&
+                            incomingModel == prevObserved &&
+                            incomingModel != refreshedOverride
+                        ) {
+                            incoming.copy(
+                                model = refreshedOverride,
+                                provider = refreshedProvider ?: incoming.provider,
+                            )
+                        } else {
+                            incoming
+                        }
+                    }
+                },
                 scope.launch { gw.todoState.collect { _todoState.value = it } },
                 scope.launch {
                     gw.collectResumedTurns(
