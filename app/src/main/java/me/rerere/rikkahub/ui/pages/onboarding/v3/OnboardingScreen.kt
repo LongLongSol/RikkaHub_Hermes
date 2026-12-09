@@ -120,7 +120,6 @@ fun OnboardingScreen(
 
     val waveMachine = remember { LoginWaveStateMachine() }
     val waveState by waveMachine.state.collectAsStateWithLifecycle()
-    val convergeProgress = remember { Animatable(0f) }
 
     var authJob by remember { mutableStateOf<Job?>(null) }
     var exchangeJob by remember { mutableStateOf<Job?>(null) }
@@ -152,19 +151,12 @@ fun OnboardingScreen(
         isUrlTypingSettled = true
     }
 
-    // 脉冲波门控满足后的合拢（320ms）→ 退场衔接（380ms）编排
+    // 三波门控满足后：凭据行短暂显示「登录凭据已验证 ✓」→ 引导页整屏右移退场（380ms）
     LaunchedEffect(waveState.phase) {
         when (waveState.phase) {
             LoginWavePhase.CONVERGING -> {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                convergeProgress.snapTo(0f)
-                convergeProgress.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(
-                        durationMillis = OnboardingMotionSpec.CONVERGE_DURATION_MS,
-                        easing = OnboardingMotionSpec.WaveConvergeEasing,
-                    ),
-                )
+                delay(OnboardingMotionSpec.CONVERGE_DURATION_MS.toLong())
                 waveMachine.onConvergenceFinished()
             }
             LoginWavePhase.EXITING -> {
@@ -177,10 +169,10 @@ fun OnboardingScreen(
                     currentOnCompleted()
                 }
             }
-            LoginWavePhase.IDLE -> {
-                convergeProgress.snapTo(0f)
-            }
-            LoginWavePhase.PULSING, LoginWavePhase.COMPLETED -> Unit
+            LoginWavePhase.IDLE,
+            LoginWavePhase.PULSING,
+            LoginWavePhase.COMPLETED,
+            -> Unit
         }
     }
 
@@ -415,6 +407,7 @@ fun OnboardingScreen(
         val token = verifiedToken ?: return
         focusManager.clearFocus()
         activeError = null
+        hasFailedLoginAttempt = false
         waveMachine.startConnecting()
 
         scope.launch {
@@ -445,12 +438,12 @@ fun OnboardingScreen(
         }
     }
 
-    val credentialButtonMode = when {
-        isAuthorizing -> CredentialButtonMode.AUTHORIZING
-        verifiedToken != null -> CredentialButtonMode.VERIFIED
-        validNormalizedUrl != null -> CredentialButtonMode.READY
-        else -> CredentialButtonMode.LOCKED
-    }
+    val credentialButtonMode = resolveCredentialButtonMode(
+        isAuthorizing = isAuthorizing,
+        wavePhase = waveState.phase,
+        hasVerifiedToken = verifiedToken != null,
+        hasValidUrl = validNormalizedUrl != null,
+    )
 
     val emblemState = when {
         waveState.isConverging || waveState.isExitingOrCompleted -> EmblemVisualState.SUCCESS
@@ -620,7 +613,6 @@ fun OnboardingScreen(
                 },
                 loginEnabled = introCompleted && verifiedToken != null && !isAuthorizing && !isLoginBusy,
                 waveState = waveState,
-                convergeProgressProvider = { convergeProgress.value },
                 onWaveStarted = waveMachine::onWaveStarted,
                 onWaveCompleted = waveMachine::onWaveCompleted,
                 onLoginClick = ::submitLogin,
@@ -880,7 +872,6 @@ private fun SingleScreenOnboardingForm(
     loginButtonText: String,
     loginEnabled: Boolean,
     waveState: LoginWaveState,
-    convergeProgressProvider: () -> Float,
     onWaveStarted: () -> Unit,
     onWaveCompleted: () -> Unit,
     onLoginClick: () -> Unit,
@@ -943,7 +934,7 @@ private fun SingleScreenOnboardingForm(
                 ),
             )
 
-            // 字段二：登录凭据按钮（固定高度，状态切换不引起下方登录按钮移位）
+            // 字段二：登录凭据行（固定高度，握手期间承接向右扫描脉冲与阶段文字，不撑大、不换行）
             ArchitecturalCredentialButton(
                 mode = credentialButtonMode,
                 onAuthorizeClick = onAuthorizeClick,
@@ -951,10 +942,13 @@ private fun SingleScreenOnboardingForm(
                 onOpenInBrowserClick = onOpenInBrowserClick,
                 diagnosticPort = diagnosticPort,
                 diagnosticConnectionCount = diagnosticConnectionCount,
+                handshakeWaveState = waveState,
+                onWaveStarted = onWaveStarted,
+                onWaveCompleted = onWaveCompleted,
             )
         }
 
-        // 登录按钮（全宽亮金色；连接时内置脉冲涟漪波与固定居中状态文字）
+        // 登录按钮（实心金色圆角白字「登录」，禁用态与握手期间降透明不可点，不变形）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -968,10 +962,6 @@ private fun SingleScreenOnboardingForm(
             ArchitecturalLoginButton(
                 text = loginButtonText,
                 enabled = loginEnabled,
-                waveState = waveState,
-                convergeProgressProvider = convergeProgressProvider,
-                onWaveStarted = onWaveStarted,
-                onWaveCompleted = onWaveCompleted,
                 onClick = onLoginClick,
             )
         }

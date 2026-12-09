@@ -99,8 +99,30 @@ internal enum class CredentialButtonMode {
     /** 已打开浏览器，正等待 loopback 回调：支持主动取消 */
     AUTHORIZING,
 
-    /** 凭据已验证：文案变为「登录凭据已验证」并退回灰态不可点 */
+    /** 凭据已验证：文案变为「登录凭据已验证」并带 ✓ */
     VERIFIED,
+
+    /** 握手中：承接登录阶段文字与自左向右扫描脉冲光带，保持与常态相同高度与位置 */
+    HANDSHAKING,
+}
+
+/**
+ * 推导「登录凭据」行的展示模式：
+ * - 授权等待期优先展示 [CredentialButtonMode.AUTHORIZING]；
+ * - 点击登录后脉冲波进行期（[LoginWavePhase.PULSING]）切入 [CredentialButtonMode.HANDSHAKING]；
+ * - 满足三波门控且网络就绪后（[LoginWavePhase.CONVERGING] / [LoginWavePhase.EXITING]）回显 [CredentialButtonMode.VERIFIED]。
+ */
+internal fun resolveCredentialButtonMode(
+    isAuthorizing: Boolean,
+    wavePhase: LoginWavePhase,
+    hasVerifiedToken: Boolean,
+    hasValidUrl: Boolean,
+): CredentialButtonMode = when {
+    isAuthorizing -> CredentialButtonMode.AUTHORIZING
+    wavePhase == LoginWavePhase.PULSING -> CredentialButtonMode.HANDSHAKING
+    hasVerifiedToken -> CredentialButtonMode.VERIFIED
+    hasValidUrl -> CredentialButtonMode.READY
+    else -> CredentialButtonMode.LOCKED
 }
 
 internal data class OnboardingErrorDisplay(
@@ -382,10 +404,12 @@ internal fun ArchitecturalTextField(
 }
 
 /**
- * 字段二「登录凭据」按钮（非输入框）：
- * - 高度恒定（20dp 固定标签栏 + 6dp 间距 + 56dp 按钮本体），所有状态间切换零高度跳动；
+ * 字段二「登录凭据」行（非输入框）：
+ * - 高度恒定（20dp 固定标签栏 + 6dp 间距 + 56dp 固定行本体），所有状态（含握手期）切换零高度跳动、不换行；
  * - 左侧固定保留圆形头像图标 [HugeIcons.UserCircle]；
- * - 授权等待期的回环诊断信息收拢至顶部标签栏右侧，不额外撑开下方高度。
+ * - 授权等待期的回环诊断信息收拢至顶部标签栏右侧，不额外撑开下方高度；
+ * - 握手期间（[CredentialButtonMode.HANDSHAKING]）以极轻底色承载自左向右循环扫过的脉冲光带与阶段短词，
+ *   播满三波并成功后短暂回显「登录凭据已验证 ✓」再触发整屏右移退场。
  */
 @Composable
 internal fun ArchitecturalCredentialButton(
@@ -396,9 +420,14 @@ internal fun ArchitecturalCredentialButton(
     onOpenInBrowserClick: (() -> Unit)? = null,
     diagnosticPort: Int? = null,
     diagnosticConnectionCount: Int = 0,
+    handshakeWaveState: LoginWaveState = LoginWaveState(),
+    onWaveStarted: () -> Unit = {},
+    onWaveCompleted: () -> Unit = {},
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(10.dp)
+    val isPostHandshakeVerified = mode == CredentialButtonMode.VERIFIED &&
+        (handshakeWaveState.isConverging || handshakeWaveState.isExitingOrCompleted)
 
     val containerColor by animateColorAsState(
         targetValue = when (mode) {
@@ -406,6 +435,7 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.READY -> colorScheme.surfaceContainerLow
             CredentialButtonMode.AUTHORIZING -> colorScheme.surfaceContainer
             CredentialButtonMode.VERIFIED -> colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+            CredentialButtonMode.HANDSHAKING -> colorScheme.surfaceContainerLow
         },
         animationSpec = tween(220),
         label = "cred_btn_bg",
@@ -415,7 +445,12 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.outlineVariant.copy(alpha = 0.45f)
             CredentialButtonMode.READY -> colorScheme.outlineVariant
             CredentialButtonMode.AUTHORIZING -> colorScheme.primary.copy(alpha = 0.52f)
-            CredentialButtonMode.VERIFIED -> colorScheme.outlineVariant.copy(alpha = 0.45f)
+            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
+                colorScheme.primary.copy(alpha = 0.42f)
+            } else {
+                colorScheme.outlineVariant.copy(alpha = 0.45f)
+            }
+            CredentialButtonMode.HANDSHAKING -> colorScheme.primary.copy(alpha = 0.36f)
         },
         animationSpec = tween(220),
         label = "cred_btn_border",
@@ -425,7 +460,12 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.onSurfaceVariant.copy(alpha = 0.52f)
             CredentialButtonMode.READY -> colorScheme.onSurface
             CredentialButtonMode.AUTHORIZING -> colorScheme.onSurface
-            CredentialButtonMode.VERIFIED -> colorScheme.onSurfaceVariant.copy(alpha = 0.68f)
+            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
+                colorScheme.onSurface
+            } else {
+                colorScheme.onSurfaceVariant.copy(alpha = 0.68f)
+            }
+            CredentialButtonMode.HANDSHAKING -> colorScheme.onSurface
         },
         animationSpec = tween(220),
         label = "cred_btn_fg",
@@ -435,7 +475,12 @@ internal fun ArchitecturalCredentialButton(
             CredentialButtonMode.LOCKED -> colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
             CredentialButtonMode.READY -> colorScheme.onSurfaceVariant
             CredentialButtonMode.AUTHORIZING -> colorScheme.primary
-            CredentialButtonMode.VERIFIED -> colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
+            CredentialButtonMode.VERIFIED -> if (isPostHandshakeVerified) {
+                colorScheme.primary
+            } else {
+                colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
+            }
+            CredentialButtonMode.HANDSHAKING -> colorScheme.primary
         },
         animationSpec = tween(220),
         label = "cred_icon_tint",
@@ -445,6 +490,9 @@ internal fun ArchitecturalCredentialButton(
         CredentialButtonMode.LOCKED, CredentialButtonMode.READY -> OnboardingStrings.CREDENTIAL_FETCH
         CredentialButtonMode.AUTHORIZING -> OnboardingStrings.CREDENTIAL_WAITING
         CredentialButtonMode.VERIFIED -> OnboardingStrings.CREDENTIAL_VERIFIED
+        CredentialButtonMode.HANDSHAKING -> OnboardingStrings.handshakeStageLabel(
+            handshakeWaveState.stage ?: HermesOnboardingProgress.HANDSHAKING,
+        )
     }
 
     Column(
@@ -464,7 +512,10 @@ internal fun ArchitecturalCredentialButton(
                     fontWeight = FontWeight.Medium,
                     letterSpacing = 0.3.sp,
                 ),
-                color = if (mode == CredentialButtonMode.AUTHORIZING) {
+                color = if (
+                    mode == CredentialButtonMode.AUTHORIZING ||
+                    mode == CredentialButtonMode.HANDSHAKING
+                ) {
                     colorScheme.primary
                 } else {
                     colorScheme.onSurfaceVariant
@@ -504,7 +555,7 @@ internal fun ArchitecturalCredentialButton(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 56.dp)
+                .height(56.dp)
                 .clip(shape)
                 .then(
                     if (mode == CredentialButtonMode.READY) {
@@ -523,66 +574,101 @@ internal fun ArchitecturalCredentialButton(
                 color = borderColor,
             ),
         ) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .fillMaxSize()
+                    .clip(shape),
             ) {
-                Icon(
-                    imageVector = HugeIcons.UserCircle,
-                    contentDescription = null,
-                    tint = leadingIconTint,
-                    modifier = Modifier.size(20.dp),
-                )
+                if (mode == CredentialButtonMode.HANDSHAKING && handshakeWaveState.isPulsing) {
+                    CredentialSweepClockDriver(
+                        sessionId = handshakeWaveState.sessionId,
+                        onWaveStarted = onWaveStarted,
+                        onWaveCompleted = onWaveCompleted,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                }
 
-                Text(
-                    text = primaryText,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = if (mode == CredentialButtonMode.READY) {
-                            FontWeight.Medium
-                        } else {
-                            FontWeight.Normal
-                        },
-                    ),
-                    color = contentColor,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.UserCircle,
+                        contentDescription = null,
+                        tint = leadingIconTint,
+                        modifier = Modifier.size(20.dp),
+                    )
 
-                when (mode) {
-                    CredentialButtonMode.READY -> {
-                        Icon(
-                            imageVector = HugeIcons.ArrowRight01,
-                            contentDescription = null,
-                            tint = colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    CredentialButtonMode.AUTHORIZING -> {
+                    AnimatedContent(
+                        targetState = primaryText,
+                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier.weight(1f),
+                        label = "cred_row_primary_text",
+                    ) { displayedText ->
                         Text(
-                            text = OnboardingStrings.CREDENTIAL_CANCEL,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Medium,
+                            text = displayedText,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontWeight = if (
+                                    mode == CredentialButtonMode.READY ||
+                                    mode == CredentialButtonMode.HANDSHAKING ||
+                                    isPostHandshakeVerified
+                                ) {
+                                    FontWeight.Medium
+                                } else {
+                                    FontWeight.Normal
+                                },
                             ),
-                            color = colorScheme.primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable(role = Role.Button, onClick = onCancelAuthorize)
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = contentColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    CredentialButtonMode.VERIFIED -> {
-                        Icon(
-                            imageVector = HugeIcons.Tick01,
-                            contentDescription = null,
-                            tint = colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
-                            modifier = Modifier.size(18.dp),
-                        )
+
+                    when (mode) {
+                        CredentialButtonMode.READY -> {
+                            Icon(
+                                imageVector = HugeIcons.ArrowRight01,
+                                contentDescription = null,
+                                tint = colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        CredentialButtonMode.AUTHORIZING -> {
+                            Text(
+                                text = OnboardingStrings.CREDENTIAL_CANCEL,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                color = colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button, onClick = onCancelAuthorize)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        CredentialButtonMode.VERIFIED -> {
+                            Icon(
+                                imageVector = HugeIcons.Tick01,
+                                contentDescription = null,
+                                tint = if (isPostHandshakeVerified) {
+                                    colorScheme.primary
+                                } else {
+                                    colorScheme.onSurfaceVariant.copy(alpha = 0.68f)
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        CredentialButtonMode.LOCKED,
+                        CredentialButtonMode.HANDSHAKING,
+                        -> Unit
                     }
-                    CredentialButtonMode.LOCKED -> Unit
                 }
             }
         }
@@ -685,145 +771,63 @@ internal fun ArchitecturalErrorPanel(
 }
 
 /**
- * 全宽亮金色登录按钮：
- * - 常态：亮金色（primary）全宽主按钮（凭据未验证时为灰态不可点）；
- * - 连接中（PULSING）：内置底边脉冲涟漪波（每波 900ms + 间隔 250ms，`infiniteRepeatable` 循环），
- *   由波形动画驱动 `onWaveStarted` / `onWaveCompleted` 推进状态机波次；
- * - 合拢中（CONVERGING，320ms）：所有波向中心回收增亮；
- * - 阶段文字（`stage.statusLabel`）固定居中与字号，不随波形摆动或缩放。
+ * 全宽实心金色登录按钮（还原至 0.12.0 / e98f46d4 常态实心圆角按钮 + 2ea67072 降透明金色禁用态）：
+ * - 始终保持同一枚实心金色圆角按钮与白字「登录」，不带分段进度条、状态文字或边框形态变化；
+ * - 未满足前置条件或握手期间均以低透明度金色不可点呈现，点击无任何副作用。
  */
 @Composable
 internal fun ArchitecturalLoginButton(
     text: String,
     enabled: Boolean,
-    waveState: LoginWaveState,
-    convergeProgressProvider: () -> Float,
-    onWaveStarted: () -> Unit,
-    onWaveCompleted: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(12.dp)
-    val inProgress = waveState.isBusy
 
-    AnimatedContent(
-        targetState = inProgress,
-        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(160)) },
-        modifier = modifier.fillMaxWidth(),
-        label = "login_button_morph",
-    ) { connecting ->
-        if (connecting) {
-            val stage = waveState.stage ?: HermesOnboardingProgress.HANDSHAKING
-            val isConvergingOrAfter = waveState.isConverging || waveState.isExitingOrCompleted
-            val borderColor by animateColorAsState(
-                targetValue = if (isConvergingOrAfter) {
-                    colorScheme.primary
-                } else {
-                    colorScheme.primary.copy(alpha = 0.56f)
-                },
-                animationSpec = tween(220),
-                label = "login_wave_border",
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier
+            .fillMaxWidth()
+            .height(54.dp),
+        shape = shape,
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = colorScheme.primary,
+            contentColor = colorScheme.onPrimary,
+            disabledContainerColor = colorScheme.primary.copy(alpha = 0.38f),
+            disabledContentColor = colorScheme.onPrimary.copy(alpha = 0.72f),
+        ),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp,
+                ),
+                maxLines = 1,
             )
-
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-                shape = shape,
-                color = colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    width = if (isConvergingOrAfter) 1.6.dp else 1.2.dp,
-                    color = borderColor,
-                ),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(shape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (waveState.isPulsing) {
-                        PulseWaveClockDriver(
-                            sessionId = waveState.sessionId,
-                            onWaveStarted = onWaveStarted,
-                            onWaveCompleted = onWaveCompleted,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        PulseWaveLoginCanvas(
-                            cyclePhaseProvider = { 0f },
-                            isConverging = true,
-                            convergeProgressProvider = convergeProgressProvider,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-
-                    // 阶段文字固定居中与字号，绝不随脉冲波位移或缩放
-                    AnimatedContent(
-                        targetState = stage.statusLabel,
-                        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) },
-                        contentAlignment = Alignment.Center,
-                        label = "login_stage_text",
-                    ) { statusText ->
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontFamily = JetbrainsMono,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.6.sp,
-                            ),
-                            color = colorScheme.onSurface,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        } else {
-            Button(
-                onClick = onClick,
-                enabled = enabled,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp),
-                shape = shape,
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colorScheme.primary,
-                    contentColor = colorScheme.onPrimary,
-                    disabledContainerColor = colorScheme.surfaceContainerHighest,
-                    disabledContentColor = colorScheme.onSurfaceVariant.copy(alpha = 0.52f),
-                ),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = text,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.6.sp,
-                        ),
-                    )
-                    Icon(
-                        imageVector = HugeIcons.Connect,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
+            Icon(
+                imageVector = HugeIcons.Connect,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
 
 /**
- * 脉冲波周期驱动器：
- * 通过 `infiniteRepeatable(tween(WAVE_CYCLE_MS, LinearEasing))` 驱动每波 900ms + 间隔 250ms 的循环，
- * 并在波扩散完毕及回绕起点时回调状态机推进 `waveIndex` / `wavesCompleted`。
+ * 凭据行向右扫描脉冲波周期驱动器：
+ * 通过 `infiniteRepeatable(tween(WAVE_CYCLE_MS, LinearEasing))` 驱动每波 900ms 向右扫过 + 250ms 波间静息，
+ * 并在每波扫完与回绕起点时回调状态机推进 `waveIndex` / `wavesCompleted`，维持三波门控。
  */
 @Composable
-private fun PulseWaveClockDriver(
+private fun CredentialSweepClockDriver(
     sessionId: Int,
     onWaveStarted: () -> Unit,
     onWaveCompleted: () -> Unit,
@@ -833,7 +837,7 @@ private fun PulseWaveClockDriver(
     val currentOnWaveCompleted by rememberUpdatedState(onWaveCompleted)
 
     key(sessionId) {
-        val infinite = rememberInfiniteTransition(label = "login_pulse_wave")
+        val infinite = rememberInfiniteTransition(label = "credential_sweep_wave")
         val cyclePhaseState = infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -844,7 +848,7 @@ private fun PulseWaveClockDriver(
                 ),
                 repeatMode = RepeatMode.Restart,
             ),
-            label = "login_wave_cycle",
+            label = "credential_sweep_cycle",
         )
 
         LaunchedEffect(sessionId) {
@@ -866,10 +870,8 @@ private fun PulseWaveClockDriver(
             }
         }
 
-        PulseWaveLoginCanvas(
+        CredentialSweepWaveCanvas(
             cyclePhaseProvider = { cyclePhaseState.value },
-            isConverging = false,
-            convergeProgressProvider = { 0f },
             modifier = modifier,
         )
     }

@@ -286,4 +286,91 @@ class OnboardingMotionStateMachineTest {
         assertTrue(emptySubmitted.showErrorStyle)
         assertEquals(OnboardingStrings.VALIDATION_URL_EMPTY, emptySubmitted.floatingBadgeText)
     }
+
+    @Test
+    fun `credential row enters HANDSHAKING during PULSING and briefly shows VERIFIED before EXITING`() {
+        val machine = LoginWaveStateMachine()
+
+        // 凭据已验证但尚未点击登录 → VERIFIED
+        assertEquals(
+            CredentialButtonMode.VERIFIED,
+            resolveCredentialButtonMode(
+                isAuthorizing = false,
+                wavePhase = machine.currentState.phase,
+                hasVerifiedToken = true,
+                hasValidUrl = true,
+            ),
+        )
+
+        // 点击登录后进入 PULSING → 凭据行承接握手过程（HANDSHAKING）
+        machine.startConnecting()
+        assertEquals(
+            CredentialButtonMode.HANDSHAKING,
+            resolveCredentialButtonMode(
+                isAuthorizing = false,
+                wavePhase = machine.currentState.phase,
+                hasVerifiedToken = true,
+                hasValidUrl = true,
+            ),
+        )
+
+        // 第 1、2 波即便网络已就绪，仍停留在 PULSING / HANDSHAKING，满足三波门控
+        machine.onConnectionReady()
+        machine.onWaveCompleted()
+        machine.onWaveStarted()
+        machine.onWaveCompleted()
+        assertEquals(LoginWavePhase.PULSING, machine.currentState.phase)
+        assertEquals(
+            CredentialButtonMode.HANDSHAKING,
+            resolveCredentialButtonMode(
+                isAuthorizing = false,
+                wavePhase = machine.currentState.phase,
+                hasVerifiedToken = true,
+                hasValidUrl = true,
+            ),
+        )
+
+        // 第 3 波播完 → CONVERGING，凭据行短暂回显「登录凭据已验证 ✓」（VERIFIED）
+        machine.onWaveStarted()
+        machine.onWaveCompleted()
+        assertEquals(LoginWavePhase.CONVERGING, machine.currentState.phase)
+        assertEquals(
+            CredentialButtonMode.VERIFIED,
+            resolveCredentialButtonMode(
+                isAuthorizing = false,
+                wavePhase = machine.currentState.phase,
+                hasVerifiedToken = true,
+                hasValidUrl = true,
+            ),
+        )
+
+        // 停留结束 → EXITING（整屏右移退场），凭据行保持 VERIFIED
+        machine.onConvergenceFinished()
+        assertEquals(LoginWavePhase.EXITING, machine.currentState.phase)
+        assertEquals(
+            CredentialButtonMode.VERIFIED,
+            resolveCredentialButtonMode(
+                isAuthorizing = false,
+                wavePhase = machine.currentState.phase,
+                hasVerifiedToken = true,
+                hasValidUrl = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `handshake stage labels map all HermesOnboardingProgress phases to concise text`() {
+        assertEquals("连接网关", OnboardingStrings.handshakeStageLabel(HermesOnboardingProgress.HANDSHAKING))
+        assertEquals("加载模型", OnboardingStrings.handshakeStageLabel(HermesOnboardingProgress.SYNCING_MODELS))
+        assertEquals("准备会话", OnboardingStrings.handshakeStageLabel(HermesOnboardingProgress.SYNCING_SESSIONS))
+        assertEquals("连接就绪", OnboardingStrings.handshakeStageLabel(HermesOnboardingProgress.READY))
+    }
+
+    @Test
+    fun `slide-right exit motion spec uses 380ms duration and 0_98 initial main scale`() {
+        assertEquals(380, OnboardingMotionSpec.EXIT_TRANSITION_DURATION_MS)
+        assertEquals(0.98f, OnboardingMotionSpec.EXIT_MAIN_INITIAL_SCALE, 0.0001f)
+        assertEquals(1150, OnboardingMotionSpec.WAVE_CYCLE_MS)
+        assertEquals(3, OnboardingMotionSpec.MIN_WAVES_BEFORE_ENTER)
+    }
 }

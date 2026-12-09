@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -726,16 +727,14 @@ internal fun HermesStructuralEmblem(
 }
 
 /**
- * 登录按钮内置脉冲涟漪波画布（替代分段进度条）：
- * - 脉冲态（PULSING）：每波 900ms + 间隔 250ms（周期 1150ms），从底边中点向两侧及上方扩散三条柔和贝塞尔弧波；
- * - 合拢态（CONVERGING，320ms）：所有波形向按钮中心回收聚拢且亮度显著提升，衔接后续退场入主屏；
- * - 全部 Path 与 Stroke 在 `drawWithCache` 内缓存复用，无直线填充、无百分比数字、零逐帧对象分配。
+ * 「登录凭据」行内置向右扫描脉冲光带画布：
+ * - 单周期 1150ms（900ms 自左向右推进 + 250ms 波间静息），循环播放直至满足三波门控且网络就绪；
+ * - 主光带采用左柔尾、右亮锋的非对称线性渐变，配合向右凸起的波前弧脊与底边同步微光轨，
+ *   全过程仅在 `drawWithCache` 内缓存 Brush / Path / Stroke，零逐帧对象分配。
  */
 @Composable
-internal fun PulseWaveLoginCanvas(
+internal fun CredentialSweepWaveCanvas(
     cyclePhaseProvider: () -> Float,
-    isConverging: Boolean,
-    convergeProgressProvider: () -> Float,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -743,151 +742,100 @@ internal fun PulseWaveLoginCanvas(
 
     Box(
         modifier = modifier.drawWithCache {
-            val arcPath = Path()
-            val glowStroke = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-            val coreStroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
-            val convergeRingStroke = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round)
-            val originDotBaseRadius = 2.6.dp.toPx()
+            val w = size.width
+            val h = size.height
+            val bandWidth = (w * 0.46f).coerceAtLeast(1f)
+            val bandHalfW = bandWidth * 0.5f
+            val railWidth = (w * 0.40f).coerceAtLeast(1f)
+            val railHeight = 2.dp.toPx()
+            val railTop = (h - railHeight).coerceAtLeast(0f)
+            val crestBowPx = 7.dp.toPx()
+            val crestGlowStroke = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round)
+            val crestCoreStroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+            val crestPath = Path()
+
+            val sweepBandBrush = Brush.linearGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    waveColor.copy(alpha = 0.06f),
+                    waveColor.copy(alpha = 0.14f),
+                    waveColor.copy(alpha = 0.26f),
+                    Color.Transparent,
+                ),
+                start = Offset(0f, 0f),
+                end = Offset(bandWidth, h * 0.14f),
+            )
+            val railBrush = Brush.linearGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    waveColor.copy(alpha = 0.18f),
+                    waveColor.copy(alpha = 0.52f),
+                    Color.Transparent,
+                ),
+                start = Offset(0f, railTop),
+                end = Offset(railWidth, railTop),
+            )
 
             onDrawBehind {
-                val w = size.width
-                val h = size.height
-                val cx = w * 0.5f
+                val cyclePhase = cyclePhaseProvider().coerceIn(0f, 1f)
+                val activeFraction = OnboardingMotionSpec.WAVE_ACTIVE_FRACTION
+                if (cyclePhase >= activeFraction) return@onDrawBehind
 
-                if (isConverging) {
-                    val t = OnboardingMotionSpec.WaveConvergeEasing.transform(
-                        convergeProgressProvider().coerceIn(0f, 1f),
+                val waveT = (cyclePhase / activeFraction).coerceIn(0f, 1f)
+                val sweepProgress = OnboardingMotionSpec.WaveSweepEasing.transform(waveT)
+                val fadeIn = segment(waveT, 0f, 0.12f)
+                val fadeOut = 1f - segment(waveT, 0.80f, 1f)
+                val envelope = (fadeIn * fadeOut).coerceIn(0f, 1f)
+                if (envelope <= 0.005f) return@onDrawBehind
+
+                // 光带中心从左外侧 (-bandHalfW) 单向推进到右外侧 (w + bandHalfW)
+                val headX = lerpF(-bandHalfW, w + bandHalfW, sweepProgress)
+                val bandLeft = headX - bandHalfW
+
+                translate(left = bandLeft) {
+                    drawRect(
+                        brush = sweepBandBrush,
+                        topLeft = Offset.Zero,
+                        size = Size(bandWidth, h),
+                        alpha = envelope,
                     )
-                    val cy = lerpF(h * 0.92f, h * 0.5f, t)
-                    val brightnessBoost = lerpF(0.38f, 0.96f, t)
-
-                    // 三条涟漪波同步向中心合拢并逐级提亮
-                    for (layer in 0 until 3) {
-                        val startRxFactor = 0.58f - layer * 0.16f
-                        val startRyFactor = 1.05f - layer * 0.24f
-                        val rx = w * lerpF(startRxFactor, 0.03f + layer * 0.01f, t)
-                        val ry = h * lerpF(startRyFactor, 0.08f + layer * 0.04f, t)
-                        val layerWeight = 1f - layer * 0.16f
-                        drawBezierWaveArc(
-                            arcPath = arcPath,
-                            waveColor = waveColor,
-                            cx = cx,
-                            cy = cy,
-                            rx = rx,
-                            ry = ry,
-                            coreAlpha = brightnessBoost * layerWeight,
-                            glowAlpha = brightnessBoost * 0.34f * layerWeight,
-                            glowStroke = glowStroke,
-                            coreStroke = convergeRingStroke,
-                        )
-                    }
-
-                    // 中心聚能光晕与核心亮点
-                    val haloRadius = lerpF(h * 0.72f, h * 0.22f, t)
-                    drawCircle(
-                        color = waveColor.copy(alpha = lerpF(0.08f, 0.28f, t)),
-                        radius = haloRadius,
-                        center = Offset(cx, h * 0.5f),
-                    )
-                    drawCircle(
-                        color = waveColor.copy(alpha = lerpF(0.28f, 0.95f, t)),
-                        radius = originDotBaseRadius * lerpF(1.0f, 2.2f, t),
-                        center = Offset(cx, h * 0.5f),
-                    )
-                } else {
-                    val cyclePhase = cyclePhaseProvider().coerceIn(0f, 1f)
-                    val cy = h * 0.96f
-                    val activeFraction = OnboardingMotionSpec.WAVE_ACTIVE_FRACTION
-
-                    if (cyclePhase < activeFraction) {
-                        val waveT = (cyclePhase / activeFraction).coerceIn(0f, 1f)
-
-                        // 每波由 1 条主波峰 + 2 条尾随谐波构成柔和弧形涟漪
-                        for (layer in 0 until 3) {
-                            val delay = layer * 0.14f
-                            if (waveT <= delay) continue
-                            val localT = ((waveT - delay) / (1f - delay)).coerceIn(0f, 1f)
-                            val spread = OnboardingMotionSpec.WaveSpreadEasing.transform(localT)
-                            val fadeIn = segment(localT, 0f, 0.16f)
-                            val fadeOut = 1f - segment(localT, 0.24f, 1f)
-                            val envelope = fadeIn * fadeOut
-
-                            val layerPeak = when (layer) {
-                                0 -> 0.62f
-                                1 -> 0.42f
-                                else -> 0.25f
-                            }
-                            val rx = lerpF(w * 0.06f, w * 0.64f, spread)
-                            val ry = lerpF(h * 0.16f, h * 1.24f, spread)
-                            drawBezierWaveArc(
-                                arcPath = arcPath,
-                                waveColor = waveColor,
-                                cx = cx,
-                                cy = cy,
-                                rx = rx,
-                                ry = ry,
-                                coreAlpha = envelope * layerPeak,
-                                glowAlpha = envelope * layerPeak * 0.30f,
-                                glowStroke = glowStroke,
-                                coreStroke = coreStroke,
-                            )
-                        }
-
-                        // 发射源底边微光
-                        val emitGlow = sin(waveT * PI).toFloat().coerceIn(0f, 1f)
-                        drawCircle(
-                            color = waveColor.copy(alpha = 0.16f + 0.34f * emitGlow),
-                            radius = originDotBaseRadius * (1f + 0.55f * emitGlow),
-                            center = Offset(cx, h * 0.92f),
-                        )
-                    } else {
-                        // 250ms 波间静息：保持底边微小脉点，营造清晰的一波一波节拍
-                        val restT = ((cyclePhase - activeFraction) / (1f - activeFraction)).coerceIn(0f, 1f)
-                        val calmAlpha = lerpF(0.16f, 0.26f, restT)
-                        drawCircle(
-                            color = waveColor.copy(alpha = calmAlpha),
-                            radius = originDotBaseRadius,
-                            center = Offset(cx, h * 0.92f),
-                        )
-                    }
                 }
+
+                // 底边同步向右推进的金色微光轨
+                val railLeft = headX - railWidth * 0.62f
+                translate(left = railLeft) {
+                    drawRect(
+                        brush = railBrush,
+                        topLeft = Offset(0f, railTop),
+                        size = Size(railWidth, railHeight),
+                        alpha = envelope,
+                    )
+                }
+
+                // 向右微凸的波前光脊，强化自左向右推进的方向感
+                val crestX = headX + bandHalfW * 0.36f
+                crestPath.rewind()
+                crestPath.moveTo(crestX - crestBowPx * 0.35f, 0f)
+                crestPath.cubicTo(
+                    crestX + crestBowPx,
+                    h * 0.30f,
+                    crestX + crestBowPx,
+                    h * 0.70f,
+                    crestX - crestBowPx * 0.35f,
+                    h,
+                )
+                drawPath(
+                    path = crestPath,
+                    color = waveColor.copy(alpha = 0.14f * envelope),
+                    style = crestGlowStroke,
+                )
+                drawPath(
+                    path = crestPath,
+                    color = waveColor.copy(alpha = 0.38f * envelope),
+                    style = crestCoreStroke,
+                )
             }
         },
-    )
-}
-
-private fun DrawScope.drawBezierWaveArc(
-    arcPath: Path,
-    waveColor: Color,
-    cx: Float,
-    cy: Float,
-    rx: Float,
-    ry: Float,
-    coreAlpha: Float,
-    glowAlpha: Float,
-    glowStroke: Stroke,
-    coreStroke: Stroke,
-) {
-    if (coreAlpha <= 0.005f || rx <= 1f || ry <= 1f) return
-    arcPath.rewind()
-    arcPath.moveTo(cx - rx, cy)
-    arcPath.cubicTo(
-        cx - rx * 0.58f,
-        cy - ry,
-        cx + rx * 0.58f,
-        cy - ry,
-        cx + rx,
-        cy,
-    )
-    drawPath(
-        path = arcPath,
-        color = waveColor.copy(alpha = glowAlpha.coerceIn(0f, 1f)),
-        style = glowStroke,
-    )
-    drawPath(
-        path = arcPath,
-        color = waveColor.copy(alpha = coreAlpha.coerceIn(0f, 1f)),
-        style = coreStroke,
     )
 }
 

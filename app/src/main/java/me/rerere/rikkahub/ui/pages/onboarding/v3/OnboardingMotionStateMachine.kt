@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.pages.onboarding.v3
 
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,32 +29,28 @@ internal object OnboardingMotionSpec {
     val CollapseEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
     val RevealEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
-    /** 登录脉冲波单波时长与波间固定间隔 */
+    /** 握手行向右扫描脉冲光带单波时长与波间静息间隔 */
     const val WAVE_DURATION_MS = 900
     const val WAVE_INTERVAL_MS = 250
     const val WAVE_CYCLE_MS = WAVE_DURATION_MS + WAVE_INTERVAL_MS
 
-    /** 单周期内波形处于扩散态的占比（900 / 1150） */
+    /** 单周期内光带处于向右推进态的占比（900 / 1150） */
     val WAVE_ACTIVE_FRACTION: Float = WAVE_DURATION_MS.toFloat() / WAVE_CYCLE_MS.toFloat()
 
     /** 进入主屏前必须累计播满的最少波次 */
     const val MIN_WAVES_BEFORE_ENTER = 3
 
-    /** 脉冲波向外扩散缓动 */
-    val WaveSpreadEasing = CubicBezierEasing(0.18f, 0.88f, 0.32f, 1f)
+    /** 握手光带自左向右推进缓动 */
+    val WaveSweepEasing = CubicBezierEasing(0.28f, 0.08f, 0.24f, 1f)
 
-    /** 脉冲波满足 gate 后向中心合拢增亮的时长与缓动 */
-    const val CONVERGE_DURATION_MS = 320
-    val WaveConvergeEasing = CubicBezierEasing(0.32f, 0f, 0.2f, 1f)
+    /** 满足三波门控且握手成功后，凭据行短暂显示「登录凭据已验证 ✓」的停留时长（ms） */
+    const val CONVERGE_DURATION_MS = 360
 
-    /** 合拢完成后引导页退场 + 主界面淡入的总衔接时长（ms） */
+    /** 引导页整屏右移退场时长（ms）、曲线与下层主界面景深初始缩放 */
     const val EXIT_TRANSITION_DURATION_MS = 380
-    const val EXIT_ONBOARDING_FADE_MS = 240
-    const val EXIT_ONBOARDING_TRANSFORM_MS = 260
-    const val EXIT_MAIN_ENTER_DELAY_MS = 100
-    const val EXIT_MAIN_ENTER_DURATION_MS = 280
-    val ExitOnboardingFadeEasing = CubicBezierEasing(0.4f, 0f, 0.8f, 1f)
-    val ExitTransformEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+    const val EXIT_MAIN_INITIAL_SCALE = 0.98f
+    val ExitSlideEasing = FastOutLinearInEasing
+    val ExitMainScaleEasing = FastOutSlowInEasing
 
     /** 输入校验错误浮窗的防抖静默期（距上次按键小于 800ms 且未失焦时不报错） */
     const val INPUT_ERROR_DEBOUNCE_MS = 800L
@@ -88,7 +86,7 @@ internal fun shouldEnterMain(
 ): Boolean = connectionReady && wavesCompleted >= minWaves
 
 /**
- * 登录按钮脉冲波与主屏退场衔接的阶段定义。
+ * 凭据行握手脉冲波与整屏右移退场的阶段定义。
  */
 internal enum class LoginWavePhase {
     IDLE,
@@ -128,7 +126,7 @@ internal data class LoginWaveState(
 
 /**
  * 登录连接脉冲波状态机：
- * 将"至少三波 + 等当前波播完 → 320ms 合拢 → 380ms 退场入主屏"的节拍从 UI 解耦，
+ * 将"至少三波 + 等当前波播完 → 短暂显示凭据已验证 → 380ms 整屏右移退场"的节拍从 UI 解耦，
  * 所有状态迁移均可在 JVM 单测中无 Android 依赖直接验证。
  */
 internal class LoginWaveStateMachine(
@@ -175,7 +173,7 @@ internal class LoginWaveStateMachine(
         }
     }
 
-    /** 动画侧当前这一波播完（900ms 扩散完成）。若满足门控则立即进入合拢态。 */
+    /** 动画侧当前这一波播完（900ms 向右扫过完成）。若满足门控则进入短暂已验证停留态。 */
     fun onWaveCompleted() {
         _state.update { prev ->
             if (prev.phase != LoginWavePhase.PULSING) return@update prev
@@ -211,7 +209,7 @@ internal class LoginWaveStateMachine(
         }
     }
 
-    /** 320ms 合拢动画播完，进入引导页淡出 + 主屏淡入衔接态。 */
+    /** 短暂「登录凭据已验证 ✓」停留播完，进入引导页整屏右移退场态。 */
     fun onConvergenceFinished() {
         _state.update { prev ->
             if (prev.phase != LoginWavePhase.CONVERGING) return@update prev

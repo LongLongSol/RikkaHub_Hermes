@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.onboarding.v3
 
 import me.rerere.rikkahub.data.hermes.HermesConnectResult
+import me.rerere.rikkahub.data.hermes.auth.HermesOnboardingProgress
 import me.rerere.rikkahub.data.hermes.auth.HermesPkceErrorReason
 
 internal object OnboardingStrings {
@@ -42,6 +43,13 @@ internal object OnboardingStrings {
     const val ERROR_NO_BROWSER_CALLBACK_TITLE = "未收到浏览器授权回调"
     const val ERROR_NO_BROWSER_CALLBACK_GUIDANCE =
         "浏览器未跳转回应用（服务端可能未配置交互式登录提供方，或你已主动取消授权），请检查服务端配置后重试。"
+
+    fun handshakeStageLabel(stage: HermesOnboardingProgress): String = when (stage) {
+        HermesOnboardingProgress.HANDSHAKING -> "连接网关"
+        HermesOnboardingProgress.SYNCING_MODELS -> "加载模型"
+        HermesOnboardingProgress.SYNCING_SESSIONS -> "准备会话"
+        HermesOnboardingProgress.READY -> "连接就绪"
+    }
 
     fun pkceFailureTitle(reason: HermesPkceErrorReason): String = when (reason) {
         HermesPkceErrorReason.INVALID_URL -> "目标网关地址不合法"
