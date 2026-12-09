@@ -8,6 +8,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -31,7 +32,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -63,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -92,7 +93,9 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HERMES_DEFAULT_PROFILE_KEY
 import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
 import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
+import me.rerere.rikkahub.data.hermes.dedupeHermesProfileAssistants
 import me.rerere.rikkahub.data.hermes.resolveAssistantDisplayName
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -103,6 +106,7 @@ import me.rerere.rikkahub.ui.components.ui.permission.NotificationPermissionCard
 import me.rerere.rikkahub.ui.components.ui.permission.rememberLocalNetworkPermissionState
 import me.rerere.rikkahub.ui.components.ui.permission.rememberNotificationPermissionState
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.assistant.ASSISTANT_CREATE_ROUTE_KEY
 import me.rerere.rikkahub.ui.pages.assistant.AssistantSettingDestination
 import me.rerere.rikkahub.ui.pages.assistant.AssistantVM
 import me.rerere.rikkahub.ui.pages.assistant.HermesProfilesUiState
@@ -432,17 +436,16 @@ fun SettingPage(
                                     animationSpec = tween(durationMillis = ASSISTANT_EXPAND_ANIM_MS),
                                 ),
                             ) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(top = 10.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
                                     AssistantInlineCandidateBox(
                                         profilesState = profilesState,
                                         settings = settings,
                                         onSelectProfile = { profile ->
                                             assistantMenuExpanded = false
                                             assistantVm.selectHermesProfile(profile)
+                                        },
+                                        onSelectAssistant = { assistant ->
+                                            assistantMenuExpanded = false
+                                            assistantVm.selectAssistant(assistant.id)
                                         },
                                         onRefresh = { assistantVm.refreshProfiles() },
                                         onOpenNetworkSettings = {
@@ -451,7 +454,6 @@ fun SettingPage(
                                         },
                                         onDismiss = { assistantMenuExpanded = false },
                                     )
-                                }
                             }
                         }
                     }
@@ -517,6 +519,12 @@ fun SettingPage(
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server)) },
                     )
+                    item(
+                        onClick = { navController.navigate(Screen.AssistantDetail(ASSISTANT_CREATE_ROUTE_KEY)) },
+                        leadingContent = { CardGroupIcon(HugeIcons.Add01, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_assistant_create_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_assistant_create)) },
+                    )
                 }
             }
 
@@ -570,177 +578,82 @@ private fun AssistantInlineCandidateBox(
     profilesState: HermesProfilesUiState,
     settings: Settings,
     onSelectProfile: (HermesChatbotProfile) -> Unit,
+    onSelectAssistant: (Assistant) -> Unit,
     onRefresh: () -> Unit,
     onOpenNetworkSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val blankClickInteraction = remember { MutableInteractionSource() }
-    Box(
+    val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(SETTING_ASSISTANT_CANDIDATE_BOX_HEIGHT)
-            .clickable(
-                interactionSource = blankClickInteraction,
-                indication = null,
-                onClick = onDismiss,
-            ),
+            .padding(top = 8.dp)
+            .height(SETTING_ASSISTANT_CANDIDATE_BOX_HEIGHT),
+        shape = MaterialTheme.shapes.medium,
+        color = CustomColors.listItemColors.containerColor,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
     ) {
-        when (profilesState) {
-            HermesProfilesUiState.Loading -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    LoadingIndicator(modifier = Modifier.size(20.dp))
-                    Text(
-                        text = stringResource(R.string.setting_page_assistant_loading),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            HermesProfilesUiState.NotConnected -> {
-                Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = blankClickInteraction,
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.TopStart,
+        ) {
+            when (profilesState) {
+                HermesProfilesUiState.Loading -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
+                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(
-                            imageVector = HugeIcons.Internet,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        LoadingIndicator(modifier = Modifier.size(20.dp))
                         Text(
-                            text = stringResource(R.string.setting_page_assistant_not_connected),
+                            text = stringResource(R.string.setting_page_assistant_loading),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
-                            .clip(MaterialTheme.shapes.medium)
-                            .clickable(onClick = onOpenNetworkSettings),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Internet,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = stringResource(R.string.setting_page_assistant_goto_network),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
                 }
-            }
 
-            is HermesProfilesUiState.Empty -> {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_page_assistant_empty),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
-                            .clip(MaterialTheme.shapes.medium)
-                            .clickable(onClick = onRefresh),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Refresh03,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = stringResource(R.string.setting_page_assistant_refresh),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-
-            is HermesProfilesUiState.Error -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Alert01,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                        Text(
-                            text = profilesState.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
-                            .clip(MaterialTheme.shapes.medium)
-                            .clickable(onClick = onRefresh),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Refresh03,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = stringResource(R.string.chat_message_retry),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    if (profilesState.isAuthError) {
+                HermesProfilesUiState.NotConnected -> {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Internet,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = stringResource(R.string.setting_page_assistant_not_connected),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
                                 .clip(MaterialTheme.shapes.medium)
-                                .clickable(onClick = onOpenNetworkSettings),
+                                .clickable(onClick = onOpenNetworkSettings)
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -758,71 +671,255 @@ private fun AssistantInlineCandidateBox(
                         }
                     }
                 }
-            }
 
-            is HermesProfilesUiState.Ready -> {
-                val activeProfileKey = remember(settings, profilesState.provider.id) {
-                    HermesProfileDirectory.activeProfileKey(settings, profilesState.provider)
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    profilesState.profiles.forEach { profile ->
-                        val selected = activeProfileKey != null && profile.profileKey == activeProfileKey
-                        val mappedAssistant = remember(settings.assistants, profilesState.provider.id, profile.profileKey) {
-                            HermesProfileDirectory.findAssistantForProfile(
-                                settings = settings,
-                                providerId = profilesState.provider.id,
-                                profile = profile,
+                is HermesProfilesUiState.Empty -> {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.setting_page_assistant_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        val avatar = mappedAssistant?.avatar ?: Avatar.Dummy
-                        val displayName = mappedAssistant?.name?.takeIf { it.isNotBlank() } ?: profile.chatbotName
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
                                 .clip(MaterialTheme.shapes.medium)
-                                .clickable { onSelectProfile(profile) }
-                                .padding(horizontal = 4.dp),
+                                .clickable(onClick = onRefresh)
+                                .padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            UIAvatar(
-                                name = displayName,
-                                value = avatar,
-                                shape = CircleShape,
-                                modifier = Modifier.size(32.dp),
-                                onClick = { onSelectProfile(profile) },
+                            Icon(
+                                imageVector = HugeIcons.Refresh03,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(1.dp),
+                            Text(
+                                text = stringResource(R.string.setting_page_assistant_refresh),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+
+                is HermesProfilesUiState.Error -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Alert01,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = profilesState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                .clip(MaterialTheme.shapes.medium)
+                                .clickable(onClick = onRefresh)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Refresh03,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = stringResource(R.string.chat_message_retry),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        if (profilesState.isAuthError) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable(onClick = onOpenNetworkSettings)
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text(
-                                    text = displayName,
-                                    style = MaterialTheme.typography.titleSmallEmphasized,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                Icon(
+                                    imageVector = HugeIcons.Internet,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
                                 )
                                 Text(
-                                    text = profile.profileName,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = stringResource(R.string.setting_page_assistant_goto_network),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary,
                                 )
                             }
-                            if (selected) {
-                                Icon(
-                                    imageVector = HugeIcons.Tick01,
-                                    contentDescription = stringResource(R.string.setting_page_assistant_selected),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
+                        }
+                    }
+                }
+
+                is HermesProfilesUiState.Ready -> {
+                    val activeProfileKey = remember(settings, profilesState.provider.id) {
+                        HermesProfileDirectory.activeProfileKey(settings, profilesState.provider)
+                    }
+                    val coveredAssistantIds = remember(settings.assistants, profilesState.provider.id, profilesState.profiles) {
+                        profilesState.profiles.mapNotNull { profile ->
+                            HermesProfileDirectory.findAssistantForProfile(
+                                settings = settings,
+                                providerId = profilesState.provider.id,
+                                profile = profile,
+                            )?.id
+                        }.toSet()
+                    }
+                    val extraAssistants = remember(settings, coveredAssistantIds) {
+                        dedupeHermesProfileAssistants(settings).settings.assistants
+                            .filter { it.id !in coveredAssistantIds }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        profilesState.profiles.forEach { profile ->
+                            val selected = activeProfileKey != null && profile.profileKey == activeProfileKey
+                            val mappedAssistant = remember(settings.assistants, profilesState.provider.id, profile.profileKey) {
+                                HermesProfileDirectory.findAssistantForProfile(
+                                    settings = settings,
+                                    providerId = profilesState.provider.id,
+                                    profile = profile,
                                 )
+                            }
+                            val avatar = mappedAssistant?.avatar ?: Avatar.Dummy
+                            val displayName = mappedAssistant?.name?.takeIf { it.isNotBlank() } ?: profile.chatbotName
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onSelectProfile(profile) }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                UIAvatar(
+                                    name = displayName,
+                                    value = avatar,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(32.dp),
+                                    onClick = { onSelectProfile(profile) },
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                                ) {
+                                    Text(
+                                        text = displayName,
+                                        style = MaterialTheme.typography.titleSmallEmphasized,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = profile.profileName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        imageVector = HugeIcons.Tick01,
+                                        contentDescription = stringResource(R.string.setting_page_assistant_selected),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                        extraAssistants.forEach { assistant ->
+                            val selected = assistant.id == settings.assistantId
+                            val displayName = resolveAssistantDisplayName(
+                                assistant = assistant,
+                                fallbackDefaultName = defaultAssistantName,
+                            )
+                            val subtitle = assistant.hermesProfileName?.takeIf { it.isNotBlank() }
+                                ?: stringResource(R.string.assistant_create_local_label)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(SETTING_ASSISTANT_CANDIDATE_ROW_HEIGHT)
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .clickable { onSelectAssistant(assistant) }
+                                    .padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                UIAvatar(
+                                    name = displayName,
+                                    value = assistant.avatar,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(32.dp),
+                                    onClick = { onSelectAssistant(assistant) },
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                                ) {
+                                    Text(
+                                        text = displayName,
+                                        style = MaterialTheme.typography.titleSmallEmphasized,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        imageVector = HugeIcons.Tick01,
+                                        contentDescription = stringResource(R.string.setting_page_assistant_selected),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }

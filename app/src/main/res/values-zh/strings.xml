@@ -12,6 +12,12 @@
   <string name="asr_button_stop">停止</string>
   <string name="assistant_detail_basic_desc">配置名称、头像、模型和参数</string>
   <string name="assistant_detail_extensions_desc">管理提示词注入、世界书和技能等扩展</string>
+  <string name="assistant_create_local_label">本地助手</string>
+  <string name="assistant_create_name_placeholder">例如：编程助手</string>
+  <string name="assistant_create_profile_desc">填写或选择要绑定的 Hermes 档案名；留空则创建本地助手</string>
+  <string name="assistant_create_profile_existing_hint">已有 Hermes 档案</string>
+  <string name="assistant_create_profile_label">绑定档案（Profile）</string>
+  <string name="assistant_create_profile_placeholder">例如：default、coder</string>
   <string name="assistant_detail_local_tools_desc">启用本地工具（如 JavaScript 引擎）</string>
   <string name="assistant_detail_mcp_desc">为助手配置 MCP 服务器工具</string>
   <string name="assistant_detail_memory_desc">管理助手记忆和最近的聊天引用</string>
@@ -799,6 +805,8 @@
   <string name="setting_page_about">关于</string>
   <string name="setting_page_about_desc">关于本APP</string>
   <string name="setting_page_assistant">助手</string>
+  <string name="setting_page_assistant_create">新建你的助手和档案</string>
+  <string name="setting_page_assistant_create_desc">创建新助手并绑定 Hermes 档案</string>
   <string name="setting_page_assistant_empty">暂无可选助手</string>
   <string name="setting_page_assistant_extensions">扩展管理</string>
   <string name="setting_page_assistant_extensions_desc">快捷消息、模式注入、世界书与技能</string>
@@ -863,7 +871,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">配置MCP服务器</string>
   <string name="setting_page_message_display_settings">消息显示</string>
-  <string name="setting_page_model_and_services">模型与服务</string>
+  <string name="setting_page_model_and_services">管理你的 Hermes 档案</string>
   <string name="setting_page_no_share_app">找不到分享应用</string>
   <string name="setting_page_providers">提供商</string>
   <string name="setting_page_providers_desc">配置AI提供商</string>

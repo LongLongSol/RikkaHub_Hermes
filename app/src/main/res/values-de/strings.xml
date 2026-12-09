@@ -847,7 +847,7 @@
   <string name="setting_page_mcp">MCP</string>
   <string name="setting_page_mcp_desc">MCP-Server konfigurieren</string>
   <string name="setting_page_message_display_settings">Nachrichtenanzeige</string>
-  <string name="setting_page_model_and_services">Modelle &amp; Dienste</string>
+  <string name="setting_page_model_and_services">Hermes-Profile verwalten</string>
   <string name="setting_page_no_share_app">Keine App zum Teilen gefunden</string>
   <string name="setting_page_providers">Anbieter</string>
   <string name="setting_page_providers_desc">KI-Anbieter konfigurieren</string>
