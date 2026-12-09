@@ -399,10 +399,8 @@ private fun createAuthWebView(
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
 
-    CookieManager.getInstance().apply {
-        setAcceptCookie(true)
-        setAcceptThirdPartyCookies(this@apply, false)
-    }
+    CookieManager.getInstance().setAcceptCookie(true)
+    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
 
     // 不弹原生 JS 对话框，不支持相机/麦克风权限与文件上传，仅同步加载进度
     webChromeClient = object : WebChromeClient() {
