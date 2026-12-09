@@ -1,12 +1,16 @@
 package me.rerere.rikkahub.data.hermes.auth
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.Closeable
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -14,7 +18,15 @@ import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class LoopbackCallbackPayload(
     val code: String?,
@@ -25,57 +37,82 @@ internal data class LoopbackCallbackPayload(
 
 /**
  * RFC 8252 §7.3 单次 loopback HTTP 回调监听：
- * - 严格绑定 `127.0.0.1` + 随机可用端口，绝不注册自定义 scheme；
- * - 收到一次 `/callback` 请求并写回提示页后立即关闭监听口；
- * - 协程取消、超时或进程退出时都会立即释放端口。
+ * - 严格绑定 `127.0.0.1` + 随机可用端口，backlog 设为 16，绝不注册自定义 scheme；
+ * - accept 循环与连接处理解耦：主循环仅负责 `accept()` 并立即交由固定小线程池并发处理，
+ *   防止浏览器预连接（speculative preconnect）阻塞主循环或打满 backlog；
+ * - 单条连接的请求行/头读取总超时压缩到 300ms，空闲连接、空行或非 `/callback` 路径立即回 `204 No Content` 并关连接；
+ * - 仅认一次 `GET /callback`，写回 `200 OK` 提示页后立即关闭监听口并释放端口；其余连接一律 `204` 或 `400`，不影响主回调；
+ * - 协程取消、超时或进程退出时都会立即释放监听端口与活跃连接。
  */
 internal class HermesLoopbackListener private constructor(
     private val serverSocket: ServerSocket,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
+    private val started = AtomicBoolean(false)
+    private val callbackClaimed = AtomicBoolean(false)
+    private val acceptedConnections = AtomicInteger(0)
+    private val workerThreadIndex = AtomicInteger(0)
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val acceptThread = AtomicReference<Thread?>(null)
+    private val callbackDeferred = CompletableDeferred<LoopbackCallbackPayload>()
     private val shutdownHook = Thread { close() }
 
     val port: Int = serverSocket.localPort
     val redirectUri: String = "http://$LOOPBACK_HOST:$port$CALLBACK_PATH"
+    val acceptedConnectionCount: Int
+        get() = acceptedConnections.get()
+
+    private val workerPool = ThreadPoolExecutor(
+        WORKER_POOL_SIZE,
+        WORKER_POOL_SIZE,
+        WORKER_KEEP_ALIVE_SECONDS,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { runnable ->
+            Thread(
+                runnable,
+                "hermes-loopback-worker-$port-${workerThreadIndex.incrementAndGet()}",
+            ).apply {
+                isDaemon = true
+            }
+        },
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     init {
         runCatching { Runtime.getRuntime().addShutdownHook(shutdownHook) }
+        logDebug("bound host=$LOOPBACK_HOST port=$port backlog=$BACKLOG")
     }
 
     suspend fun awaitSingleCallback(timeoutMs: Long): LoopbackCallbackPayload? =
         withContext(Dispatchers.IO) {
+            if (timeoutMs <= 0L || closed.get() || !started.compareAndSet(false, true)) {
+                close()
+                return@withContext null
+            }
+
             val completionHandle = currentCoroutineContext().job.invokeOnCompletion { close() }
             try {
-                val deadlineMs = System.currentTimeMillis() + timeoutMs
-                var nonCallbackProbes = 0
-
-                while (!closed.get()) {
-                    val remainingMs = deadlineMs - System.currentTimeMillis()
-                    if (remainingMs <= 0L) {
-                        return@withContext null
-                    }
-                    serverSocket.soTimeout = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    val client = try {
-                        serverSocket.accept()
-                    } catch (_: SocketTimeoutException) {
-                        return@withContext null
-                    } catch (e: SocketException) {
-                        if (closed.get()) {
-                            return@withContext null
-                        }
-                        throw e
-                    }
-
-                    val parsed = handleConnection(client)
-                    if (parsed != null) {
-                        return@withContext parsed
-                    }
-                    nonCallbackProbes++
-                    if (nonCallbackProbes >= MAX_IGNORED_PROBES) {
-                        return@withContext null
-                    }
+                val loopThread = Thread(
+                    { runAcceptLoop() },
+                    "hermes-loopback-accept-$port",
+                ).apply {
+                    isDaemon = true
                 }
-                null
+                acceptThread.set(loopThread)
+                loopThread.start()
+
+                val payload = withTimeoutOrNull(timeoutMs) {
+                    callbackDeferred.await()
+                }
+                if (payload == null && !closed.get()) {
+                    logDebug(
+                        "await timeout after ${timeoutMs}ms on port=$port " +
+                            "totalConnections=${acceptedConnections.get()}",
+                    )
+                }
+                payload
             } catch (e: CancellationException) {
                 throw e
             } finally {
@@ -84,62 +121,209 @@ internal class HermesLoopbackListener private constructor(
             }
         }
 
-    private fun handleConnection(client: Socket): LoopbackCallbackPayload? {
-        client.use { socket ->
-            socket.soTimeout = CLIENT_READ_TIMEOUT_MS
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine()?.trim().orEmpty()
-            if (requestLine.isEmpty()) {
-                return null
-            }
-            // 读完剩余请求头（设上限避免畸形连接阻塞）
-            var headerLines = 0
-            while (headerLines < MAX_HEADER_LINES) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                headerLines++
+    private fun runAcceptLoop() {
+        var consecutiveErrors = 0
+        var lastFatalError: IOException? = null
+
+        while (!closed.get() && !callbackClaimed.get()) {
+            val client = try {
+                serverSocket.accept()
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (e: SocketException) {
+                if (closed.get() || callbackClaimed.get() || serverSocket.isClosed) {
+                    break
+                }
+                consecutiveErrors++
+                lastFatalError = e
+                logDebug(
+                    "accept SocketException (#$consecutiveErrors/$MAX_CONSECUTIVE_ACCEPT_ERRORS) " +
+                        "port=$port: ${e.message}",
+                )
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) {
+                    break
+                }
+                if (!sleepBrieflyOnAcceptError()) break
+                continue
+            } catch (e: IOException) {
+                if (closed.get() || callbackClaimed.get() || serverSocket.isClosed) {
+                    break
+                }
+                consecutiveErrors++
+                lastFatalError = e
+                logDebug(
+                    "accept IOException (#$consecutiveErrors/$MAX_CONSECUTIVE_ACCEPT_ERRORS) " +
+                        "port=$port: ${e.message}",
+                )
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS) {
+                    break
+                }
+                if (!sleepBrieflyOnAcceptError()) break
+                continue
             }
 
-            val parts = requestLine.split(' ')
-            val method = parts.getOrNull(0).orEmpty()
-            val target = parts.getOrNull(1).orEmpty()
-            val path = target.substringBefore('?')
+            consecutiveErrors = 0
+            val connId = acceptedConnections.incrementAndGet()
+            try {
+                workerPool.execute { handleConnection(connId, client) }
+            } catch (_: RejectedExecutionException) {
+                logDebug("conn #$connId path=<none> action=pool_shutdown -> close")
+                runCatching { client.close() }
+                break
+            }
+        }
 
-            if (path != CALLBACK_PATH) {
+        if (!closed.get() && !callbackClaimed.get() && lastFatalError != null &&
+            consecutiveErrors >= MAX_CONSECUTIVE_ACCEPT_ERRORS
+        ) {
+            callbackDeferred.completeExceptionally(lastFatalError)
+        }
+    }
+
+    private fun sleepBrieflyOnAcceptError(): Boolean = try {
+        Thread.sleep(ACCEPT_ERROR_BACKOFF_MS)
+        true
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
+
+    private fun handleConnection(connId: Int, client: Socket) {
+        var winningPayload: LoopbackCallbackPayload? = null
+        activeClientSockets.add(client)
+        try {
+            if (closed.get()) {
+                return
+            }
+            client.soTimeout = CLIENT_READ_TIMEOUT_MS
+            runCatching { client.tcpNoDelay = true }
+
+            val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.ISO_8859_1))
+            val readDeadlineNs = System.nanoTime() + CLIENT_READ_TIMEOUT_MS * 1_000_000L
+
+            val rawRequestLine = try {
+                reader.readLine()
+            } catch (_: SocketTimeoutException) {
                 writeHttpResponse(
-                    socket = socket,
+                    socket = client,
                     statusLine = "204 No Content",
                     body = "",
                     contentType = null,
                 )
-                return null
+                logDebug(
+                    "conn #$connId path=<none> action=idle_timeout -> 204 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
+            }
+
+            val requestLine = rawRequestLine?.trim().orEmpty()
+            if (requestLine.isEmpty()) {
+                writeHttpResponse(
+                    socket = client,
+                    statusLine = "204 No Content",
+                    body = "",
+                    contentType = null,
+                )
+                logDebug(
+                    "conn #$connId path=<empty> action=empty_request -> 204 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
+            }
+
+            val parts = requestLine.split(' ').filter { it.isNotEmpty() }
+            val method = parts.getOrNull(0).orEmpty()
+            val target = parts.getOrNull(1).orEmpty()
+            if (method.isEmpty() || target.isEmpty()) {
+                writeHttpResponse(
+                    socket = client,
+                    statusLine = "400 Bad Request",
+                    body = "",
+                    contentType = null,
+                )
+                logDebug(
+                    "conn #$connId path=<malformed> action=bad_request_line -> 400 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
+            }
+
+            val (path, query) = extractPathAndQuery(target)
+
+            val headersCompleted = readRemainingHeaders(
+                reader = reader,
+                socket = client,
+                deadlineNs = readDeadlineNs,
+            )
+            if (!headersCompleted) {
+                writeHttpResponse(
+                    socket = client,
+                    statusLine = "204 No Content",
+                    body = "",
+                    contentType = null,
+                )
+                logDebug(
+                    "conn #$connId method=$method path=$path action=header_timeout -> 204 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
+            }
+
+            if (path != CALLBACK_PATH) {
+                writeHttpResponse(
+                    socket = client,
+                    statusLine = "204 No Content",
+                    body = "",
+                    contentType = null,
+                )
+                logDebug(
+                    "conn #$connId method=$method path=$path action=ignored_path -> 204 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
             }
 
             if (method != "GET") {
                 writeHttpResponse(
-                    socket = socket,
-                    statusLine = "405 Method Not Allowed",
-                    body = buildCallbackHtml(
-                        succeeded = false,
-                        title = "请求方式无效",
-                        detail = "请返回 RikkaHub 重新发起浏览器授权。",
-                    ),
-                    contentType = "text/html; charset=utf-8",
+                    socket = client,
+                    statusLine = "400 Bad Request",
+                    body = "",
+                    contentType = null,
                 )
-                return LoopbackCallbackPayload(
-                    code = null,
-                    state = null,
-                    error = "invalid_method",
-                    errorDescription = "回调请求方法不支持：$method",
+                logDebug(
+                    "conn #$connId method=$method path=$path action=unsupported_method -> 400 " +
+                        "(total=${acceptedConnections.get()})",
                 )
+                return
             }
 
-            val query = target.substringAfter('?', "")
+            if (!callbackClaimed.compareAndSet(false, true)) {
+                writeHttpResponse(
+                    socket = client,
+                    statusLine = "204 No Content",
+                    body = "",
+                    contentType = null,
+                )
+                logDebug(
+                    "conn #$connId method=$method path=$path action=duplicate_callback -> 204 " +
+                        "(total=${acceptedConnections.get()})",
+                )
+                return
+            }
+
             val params = parseQueryParams(query)
             val code = params["code"]?.takeIf { it.isNotBlank() }
             val state = params["state"]?.takeIf { it.isNotBlank() }
             val error = params["error"]?.takeIf { it.isNotBlank() }
             val errorDescription = params["error_description"]?.takeIf { it.isNotBlank() }
+
+            winningPayload = LoopbackCallbackPayload(
+                code = code,
+                state = state,
+                error = error,
+                errorDescription = errorDescription,
+            )
 
             val ok = code != null && error == null
             val html = if (ok) {
@@ -157,19 +341,61 @@ internal class HermesLoopbackListener private constructor(
             }
 
             writeHttpResponse(
-                socket = socket,
+                socket = client,
                 statusLine = "200 OK",
                 body = html,
                 contentType = "text/html; charset=utf-8",
             )
-
-            return LoopbackCallbackPayload(
-                code = code,
-                state = state,
-                error = error,
-                errorDescription = errorDescription,
+            logDebug(
+                "conn #$connId method=$method path=$path " +
+                    "action=callback_accepted(hasCode=${code != null}, hasState=${state != null}, " +
+                    "error=${error ?: "none"}) -> 200 (total=${acceptedConnections.get()})",
             )
+        } catch (e: IOException) {
+            if (!closed.get()) {
+                logDebug(
+                    "conn #$connId action=io_error(${e.javaClass.simpleName}: ${e.message}) " +
+                        "(total=${acceptedConnections.get()})",
+                )
+            }
+        } finally {
+            activeClientSockets.remove(client)
+            runCatching { client.close() }
         }
+
+        if (winningPayload != null) {
+            // 先释放监听口再唤醒等待方，此时 200 提示页已冲刷并关闭客户端连接
+            runCatching { serverSocket.close() }
+            callbackDeferred.complete(winningPayload)
+        }
+    }
+
+    private fun readRemainingHeaders(
+        reader: BufferedReader,
+        socket: Socket,
+        deadlineNs: Long,
+    ): Boolean {
+        var headerLines = 0
+        while (headerLines < MAX_HEADER_LINES) {
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) {
+                return false
+            }
+            val remainingMs = ((remainingNs + 999_999L) / 1_000_000L)
+                .coerceIn(1L, CLIENT_READ_TIMEOUT_MS.toLong())
+                .toInt()
+            socket.soTimeout = remainingMs
+            val line = try {
+                reader.readLine()
+            } catch (_: SocketTimeoutException) {
+                return false
+            }
+            if (line == null || line.isEmpty()) {
+                return true
+            }
+            headerLines++
+        }
+        return true
     }
 
     private fun writeHttpResponse(
@@ -180,12 +406,15 @@ internal class HermesLoopbackListener private constructor(
     ) {
         runCatching {
             val bodyBytes = body.toByteArray(Charsets.UTF_8)
+            val includeContentLength = !statusLine.startsWith("204")
             val headers = buildString {
                 append("HTTP/1.1 ").append(statusLine).append("\r\n")
                 if (contentType != null) {
                     append("Content-Type: ").append(contentType).append("\r\n")
                 }
-                append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                if (includeContentLength) {
+                    append("Content-Length: ").append(bodyBytes.size).append("\r\n")
+                }
                 append("Cache-Control: no-store\r\n")
                 append("Pragma: no-cache\r\n")
                 append("Connection: close\r\n")
@@ -203,21 +432,60 @@ internal class HermesLoopbackListener private constructor(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             runCatching { serverSocket.close() }
+            acceptThread.getAndSet(null)?.interrupt()
+            activeClientSockets.forEach { socket ->
+                runCatching { socket.close() }
+            }
+            activeClientSockets.clear()
+            runCatching { workerPool.shutdownNow() }
             runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+            logDebug(
+                "closed port=$port totalConnections=${acceptedConnections.get()} " +
+                    "callbackReceived=${callbackClaimed.get()}",
+            )
         }
     }
 
     companion object {
+        private const val LOG_TAG = "HermesLoopback"
         private const val LOOPBACK_HOST = "127.0.0.1"
         private const val CALLBACK_PATH = "/callback"
-        private const val BACKLOG = 4
-        private const val CLIENT_READ_TIMEOUT_MS = 3_000
+        private const val BACKLOG = 16
+        private const val CLIENT_READ_TIMEOUT_MS = 300
+        private const val WORKER_POOL_SIZE = 16
+        private const val WORKER_KEEP_ALIVE_SECONDS = 10L
         private const val MAX_HEADER_LINES = 64
-        private const val MAX_IGNORED_PROBES = 8
+        private const val MAX_CONSECUTIVE_ACCEPT_ERRORS = 16
+        private const val ACCEPT_ERROR_BACKOFF_MS = 20L
 
-        fun bindRandomPort(): HermesLoopbackListener {
+        fun bindRandomPort(
+            onPortBound: ((Int) -> Unit)? = null,
+        ): HermesLoopbackListener {
             val socket = ServerSocket(0, BACKLOG, InetAddress.getByName(LOOPBACK_HOST))
-            return HermesLoopbackListener(socket)
+            return HermesLoopbackListener(socket).also { listener ->
+                runCatching { onPortBound?.invoke(listener.port) }
+            }
+        }
+
+        private fun logDebug(message: String) {
+            runCatching { Log.d(LOG_TAG, message) }
+        }
+
+        private fun extractPathAndQuery(target: String): Pair<String, String> {
+            val withoutFragment = target.substringBefore('#')
+            val normalizedTarget = if (
+                withoutFragment.startsWith("http://", ignoreCase = true) ||
+                withoutFragment.startsWith("https://", ignoreCase = true)
+            ) {
+                val afterScheme = withoutFragment.substringAfter("://")
+                val slashIndex = afterScheme.indexOf('/')
+                if (slashIndex >= 0) afterScheme.substring(slashIndex) else "/"
+            } else {
+                withoutFragment
+            }
+            val path = normalizedTarget.substringBefore('?')
+            val query = normalizedTarget.substringAfter('?', "")
+            return path to query
         }
 
         internal fun parseQueryParams(query: String): Map<String, String> {

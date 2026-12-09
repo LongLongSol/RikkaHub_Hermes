@@ -8,7 +8,9 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -79,6 +81,20 @@ object HermesPkceAuth {
     private val expiryFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
 
     // ---- 单一真相源响应式查询（供引导页、网络设置页、会话同步统一读取） ----
+
+    private val _activeLoopbackPort = MutableStateFlow<Int?>(null)
+
+    /** 当前正在监听的本机 loopback 回调端口（无活跃授权时为 `null`，供引导页/诊断小字展示）。 */
+    val activeLoopbackPort: StateFlow<Int?> = _activeLoopbackPort.asStateFlow()
+
+    /** 可注入的端口变化钩子（绑定端口时回调端口号，释放关闭时回调 `null`）。 */
+    @Volatile
+    var onLoopbackPortChanged: ((Int?) -> Unit)? = null
+
+    private fun notifyLoopbackPortChanged(port: Int?) {
+        _activeLoopbackPort.value = port
+        runCatching { onLoopbackPortChanged?.invoke(port) }
+    }
 
     /** 订阅 Hermes PKCE 登录态单一真相源（Compose 中用 `collectAsStateWithLifecycle()` 订阅）。 */
     fun authState(context: Context): StateFlow<HermesAuthSessionSnapshot> =
@@ -278,83 +294,90 @@ object HermesPkceAuth {
             )
         }
 
-        return listener.use { activeListener ->
-            val redirectUri = activeListener.redirectUri
-            val authorizeUrl = buildAuthorizeUrl(
-                baseUrl = normalizedUrl,
-                codeChallenge = codeChallenge,
-                state = expectedState,
-                redirectUri = redirectUri,
-            ) ?: return@use HermesPkceAuthResult.Failure(
-                reason = HermesPkceErrorReason.INVALID_URL,
-                message = "无法构造授权地址，请检查网关 URL",
-            )
+        return try {
+            listener.use { activeListener ->
+                notifyLoopbackPortChanged(activeListener.port)
+                val redirectUri = activeListener.redirectUri
+                val authorizeUrl = buildAuthorizeUrl(
+                    baseUrl = normalizedUrl,
+                    codeChallenge = codeChallenge,
+                    state = expectedState,
+                    redirectUri = redirectUri,
+                ) ?: return@use HermesPkceAuthResult.Failure(
+                    reason = HermesPkceErrorReason.INVALID_URL,
+                    message = "无法构造授权地址，请检查网关 URL",
+                )
 
-            val launchResult = withContext(Dispatchers.Main.immediate) {
-                launchAuthorizationBrowser(context, authorizeUrl)
-            }
-            if (launchResult.isFailure) {
-                Log.w(TAG, "Failed to launch browser for PKCE auth", launchResult.exceptionOrNull())
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
-                    message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
-                    detail = launchResult.exceptionOrNull()?.message,
+                val launchResult = withContext(Dispatchers.Main.immediate) {
+                    launchAuthorizationBrowser(context, authorizeUrl)
+                }
+                if (launchResult.isFailure) {
+                    Log.w(TAG, "Failed to launch browser for PKCE auth", launchResult.exceptionOrNull())
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.BROWSER_UNAVAILABLE,
+                        message = "无法打开系统浏览器，请确认设备已安装浏览器应用",
+                        detail = launchResult.exceptionOrNull()?.message,
+                    )
+                }
+                onBrowserLaunched()
+
+                val payload = try {
+                    activeListener.awaitSingleCallback(timeoutMs = timeoutMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Loopback callback listener failed", e)
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.NETWORK_ERROR,
+                        message = "等待浏览器授权回调失败",
+                        detail = e.message,
+                    )
+                }
+
+                if (payload == null) {
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.TIMEOUT,
+                        message = "浏览器授权超时，请重新获取登录凭据",
+                    )
+                }
+
+                // 第 6 步：先校验 error，再严格校验 state，再校验 code
+                if (!payload.error.isNullOrBlank()) {
+                    val detail = listOfNotNull(payload.error, payload.errorDescription).joinToString(": ")
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.CALLBACK_ERROR,
+                        message = formatCallbackErrorMessage(payload.error, payload.errorDescription),
+                        detail = detail.takeIf { it.isNotBlank() },
+                    )
+                }
+
+                if (payload.state != expectedState) {
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.STATE_MISMATCH,
+                        message = "授权状态校验失败（state 不匹配），请重试",
+                    )
+                }
+
+                val code = payload.code
+                if (code.isNullOrBlank()) {
+                    return@use HermesPkceAuthResult.Failure(
+                        reason = HermesPkceErrorReason.CALLBACK_ERROR,
+                        message = "浏览器回调未携带授权码，请重试",
+                    )
+                }
+
+                // 第 6–7 步：POST /auth/native/token 换取 access_token / refresh_token / expires_at
+                exchangeAuthorizationCode(
+                    baseUrl = normalizedUrl,
+                    code = code,
+                    codeVerifier = codeVerifier,
+                    httpClient = httpClient,
                 )
             }
-            onBrowserLaunched()
-
-            val payload = try {
-                activeListener.awaitSingleCallback(timeoutMs = timeoutMs)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Loopback callback listener failed", e)
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.NETWORK_ERROR,
-                    message = "等待浏览器授权回调失败",
-                    detail = e.message,
-                )
+        } finally {
+            if (_activeLoopbackPort.compareAndSet(listener.port, null)) {
+                runCatching { onLoopbackPortChanged?.invoke(null) }
             }
-
-            if (payload == null) {
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.TIMEOUT,
-                    message = "浏览器授权超时，请重新获取登录凭据",
-                )
-            }
-
-            // 第 6 步：先校验 error，再严格校验 state，再校验 code
-            if (!payload.error.isNullOrBlank()) {
-                val detail = listOfNotNull(payload.error, payload.errorDescription).joinToString(": ")
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.CALLBACK_ERROR,
-                    message = formatCallbackErrorMessage(payload.error, payload.errorDescription),
-                    detail = detail.takeIf { it.isNotBlank() },
-                )
-            }
-
-            if (payload.state != expectedState) {
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.STATE_MISMATCH,
-                    message = "授权状态校验失败（state 不匹配），请重试",
-                )
-            }
-
-            val code = payload.code
-            if (code.isNullOrBlank()) {
-                return@use HermesPkceAuthResult.Failure(
-                    reason = HermesPkceErrorReason.CALLBACK_ERROR,
-                    message = "浏览器回调未携带授权码，请重试",
-                )
-            }
-
-            // 第 6–7 步：POST /auth/native/token 换取 access_token / refresh_token / expires_at
-            exchangeAuthorizationCode(
-                baseUrl = normalizedUrl,
-                code = code,
-                codeVerifier = codeVerifier,
-                httpClient = httpClient,
-            )
         }
     }
 
