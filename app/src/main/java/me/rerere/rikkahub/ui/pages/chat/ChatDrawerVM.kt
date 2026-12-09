@@ -56,6 +56,7 @@ import me.rerere.ai.provider.providers.hermes.HermesGateway
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.ai.provider.providers.hermes.HermesRestUnsupportedException
 import me.rerere.ai.provider.providers.hermes.HermesRpcException
+import me.rerere.ai.provider.providers.hermes.HermesServerException
 import me.rerere.ai.provider.providers.hermes.HermesSessionSummary
 import me.rerere.ai.provider.providers.hermes.HermesSessions
 import me.rerere.ai.provider.providers.hermes.parseHermesSessionSummary
@@ -107,6 +108,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatDrawerVM"
+private const val BOT_CHAT_LOG_TAG = "HermesBotChat"
+private const val BOT_CHAT_ERROR_SUMMARY_MAX_LENGTH = 200
 private val WINDOWS_ABSOLUTE_PATH = Regex("""^(?:[A-Za-z]:[\\/]|\\\\)""")
 private const val BOT_CHAT_TITLE = "Bot Chat"
 private const val BOT_CHAT_SOURCE = "bot-chat"
@@ -1483,10 +1486,36 @@ class ChatDrawerVM(
         val settings = settingsStore.settingsFlow.value.takeUnless { it.init }
             ?: settingsStore.awaitLoaded()
         val assistant = assistantId?.let { settings.getAssistantById(it) }
-            ?: throw IOException("Missing Hermes Bot Chat assistant")
+            ?: throw IOException("Missing Hermes Bot Chat assistant").also { err ->
+                logBotChatStep(
+                    step = "open",
+                    elapsedMs = 0L,
+                    result = "error",
+                    fields = "assistantId=$assistantId",
+                    error = err,
+                )
+            }
         val target = settings.resolveHermesTarget(assistant)
-            ?: throw IOException("Missing Hermes Bot Chat provider")
-        if (!hermesSessionHub.hasCredentials(target.provider)) throw IOException("Missing Hermes credentials")
+            ?: throw IOException("Missing Hermes Bot Chat provider").also { err ->
+                logBotChatStep(
+                    step = "open",
+                    elapsedMs = 0L,
+                    result = "error",
+                    fields = "assistantId=${assistant.id} assistantName=${assistant.name}",
+                    error = err,
+                )
+            }
+        if (!hermesSessionHub.hasCredentials(target.provider)) {
+            val err = IOException("Missing Hermes credentials")
+            logBotChatStep(
+                step = "open",
+                elapsedMs = 0L,
+                result = "error",
+                fields = "profile=${target.profileKey} providerId=${target.provider.id}",
+                error = err,
+            )
+            throw err
+        }
 
         val cacheKey = botChatProfileCacheKey(target.provider.id, target.profileName)
         val localCandidate = findLocalBotChatCandidate(
@@ -1496,6 +1525,12 @@ class ChatDrawerVM(
             cacheKey = cacheKey,
         )
         if (localCandidate != null) {
+            logBotChatStep(
+                step = "open",
+                elapsedMs = 0L,
+                result = "cache_hit",
+                fields = "profile=${target.profileKey} sessionId=${localCandidate.serverSessionId} fromSettings=${localCandidate.fromSettingsCache}",
+            )
             return openCachedBotChatOptimistically(
                 assistantId = assistant.id,
                 target = target,
@@ -1522,6 +1557,12 @@ class ChatDrawerVM(
                 cacheKey = latestCacheKey,
             )
             if (rechecked != null) {
+                logBotChatStep(
+                    step = "open",
+                    elapsedMs = 0L,
+                    result = "cache_hit",
+                    fields = "profile=${latestTarget.profileKey} sessionId=${rechecked.serverSessionId} fromSettings=${rechecked.fromSettingsCache}",
+                )
                 return@withLock openCachedBotChatOptimistically(
                     assistantId = latestAssistant.id,
                     target = latestTarget,
@@ -1895,10 +1936,18 @@ class ChatDrawerVM(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            Log.w(TAG, "Fallback Hermes Bot Chat lookup failed", e)
+            val summary = formatBotChatErrorSummary(e)
+            Log.w(TAG, "Fallback Hermes Bot Chat lookup failed: $summary", e)
+            logBotChatStep(
+                step = "recover",
+                elapsedMs = 0L,
+                result = "error",
+                fields = "staleSessionId=$staleServerSessionId reason=$reason",
+                error = e,
+            )
             if (isStillViewingConversation(staleConversationId, previousLastConversationId, generation)) {
                 chatService.addError(
-                    error = e,
+                    error = IOException(summary, e),
                     conversationId = staleConversationId,
                     title = context.getString(R.string.chat_page_drawer_hermes_failed),
                 )
@@ -1982,7 +2031,62 @@ class ChatDrawerVM(
         cacheKey: String,
     ): Uuid {
         val botChat = BotChatRpc(context, target.provider, httpClient).use { rpc ->
-            rpc.find(target.profileName) ?: rpc.create(target.profileName)
+            val findStart = System.nanoTime()
+            val found = try {
+                rpc.find(target.profileName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logBotChatStep(
+                    step = "find",
+                    elapsedMs = elapsedMillisSince(findStart),
+                    result = "error",
+                    fields = "profile=${target.profileKey}",
+                    error = e,
+                )
+                throw e
+            }
+            logBotChatStep(
+                step = "find",
+                elapsedMs = elapsedMillisSince(findStart),
+                result = if (found != null) "hit" else "miss",
+                fields = buildString {
+                    append("profile=").append(target.profileKey)
+                    if (found != null) append(" sessionId=").append(found.id)
+                },
+            )
+            if (found != null) {
+                logBotChatStep(
+                    step = "create",
+                    elapsedMs = 0L,
+                    result = "skipped",
+                    fields = "profile=${target.profileKey} sessionId=${found.id}",
+                )
+                found
+            } else {
+                val createStart = System.nanoTime()
+                val created = try {
+                    rpc.create(target.profileName)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    logBotChatStep(
+                        step = "create",
+                        elapsedMs = elapsedMillisSince(createStart),
+                        result = "error",
+                        fields = "profile=${target.profileKey}",
+                        error = e,
+                    )
+                    throw e
+                }
+                logBotChatStep(
+                    step = "create",
+                    elapsedMs = elapsedMillisSince(createStart),
+                    result = "ok",
+                    fields = "profile=${target.profileKey} sessionId=${created.id}",
+                )
+                created
+            }
         }
         val registry = hermesSessionHub.registry
         val conversationId = registry.findConversationId(target.provider.id, target.profileKey, botChat.id)
@@ -1990,18 +2094,38 @@ class ChatDrawerVM(
 
         verifyStoredBotChatSession(target, conversationId, botChat.id)
 
-        // Exact-title lookups also return hidden sessions. Don't mark a new binding as synced from the ordinary list.
-        registry.bind(conversationId, target.provider.id, target.profileKey, botChat.id)
-        rememberBotChatConversationId(conversationId)
-        conversationRepo.upsertRemoteSummary(
-            botChat.copy(title = BOT_CHAT_TITLE).toNativeConversationStub(
-                conversationId = conversationId,
-                assistantId = assistantId,
-                modelId = target.model.id,
-            ),
-        )
-        knownLocalBotChatStubs.add(conversationId)
-        settingsStore.updateHermesBotChatSession(cacheKey, botChat.id)
+        val bindStart = System.nanoTime()
+        try {
+            // Exact-title lookups also return hidden sessions. Don't mark a new binding as synced from the ordinary list.
+            registry.bind(conversationId, target.provider.id, target.profileKey, botChat.id)
+            rememberBotChatConversationId(conversationId)
+            conversationRepo.upsertRemoteSummary(
+                botChat.copy(title = BOT_CHAT_TITLE).toNativeConversationStub(
+                    conversationId = conversationId,
+                    assistantId = assistantId,
+                    modelId = target.model.id,
+                ),
+            )
+            knownLocalBotChatStubs.add(conversationId)
+            settingsStore.updateHermesBotChatSession(cacheKey, botChat.id)
+            logBotChatStep(
+                step = "bind",
+                elapsedMs = elapsedMillisSince(bindStart),
+                result = "ok",
+                fields = "profile=${target.profileKey} sessionId=${botChat.id} conversationId=$conversationId",
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logBotChatStep(
+                step = "bind",
+                elapsedMs = elapsedMillisSince(bindStart),
+                result = "error",
+                fields = "profile=${target.profileKey} sessionId=${botChat.id} conversationId=$conversationId",
+                error = e,
+            )
+            throw e
+        }
         return conversationId
     }
 
@@ -2015,14 +2139,54 @@ class ChatDrawerVM(
         HermesSessions(context, target.provider, httpClient).use { sessions ->
             coroutineScope {
                 val restCheck = async {
+                    val restStart = System.nanoTime()
+                    var loggedFailure = false
                     try {
                         val page = sessions.fetchMessagesPage(serverSessionId, profile = target.profileName, limit = 1)
-                        if (page.notFound) throw IOException("Hermes Bot Chat disappeared before opening")
-                    } catch (_: HermesRestUnsupportedException) {
+                        if (page.notFound) {
+                            val err = IOException("Hermes Bot Chat disappeared before opening")
+                            loggedFailure = true
+                            logBotChatStep(
+                                step = "restCheck",
+                                elapsedMs = elapsedMillisSince(restStart),
+                                result = "not_found",
+                                fields = "profile=${target.profileKey} sessionId=$serverSessionId",
+                                error = err,
+                            )
+                            throw err
+                        }
+                        logBotChatStep(
+                            step = "restCheck",
+                            elapsedMs = elapsedMillisSince(restStart),
+                            result = "ok",
+                            fields = "profile=${target.profileKey} sessionId=$serverSessionId returned=${page.returned}",
+                        )
+                    } catch (e: HermesRestUnsupportedException) {
                         // Legacy gateways without REST /messages still verify via WS session.resume below.
+                        logBotChatStep(
+                            step = "restCheck",
+                            elapsedMs = elapsedMillisSince(restStart),
+                            result = "unsupported_skipped",
+                            fields = "profile=${target.profileKey} sessionId=$serverSessionId detail=${formatBotChatErrorSummary(e)}",
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (!loggedFailure) {
+                            logBotChatStep(
+                                step = "restCheck",
+                                elapsedMs = elapsedMillisSince(restStart),
+                                result = "error",
+                                fields = "profile=${target.profileKey} sessionId=$serverSessionId",
+                                error = e,
+                            )
+                        }
+                        throw e
                     }
                 }
                 val gatewayCheck = async {
+                    val resumeStart = System.nanoTime()
+                    var loggedFailure = false
                     val gateway = sessions.gateway(
                         id = serverSessionId,
                         profile = target.profileName,
@@ -2031,9 +2195,40 @@ class ChatDrawerVM(
                     )
                     try {
                         gateway.ensureConnected()
-                        if (gateway.currentStoredSessionId != serverSessionId) {
-                            throw IOException("Hermes resumed a different stored session")
+                        val resumedId = gateway.currentStoredSessionId
+                        if (resumedId != serverSessionId) {
+                            val err = IOException(
+                                "Hermes resumed a different stored session (expected=$serverSessionId, actual=$resumedId)",
+                            )
+                            loggedFailure = true
+                            logBotChatStep(
+                                step = "resume",
+                                elapsedMs = elapsedMillisSince(resumeStart),
+                                result = "mismatch",
+                                fields = "profile=${target.profileKey} sessionId=$serverSessionId actual=$resumedId",
+                                error = err,
+                            )
+                            throw err
                         }
+                        logBotChatStep(
+                            step = "resume",
+                            elapsedMs = elapsedMillisSince(resumeStart),
+                            result = "ok",
+                            fields = "profile=${target.profileKey} sessionId=$serverSessionId",
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (!loggedFailure) {
+                            logBotChatStep(
+                                step = "resume",
+                                elapsedMs = elapsedMillisSince(resumeStart),
+                                result = "error",
+                                fields = "profile=${target.profileKey} sessionId=$serverSessionId",
+                                error = e,
+                            )
+                        }
+                        throw e
                     } finally {
                         gateway.close()
                     }
@@ -2337,6 +2532,87 @@ class ChatDrawerVM(
 
 }
 
+private fun elapsedMillisSince(startNanos: Long): Long =
+    ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
+
+private fun logBotChatStep(
+    step: String,
+    elapsedMs: Long,
+    result: String,
+    fields: String = "",
+    error: Throwable? = null,
+) {
+    val suffix = if (fields.isNotEmpty()) " $fields" else ""
+    val msg = "step=$step elapsedMs=$elapsedMs result=$result$suffix"
+    if (error != null) {
+        Log.w(BOT_CHAT_LOG_TAG, "$msg error=${formatBotChatErrorSummary(error)}", error)
+    } else {
+        Log.i(BOT_CHAT_LOG_TAG, msg)
+    }
+}
+
+internal fun formatBotChatErrorSummary(
+    error: Throwable,
+    maxLength: Int = BOT_CHAT_ERROR_SUMMARY_MAX_LENGTH,
+): String {
+    val simpleName = error::class.java.simpleName.ifBlank { "Error" }
+    val rawMessage = error.message
+        ?.replace(Regex("\\s+"), " ")
+        ?.trim()
+        .orEmpty()
+    val detail = when (error) {
+        is HermesRpcException -> buildString {
+            error.code?.let { append("[code=").append(it).append("] ") }
+            val baseMsg = rawMessage.ifEmpty { error.reason.orEmpty() }
+            append(baseMsg)
+            val reason = error.reason?.trim().orEmpty()
+            if (reason.isNotEmpty() && !baseMsg.contains(reason, ignoreCase = true)) {
+                if (isNotEmpty() && !endsWith(" ")) append(" ")
+                append("(reason=").append(reason).append(")")
+            }
+            val field = (error.data?.get("field") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
+            val fields = (error.data?.get("fields") as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                ?.takeIf { it.isNotEmpty() }
+                ?.joinToString(",")
+            val extraDetail = (error.data?.get("detail") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
+            val extras = buildList {
+                if (!field.isNullOrEmpty()) add("field=$field")
+                if (!fields.isNullOrEmpty()) add("fields=$fields")
+                if (!extraDetail.isNullOrEmpty() && !baseMsg.contains(extraDetail, ignoreCase = true)) {
+                    add("detail=$extraDetail")
+                }
+            }
+            if (extras.isNotEmpty()) {
+                if (isNotEmpty() && !endsWith(" ")) append(" ")
+                append("(").append(extras.joinToString(", ")).append(")")
+            }
+        }.trim()
+
+        is HermesServerException -> buildString {
+            val status = error.statusCode
+            if (status != null && !rawMessage.contains("HTTP $status", ignoreCase = true)) {
+                append("[HTTP ").append(status).append("] ")
+            }
+            append(rawMessage.ifEmpty { status?.let { "HTTP $it" }.orEmpty() })
+        }.trim()
+
+        else -> rawMessage.ifEmpty {
+            error.cause?.let { cause ->
+                val causeName = cause::class.java.simpleName.ifBlank { "Error" }
+                val causeMsg = cause.message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                if (causeMsg.isNotEmpty()) "$causeName: $causeMsg" else causeName
+            }.orEmpty()
+        }
+    }
+    val full = if (detail.isNotEmpty()) "$simpleName: $detail" else simpleName
+    return if (maxLength > 1 && full.length > maxLength) {
+        full.take(maxLength - 1) + "…"
+    } else {
+        full.take(maxLength.coerceAtLeast(0))
+    }
+}
+
 // The SDK's public list and create helpers are for the ordinary session directory.
 private class BotChatRpc(
     context: Application,
@@ -2354,6 +2630,7 @@ private class BotChatRpc(
     suspend fun find(profile: String?, createdId: String? = null): HermesSessionSummary? {
         val result = call("session.list", buildJsonObject {
             put("title", BOT_CHAT_TITLE)
+            put("include_hidden", true)
             profile?.let { put("profile", it) }
         })
         val rows = result["sessions"] as? JsonArray ?: throw IOException("Missing Hermes session list")
@@ -2380,33 +2657,35 @@ private class BotChatRpc(
     }
 
     suspend fun create(profile: String?): HermesSessionSummary {
-        val fields = buildJsonObject {
+        // Canonical session.create only admits client surfaces (gui/cli/tui/acp/tool/oneshot)
+        // and persists hidden Bot Chat directly when given title + hidden + follow_profile_config.
+        val result = call("session.create", buildJsonObject {
             put("title", BOT_CHAT_TITLE)
-            put("source", BOT_CHAT_SOURCE)
-        }
-        val result = try {
-            call("session.create", buildJsonObject {
-                fields.forEach { (key, value) -> put(key, value) }
-                profile?.let { put("profile", it) }
-            })
-        } catch (e: HermesRpcException) {
-            // The authority's RPC only accepts client surfaces as sources. Its peer API
-            // takes the same title/source and performs the persistent LOCAL creation.
-            val invalidFields = e.data?.get("fields") as? JsonArray
-            val rejectedSource = e.data?.text("field") == "source" || invalidFields == JsonArray(listOf(JsonPrimitive("source")))
-            if (profile != null || e.reason != "invalid_params" || !rejectedSource) throw e
-            val result = post("/api/sessions", fields)
-            val row = result["session"] as? JsonObject ?: throw IOException("Missing created Bot Chat")
-            val created = parseHermesSessionSummary(row) ?: throw IOException("Missing created Bot Chat ID")
-            if (created.title != BOT_CHAT_TITLE || !created.id.startsWith("local-")) {
-                throw IOException("The Hermes peer API did not create a LOCAL Bot Chat")
-            }
-            return created
-        }
-        // The legacy RPC may return a runtime draft without storing a session.
+            put("source", "gui")
+            put("hidden", true)
+            put("follow_profile_config", true)
+            profile?.let { put("profile", it) }
+        })
         val createdId = result.text("stored_session_id") ?: result.text("session_key")
             ?: result.text("session_id") ?: throw IOException("Missing created Bot Chat ID")
-        return find(profile, createdId) ?: throw IOException("Hermes did not persist Bot Chat")
+        find(profile, createdId)?.let { return it }
+        // Legacy sidecars keep session.create lazy until session.title materializes the stored row.
+        val runtimeId = result.text("session_id")?.takeIf { it.isNotBlank() }
+        if (runtimeId != null) {
+            try {
+                call("session.title", buildJsonObject {
+                    put("session_id", runtimeId)
+                    put("title", BOT_CHAT_TITLE)
+                    profile?.let { put("profile", it) }
+                })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Legacy-only fallback; ignore if server does not expose session.title.
+            }
+            find(profile, createdId)?.let { return it }
+        }
+        throw IOException("Hermes did not persist Bot Chat (createdId=$createdId)")
     }
 
     private suspend fun call(method: String, params: JsonObject): JsonObject {
@@ -2464,11 +2743,24 @@ private class BotChatRpc(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                fail(IOException("Hermes WebSocket closed: $code"))
+                val reasonSuffix = reason.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+                fail(IOException("Hermes WebSocket closed: code=$code$reasonSuffix"))
                 webSocket.close(1000, null)
             }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = fail(t)
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val failure = if (response != null) {
+                    val detail = t.message?.trim()?.takeIf { it.isNotEmpty() } ?: t::class.java.simpleName
+                    HermesServerException(
+                        statusCode = response.code,
+                        message = "Hermes WebSocket handshake failed (HTTP ${response.code}): $detail",
+                        cause = t,
+                    )
+                } else {
+                    t
+                }
+                fail(failure)
+            }
 
             private fun fail(error: Throwable) {
                 ready.completeExceptionally(error)
@@ -2493,13 +2785,25 @@ private class BotChatRpc(
         if (response.code == 401) {
             response.close()
             token = HermesAuthClient.resolveSessionToken(credentials, provider, client, token)
-                ?: throw IOException("Hermes credentials were refused")
+                ?: throw HermesServerException(401, "Hermes $path returned HTTP 401: credentials were refused")
             response = send()
         }
         return response.use {
             withContext(Dispatchers.IO) {
-                if (!it.isSuccessful) throw IOException("Hermes $path returned HTTP ${it.code}")
-                Json.parseToJsonElement(it.body.string()) as? JsonObject ?: throw IOException("Invalid Hermes response")
+                val rawBody = it.body.string()
+                if (!it.isSuccessful) {
+                    val detail = runCatching {
+                        val err = Json.parseToJsonElement(rawBody) as? JsonObject
+                        err?.text("detail") ?: err?.text("message") ?: err?.text("error")
+                    }.getOrNull()?.trim()?.takeIf { msg -> msg.isNotEmpty() }
+                    val message = if (detail != null) {
+                        "Hermes $path returned HTTP ${it.code}: $detail"
+                    } else {
+                        "Hermes $path returned HTTP ${it.code}"
+                    }
+                    throw HermesServerException(it.code, message)
+                }
+                Json.parseToJsonElement(rawBody) as? JsonObject ?: throw IOException("Invalid Hermes response")
             }
         }
     }

@@ -318,14 +318,20 @@ fun ChatDrawerContent(
 
     val namedBots = settings.assistants.filter { it.name.trim() == HERMES_BOT_NAME }
     val hermesBot = namedBots.firstOrNull { settings.resolveHermesTarget(it) != null }
+        ?: settings.getCurrentAssistant().takeIf { settings.resolveHermesTarget(it) != null }
+        ?: settings.assistants.firstOrNull { assistant ->
+            val target = settings.resolveHermesTarget(assistant)
+            target != null && target.profileName == null
+        }
+        ?: settings.assistants.firstOrNull { settings.resolveHermesTarget(it) != null }
         ?: namedBots.firstOrNull()
     var openingHermes by remember { mutableStateOf(false) }
-    var showHermesBotError by remember { mutableStateOf(false) }
+    var hermesBotErrorDetail by remember { mutableStateOf<String?>(null) }
 
     fun openHermesBot() {
         if (openingHermes) return
         openingHermes = true
-        showHermesBotError = false
+        hermesBotErrorDetail = null
         onCloseDrawer()
         scope.launch {
             val progress = toaster.showProgress(context.getString(R.string.chat_page_drawer_hermes_loading))
@@ -339,8 +345,9 @@ fun ChatDrawerContent(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("ChatDrawer", "Could not open Hermes Bot Chat", e)
-                showHermesBotError = true
+                val summary = formatBotChatErrorSummary(e)
+                Log.w("ChatDrawer", "Could not open Hermes Bot Chat: $summary", e)
+                hermesBotErrorDetail = summary
             } finally {
                 progress.dismiss()
                 openingHermes = false
@@ -1078,18 +1085,29 @@ fun ChatDrawerContent(
         }
     }
 
-    if (showHermesBotError) {
+    hermesBotErrorDetail?.let { errorDetail ->
         AlertDialog(
-            onDismissRequest = { showHermesBotError = false },
+            onDismissRequest = { hermesBotErrorDetail = null },
             title = { Text(HERMES_BOT_NAME) },
-            text = { Text(stringResource(R.string.chat_page_drawer_hermes_failed)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.chat_page_drawer_hermes_failed))
+                    if (errorDetail.isNotBlank()) {
+                        Text(
+                            text = errorDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = { openHermesBot() }) {
                     Text(stringResource(R.string.chat_page_notice_retry))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showHermesBotError = false }) {
+                TextButton(onClick = { hermesBotErrorDetail = null }) {
                     Text(stringResource(R.string.chat_page_cancel))
                 }
             },
