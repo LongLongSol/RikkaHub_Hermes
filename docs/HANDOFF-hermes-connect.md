@@ -1,6 +1,6 @@
 # RikkaHub × Hermes 交接文档
 
-> 面向接手这条线的另一个 AI。写于 2026-12-09，对应提交 `9494020b`（`feat/hermes-connect`，版本 0.12.9）。
+> 面向接手这条线的另一个 AI。写于 2026-12-09，代码基线 `9494020b`（`feat/hermes-connect`，版本 0.12.9），本文自身提交在 `4597ec2f`。
 > 本文是这条线唯一的交接说明。读到与代码不一致的地方，以代码为准，并把本文改对。
 
 ---
@@ -50,6 +50,8 @@
 | `app/src/main/java/me/rerere/rikkahub/data/hermes/auth/HermesPkceAuth.kt` | PKCE 生成、换码 `POST /auth/native/token`、刷新 `POST /auth/native/refresh`。**两者都是 JSON body**（服务端是 FastAPI Pydantic，发 FormBody 必 422） |
 | `.../auth/HermesLoopbackListener.kt` | RFC 8252 回环监听：独立 accept 线程 + 固定小线程池，空闲 300ms 回 204，backlog 16，`CompletableDeferred` 保证单连接拿下回调 |
 | `.../auth/HermesWebViewAuthPolicy.kt` | 判定哪些 URL 留在 WebView、哪些甩系统浏览器 |
+| `.../auth/HermesPkceTokenStore.kt` | 登录态的**单一真相源**：Keystore AES-256-GCM 加密 + SharedPreferences（`hermes_pkce_tokens_v1`），按网关 ID 分槽，启动即从磁盘 hydrate，写/刷/登出都同步 `sessionState` 与 `version` |
+| `.../auth/HermesPkceModels.kt` | `HermesPkceToken` / `HermesAuthSessionSnapshot` / `HermesResolvedAuthStatus` 三个数据模型 |
 | `ui/pages/onboarding/v3/HermesWebViewAuthOverlay.kt` | 应用内登录 WebView（`shouldOverrideUrlLoading` + `onPageStarted` 双钩截 `127.0.0.1/callback`） |
 
 ### 3.2 引导页 v3
@@ -208,7 +210,7 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 
 - **0.12.9 尚未真机验收**：真机验收由用户本人做（装包、复现、反馈）。不要自行跑设备测试。
 - **握手卡片与三波门控的融合**只在编译层验证过；脉冲条节奏（1150ms 一轮）与原版 1250ms 无限循环不同，实际观感待确认。
-- **早期 worktree 待清**：`wt-k30v1`、`wt-k30v2`、`wt-k37`、`wt-k41` 里是已合入或已废弃的历史分支，`wt-k38` 是本轮主力（`feat/k38-settings-flatten`）。
+- **早期 worktree 待清**（`git worktree list` 实测 7 项）：`wt-k30v1`、`wt-k30v2`、`wt-k37`、`wt-k41` 是已废弃的历史分支；`wt-k38`（`feat/k38-settings-flatten`）已全部合入，可删；**本轮主力是主树** `/home/ants/longstation/F/rikkahub` 本身（`feat/hermes-connect`）。另有一个 `wt-cron`（`ui/hermes-cron`，最新 `10ab477e 抽屉接入 Hermes 定时任务`）**尚未合入**，动手前先确认归属。
 - 桌面端的搜索栏合拢动画在平板上是否与手机完全一致，只有手机侧确认过。
 
 ---
