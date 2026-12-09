@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -54,7 +55,9 @@ import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesBtwEntry
 import me.rerere.rikkahub.data.hermes.HermesHistoryState
+import me.rerere.rikkahub.data.hermes.HermesModelSwitchNotice
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesSessionModelState
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
@@ -136,6 +139,19 @@ class ChatVM(
 
     val hermesSessionMetrics: StateFlow<HermesSessionMetrics?> =
         hermesSessionHub.observeSessionMetrics(_conversationId)
+
+    /** 当前 Hermes 会话本地记录的模型/推理档位与服务端 model_override 状态（按会话隔离）。 */
+    val hermesSessionModelState: StateFlow<HermesSessionModelState?> =
+        hermesSessionHub.observeSessionModelState(_conversationId)
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000),
+                hermesSessionHub.registry.getModelState(_conversationId),
+            )
+
+    /** 草稿补发 config.set 失败等需要可见提示的会话级模型切换通知。 */
+    val hermesModelSwitchNotices: Flow<HermesModelSwitchNotice> =
+        hermesSessionHub.modelSwitchNotices.filter { it.conversationId == _conversationId }
 
     val hermesTodoState: StateFlow<HermesTodoState?> =
         hermesSessionHub.observeTodoState(_conversationId)

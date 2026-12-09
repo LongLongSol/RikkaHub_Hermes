@@ -176,10 +176,12 @@ import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesSessionModelState
 import me.rerere.rikkahub.data.hermes.HermesSideQuestion
 import me.rerere.rikkahub.data.hermes.HermesTarget
 import me.rerere.rikkahub.data.hermes.hermesAttachmentMessage
 import me.rerere.rikkahub.data.hermes.importHermesAttachment
+import me.rerere.rikkahub.data.hermes.resolveHermesSessionDisplayModel
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.chatProvidersForAssistant
@@ -1016,7 +1018,17 @@ private fun ChatPageContent(
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
     val hermesTarget by vm.hermesTarget.collectAsStateWithLifecycle()
     val hermesSessionMetrics by vm.hermesSessionMetrics.collectAsStateWithLifecycle()
+    val hermesSessionModelState by vm.hermesSessionModelState.collectAsStateWithLifecycle()
     val hermesTodoState by vm.hermesTodoState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(vm) {
+        vm.hermesModelSwitchNotices.collect { notice ->
+            toaster.show(
+                notice.message,
+                type = if (notice.isError) ToastType.Error else ToastType.Info,
+            )
+        }
+    }
     val hermesHistoryState by vm.hermesHistoryState.collectAsStateWithLifecycle()
     val hermesSideQuestions by vm.hermesSideQuestions.collectAsStateWithLifecycle()
     val isSideQuestion by vm.isSideQuestion.collectAsStateWithLifecycle()
@@ -1359,6 +1371,7 @@ private fun ChatPageContent(
                         chatModel = currentChatModel,
                         hermesTarget = hermesTarget,
                         hermesSessionMetrics = hermesSessionMetrics,
+                        hermesSessionModelState = hermesSessionModelState,
                         conversation = conversation,
                         centerSearchActive = showCenterSearch && searchActive,
                         searchActive = searchActive,
@@ -2003,6 +2016,7 @@ private fun TopBar(
     chatModel: Model?,
     hermesTarget: HermesTarget?,
     hermesSessionMetrics: HermesSessionMetrics?,
+    hermesSessionModelState: HermesSessionModelState?,
     conversation: Conversation,
     centerSearchActive: Boolean,
     searchActive: Boolean,
@@ -2164,15 +2178,27 @@ private fun TopBar(
         }
     }
     if (hermesTarget != null) {
+        val resolvedHermesModel = resolveHermesSessionDisplayModel(
+            sessionModelOverride = hermesSessionModelState?.serverModelOverride,
+            sessionProviderOverride = hermesSessionModelState?.serverProviderOverride,
+            sessionModel = hermesSessionMetrics?.model,
+            sessionProvider = hermesSessionMetrics?.provider,
+            localSessionModel = hermesSessionModelState?.model,
+            localSessionProvider = hermesSessionModelState?.provider,
+            assistantDefaultModel = assistant.hermesSelectedModel?.takeIf { it.isNotBlank() }
+                ?: hermesTarget.model.displayName,
+            assistantDefaultProvider = assistant.hermesSelectedProvider,
+        )
         HermesModelPickerSheet(
             visible = showPicker,
             hermesTarget = hermesTarget,
             assistant = assistant,
             conversationId = conversation.id,
-            title = hermesSessionMetrics?.model?.takeIf { it.isNotBlank() }
+            title = resolvedHermesModel.model.takeIf { it.isNotBlank() }
                 ?: hermesTarget.model.displayName.takeIf { it.isNotBlank() },
             liveModel = hermesSessionMetrics?.model,
             liveProvider = hermesSessionMetrics?.provider,
+            sessionModelState = hermesSessionModelState,
             onDismiss = { showPicker = false },
         )
     } else {

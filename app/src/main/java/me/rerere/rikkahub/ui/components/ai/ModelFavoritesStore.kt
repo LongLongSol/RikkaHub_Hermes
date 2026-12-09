@@ -131,20 +131,6 @@ internal object HermesModelFavoritesStore {
         )
     }
 
-    fun updateCachedSelectedModel(
-        loadKey: String,
-        provider: String,
-        model: String,
-    ) {
-        val existing = optionsCache[loadKey] ?: return
-        optionsCache[loadKey] = existing.copy(
-            value = existing.value.copy(
-                provider = provider,
-                model = model,
-            ),
-        )
-    }
-
     fun lookupCachedReasoningEffort(
         key: String,
         nowMs: Long = System.currentTimeMillis(),

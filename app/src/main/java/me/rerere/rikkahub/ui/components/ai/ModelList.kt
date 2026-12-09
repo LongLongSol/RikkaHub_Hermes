@@ -101,11 +101,14 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.hermes.HermesSessionModelConfig
+import me.rerere.rikkahub.data.hermes.HermesSessionModelState
 import me.rerere.rikkahub.data.hermes.HermesSessionRegistry
 import me.rerere.rikkahub.data.hermes.HermesTarget
+import me.rerere.rikkahub.data.hermes.resolveHermesSessionDisplayModel
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.isHermesModelEnabled
-import me.rerere.rikkahub.data.model.withHermesSelection
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
@@ -124,7 +127,6 @@ import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
-import java.io.IOException
 import kotlin.uuid.Uuid
 
 class ModelListState internal constructor(
@@ -1255,12 +1257,12 @@ private data class HermesPickerLoadState(
 private data class PendingHermesModelConfirm(
     val upstreamProvider: String,
     val modelId: String,
-    val confirmToken: String?,
     val message: String,
 )
 
 /**
- * Hermes 对话的推理滑块和模型面板。收藏从本地 DataStore 读取并在后台与网关同步。
+ * Hermes 对话的推理滑块和模型面板。收藏从本地 DataStore 读取并在后台与网关同步；
+ * 模型与推理档位严格按当前会话（conversationId / serverSessionId）隔离，不写回助手全局。
  */
 @Composable
 fun HermesModelPickerSheet(
@@ -1271,6 +1273,7 @@ fun HermesModelPickerSheet(
     title: String?,
     liveModel: String? = null,
     liveProvider: String? = null,
+    sessionModelState: HermesSessionModelState? = null,
     onDismiss: () -> Unit,
 ) {
     if (!visible) return
@@ -1278,6 +1281,7 @@ fun HermesModelPickerSheet(
     val context = LocalContext.current.applicationContext
     val okHttpClient: OkHttpClient = koinInject()
     val registry: HermesSessionRegistry = koinInject()
+    val hermesSessionHub: HermesSessionHub = koinInject()
     val settingsStore: SettingsStore = koinInject()
     val appScope: AppScope = koinInject()
     val navController = LocalNavController.current
@@ -1289,8 +1293,8 @@ fun HermesModelPickerSheet(
     var searchKeywords by remember { mutableStateOf("") }
     var applyingModel by remember { mutableStateOf(false) }
     var applyingEffort by remember { mutableStateOf(false) }
-    var localEffortOverride by remember(conversationId) { mutableStateOf<String?>(null) }
-    var localModelOverride by remember(conversationId) { mutableStateOf<Pair<String, String>?>(null) }
+    var optimisticEffort by remember(conversationId) { mutableStateOf<String?>(null) }
+    var optimisticModel by remember(conversationId) { mutableStateOf<Pair<String, String>?>(null) }
     var pendingConfirm by remember { mutableStateOf<PendingHermesModelConfirm?>(null) }
 
     val profileCacheKey = remember(hermesTarget.provider.id, hermesTarget.profileKey) {
@@ -1312,25 +1316,6 @@ fun HermesModelPickerSheet(
     fun storedSessionId(): String? = registry.getByConversationId(conversationId)?.takeIf {
         it.providerId == hermesTarget.provider.id.toString() && it.profileKey == hermesTarget.profileKey
     }?.serverSessionId
-
-    fun bindCreatedSession(stored: String) {
-        val existing = registry.getByConversationId(conversationId)
-        if (existing != null && (
-                existing.serverSessionId != stored ||
-                    existing.providerId != hermesTarget.provider.id.toString() ||
-                    existing.profileKey != hermesTarget.profileKey
-                )
-        ) {
-            throw IOException("Hermes 会话已更换")
-        }
-        registry.bind(
-            conversationId = conversationId,
-            providerId = hermesTarget.provider.id,
-            profileKey = hermesTarget.profileKey,
-            serverSessionId = stored,
-            syncedFromServer = true,
-        )
-    }
 
     val optionsCacheKey = remember(
         hermesTarget.provider.id,
@@ -1457,15 +1442,22 @@ fun HermesModelPickerSheet(
         message = stringResource(R.string.loading_switching_reasoning),
     )
 
-    val activeProvider = localModelOverride?.first
-        ?: loadState.options?.provider?.takeIf { it.isNotBlank() }
-        ?: liveProvider?.takeIf { it.isNotBlank() }
-        ?: assistant.hermesSelectedProvider.orEmpty()
-    val activeModel = localModelOverride?.second
-        ?: loadState.options?.model?.takeIf { it.isNotBlank() }
-        ?: liveModel?.takeIf { it.isNotBlank() }
-        ?: assistant.hermesSelectedModel.orEmpty()
-    val activeEffort = localEffortOverride
+    val resolvedDisplay = resolveHermesSessionDisplayModel(
+        sessionModelOverride = sessionModelState?.serverModelOverride,
+        sessionProviderOverride = sessionModelState?.serverProviderOverride,
+        sessionModel = liveModel,
+        sessionProvider = liveProvider,
+        localSessionModel = sessionModelState?.model,
+        localSessionProvider = sessionModelState?.provider,
+        assistantDefaultModel = assistant.hermesSelectedModel?.takeIf { it.isNotBlank() }
+            ?: loadState.options?.model,
+        assistantDefaultProvider = assistant.hermesSelectedProvider?.takeIf { it.isNotBlank() }
+            ?: loadState.options?.provider,
+    )
+    val activeProvider = optimisticModel?.first ?: resolvedDisplay.provider
+    val activeModel = optimisticModel?.second ?: resolvedDisplay.model
+    val activeEffort = optimisticEffort
+        ?: sessionModelState?.reasoningEffort?.takeIf { it.isNotBlank() }
         ?: loadState.reasoningEffort?.takeIf { it.isNotBlank() }
         ?: assistant.hermesReasoningEffort?.takeIf { it.isNotBlank() }
 
@@ -1574,32 +1566,38 @@ fun HermesModelPickerSheet(
     fun applyModel(
         upstreamProvider: String,
         modelId: String,
-        confirmToken: String? = null,
         confirmExpensive: Boolean = false,
     ) {
         if (applyingModel) return
+        val serverSessionId = storedSessionId()
+        if (serverSessionId.isNullOrBlank()) {
+            // 草稿/新会话（尚无服务端 session id）：先在本地按 conversationId 暂存，会话创建成功后立刻补发 config.set。
+            registry.stashDraftModel(
+                conversationId = conversationId,
+                provider = upstreamProvider,
+                model = modelId,
+            )
+            onDismiss()
+            return
+        }
         applyingModel = true
+        optimisticModel = upstreamProvider to modelId
         scope.launch {
             try {
-                val outcome = HermesGateway.applySessionModel(
+                val outcome = HermesSessionModelConfig.setSessionModel(
                     context = context,
-                    provider = hermesTarget.provider,
+                    target = hermesTarget,
                     client = okHttpClient,
-                    profile = hermesTarget.profileName,
-                    draftId = conversationId.toString(),
-                    storedSessionId = storedSessionId(),
-                    onSessionCreated = ::bindCreatedSession,
-                    model = modelId,
+                    serverSessionId = serverSessionId,
                     upstreamProvider = upstreamProvider,
-                    reasoningEffort = activeEffort,
-                    confirmToken = confirmToken,
+                    modelId = modelId,
                     confirmExpensiveModel = confirmExpensive,
                 )
                 if (outcome.confirmRequired) {
+                    optimisticModel = null
                     pendingConfirm = PendingHermesModelConfirm(
                         upstreamProvider = outcome.provider ?: upstreamProvider,
                         modelId = outcome.model ?: modelId,
-                        confirmToken = outcome.confirmToken,
                         message = outcome.confirmMessage?.takeIf { it.isNotBlank() }
                             ?: context.getString(R.string.hermes_model_switch_confirm_fallback),
                     )
@@ -1607,19 +1605,17 @@ fun HermesModelPickerSheet(
                 }
                 val resolvedProvider = outcome.provider ?: upstreamProvider
                 val resolvedModel = outcome.model ?: modelId
-                localModelOverride = resolvedProvider to resolvedModel
-                HermesModelFavoritesStore.updateCachedSelectedModel(
-                    loadKey = optionsCacheKey,
+                registry.recordSessionModelSwitch(
+                    conversationId = conversationId,
                     provider = resolvedProvider,
                     model = resolvedModel,
                 )
-                settingsStore.update { latest ->
-                    latest.withHermesSelection(
-                        assistantId = assistant.id,
-                        provider = resolvedProvider,
-                        model = resolvedModel,
-                    )
-                }
+                hermesSessionHub.recordSessionModelOverride(
+                    conversationId = conversationId,
+                    model = resolvedModel,
+                    provider = resolvedProvider,
+                )
+                optimisticModel = null
                 if (outcome.deferred) {
                     toaster.show(
                         context.getString(R.string.hermes_model_switch_deferred, resolvedModel),
@@ -1628,8 +1624,10 @@ fun HermesModelPickerSheet(
                 }
                 onDismiss()
             } catch (e: CancellationException) {
+                optimisticModel = null
                 throw e
             } catch (e: Exception) {
+                optimisticModel = null
                 toaster.show(
                     e.message?.takeIf { it.isNotBlank() }
                         ?: context.getString(R.string.hermes_model_switch_failed),
@@ -1643,31 +1641,32 @@ fun HermesModelPickerSheet(
 
     fun applyEffort(level: String) {
         if (applyingEffort || applyingModel) return
+        val serverSessionId = storedSessionId()
+        if (serverSessionId.isNullOrBlank()) {
+            val normalized = level.trim().lowercase()
+            registry.stashDraftReasoningEffort(conversationId, normalized)
+            HermesModelFavoritesStore.putCachedReasoningEffort(effortCacheKey, normalized)
+            return
+        }
         applyingEffort = true
+        optimisticEffort = level.trim().lowercase()
         scope.launch {
             try {
-                val applied = HermesGateway.applyReasoningEffort(
+                val applied = HermesSessionModelConfig.setSessionReasoningEffort(
                     context = context,
-                    provider = hermesTarget.provider,
+                    target = hermesTarget,
                     client = okHttpClient,
-                    profile = hermesTarget.profileName,
-                    draftId = conversationId.toString(),
-                    storedSessionId = storedSessionId(),
-                    onSessionCreated = ::bindCreatedSession,
+                    serverSessionId = serverSessionId,
                     effort = level,
-                    globalScope = false,
                 )
-                localEffortOverride = applied
+                registry.recordSessionReasoningEffort(conversationId, applied)
                 HermesModelFavoritesStore.putCachedReasoningEffort(effortCacheKey, applied)
-                settingsStore.update { latest ->
-                    latest.withHermesSelection(
-                        assistantId = assistant.id,
-                        reasoningEffort = applied,
-                    )
-                }
+                optimisticEffort = null
             } catch (e: CancellationException) {
+                optimisticEffort = null
                 throw e
             } catch (e: Exception) {
+                optimisticEffort = null
                 toaster.show(
                     e.message?.takeIf { it.isNotBlank() }
                         ?: context.getString(R.string.hermes_reasoning_switch_failed),
@@ -1866,7 +1865,6 @@ fun HermesModelPickerSheet(
                         applyModel(
                             upstreamProvider = confirm.upstreamProvider,
                             modelId = confirm.modelId,
-                            confirmToken = confirm.confirmToken,
                             confirmExpensive = true,
                         )
                     },
