@@ -1046,7 +1046,7 @@ fun ChatDrawerContent(
                     }
 
                     // 仅在左下内容列展开，右侧（「…」列 + 右侧内边距）不绘制任何元素，让底层对话列表自然可见
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = assistantCandidatesExpanded,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
