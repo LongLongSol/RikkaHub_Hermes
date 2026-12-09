@@ -2,37 +2,42 @@ package me.rerere.rikkahub.ui.pages.assistant.detail
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
@@ -40,25 +45,72 @@ import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ReasoningButton
 import me.rerere.rikkahub.ui.components.ai.rememberModelListState
+import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
-import me.rerere.rikkahub.ui.components.ui.TagsInput
-import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.components.ui.switchItem
+import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.toFixed
 import me.rerere.ui.components.Select
+import org.koin.androidx.compose.koinViewModel
+import org.koin.core.parameter.parametersOf
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
-import me.rerere.rikkahub.data.model.Tag as DataTag
 
 @Composable
-internal fun AssistantBasicContent(
+fun AssistantGeneralPage(id: String) {
+    val vm: AssistantDetailVM = koinViewModel(
+        parameters = { parametersOf(id) },
+    )
+    val assistant by vm.assistant.collectAsStateWithLifecycle()
+    val providers by vm.providers.collectAsStateWithLifecycle()
+    val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val assistantDisplayName = assistant.name.ifBlank {
+        stringResource(R.string.assistant_page_default_assistant)
+    }
+
+    Scaffold(
+        topBar = {
+            LargeFlexibleTopAppBar(
+                title = {
+                    Text(stringResource(R.string.setting_page_assistant_general))
+                },
+                subtitle = {
+                    Text(
+                        text = assistantDisplayName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                navigationIcon = {
+                    BackButton()
+                },
+                scrollBehavior = scrollBehavior,
+                colors = CustomColors.topBarColors,
+            )
+        },
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = CustomColors.topBarColors.containerColor,
+    ) { innerPadding ->
+        key(assistant.id) {
+            AssistantGeneralContent(
+                innerPadding = innerPadding,
+                assistant = assistant,
+                providers = providers,
+                workspaces = workspaces,
+                onUpdate = { vm.update(it) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AssistantGeneralContent(
     innerPadding: PaddingValues = PaddingValues(0.dp),
     assistant: Assistant,
-    providers: List<me.rerere.ai.provider.ProviderSetting>,
-    tags: List<DataTag>,
+    providers: List<ProviderSetting>,
     workspaces: List<WorkspaceEntity>,
     onUpdate: (Assistant) -> Unit,
-    vm: AssistantDetailVM
 ) {
     val modelListState = rememberModelListState(
         modelId = assistant.chatModelId,
@@ -78,56 +130,9 @@ internal fun AssistantBasicContent(
             .padding(innerPadding)
             .padding(bottom = 16.dp)
             .imePadding(),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 12.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            UIAvatar(
-                value = assistant.avatar,
-                name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
-                onUpdate = { avatar ->
-                    onUpdate(
-                        assistant.copy(
-                            avatar = avatar
-                        )
-                    )
-                },
-                modifier = Modifier.size(104.dp)
-            )
-        }
-
         CardGroup {
-            formItem(
-                headlineContent = { Text(stringResource(R.string.assistant_page_name)) },
-            ) {
-                OutlinedTextField(
-                    value = assistant.name,
-                    onValueChange = {
-                        onUpdate(
-                            assistant.copy(
-                                name = it
-                            )
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-            }
-            formItem(
-                headlineContent = { Text(stringResource(R.string.assistant_page_tags)) },
-            ) {
-                TagsInput(
-                    value = assistant.tags,
-                    tags = tags,
-                    onValueChange = { tagIds, tagList ->
-                        vm.updateTags(tagIds, tagList)
-                    },
-                )
-            }
             formItem(
                 headlineContent = { Text(stringResource(R.string.assistant_page_workspace)) },
                 supportingContent = { Text(stringResource(R.string.assistant_page_workspace_desc)) },
@@ -139,8 +144,8 @@ internal fun AssistantBasicContent(
                     onOptionSelected = { workspace ->
                         onUpdate(
                             assistant.copy(
-                                workspaceId = workspace?.id?.let { Uuid.parse(it) }
-                            )
+                                workspaceId = workspace?.id?.let { Uuid.parse(it) },
+                            ),
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -149,21 +154,6 @@ internal fun AssistantBasicContent(
                     },
                 )
             }
-            switchItem(
-                checked = assistant.useAssistantAvatar,
-                onCheckedChange = {
-                    onUpdate(
-                        assistant.copy(
-                            useAssistantAvatar = it
-                        )
-                    )
-                },
-                supportingContent = { Text(stringResource(R.string.assistant_page_use_assistant_avatar_desc)) },
-                headlineContent = { Text(stringResource(R.string.assistant_page_use_assistant_avatar)) },
-            )
-        }
-
-        CardGroup {
             formItem(
                 headlineContent = { Text(stringResource(R.string.assistant_page_chat_model)) },
                 supportingContent = { Text(stringResource(R.string.assistant_page_chat_model_desc)) },
@@ -180,7 +170,7 @@ internal fun AssistantBasicContent(
                         reasoningLevel = assistant.reasoningLevel,
                         onUpdateReasoningLevel = { level ->
                             onUpdate(assistant.copy(reasoningLevel = level))
-                        }
+                        },
                     )
                 },
             )
@@ -189,8 +179,8 @@ internal fun AssistantBasicContent(
                 onCheckedChange = {
                     onUpdate(
                         assistant.copy(
-                            streamOutput = it
-                        )
+                            streamOutput = it,
+                        ),
                     )
                 },
                 supportingContent = { Text(stringResource(R.string.assistant_page_stream_output_desc)) },
@@ -208,12 +198,12 @@ internal fun AssistantBasicContent(
                         onCheckedChange = { enabled ->
                             onUpdate(
                                 assistant.copy(
-                                    temperature = if (enabled) 1.0f else null
-                                )
+                                    temperature = if (enabled) 1.0f else null,
+                                ),
                             )
-                        }
+                        },
                     )
-                }
+                },
             ) {
                 AnimatedVisibility(visible = assistant.temperature != null) {
                     var temperatureInput by remember(assistant.id) {
@@ -227,8 +217,8 @@ internal fun AssistantBasicContent(
                             value.toFloatOrNull()?.takeIf { it in 0f..2f }?.let { temperature ->
                                 onUpdate(
                                     assistant.copy(
-                                        temperature = temperature
-                                    )
+                                        temperature = temperature,
+                                    ),
                                 )
                             }
                         },
@@ -238,7 +228,7 @@ internal fun AssistantBasicContent(
                         isError = temperatureValue == null || temperatureValue !in 0f..2f,
                         supportingText = {
                             Text("0 - 2")
-                        }
+                        },
                     )
                 }
             }
@@ -251,12 +241,12 @@ internal fun AssistantBasicContent(
                         onCheckedChange = { enabled ->
                             onUpdate(
                                 assistant.copy(
-                                    topP = if (enabled) 1.0f else null
-                                )
+                                    topP = if (enabled) 1.0f else null,
+                                ),
                             )
-                        }
+                        },
                     )
-                }
+                },
             ) {
                 AnimatedVisibility(visible = assistant.topP != null) {
                     var topPInput by remember(assistant.id) {
@@ -270,8 +260,8 @@ internal fun AssistantBasicContent(
                             value.toFloatOrNull()?.takeIf { it in 0f..1f }?.let { nextTopP ->
                                 onUpdate(
                                     assistant.copy(
-                                        topP = nextTopP
-                                    )
+                                        topP = nextTopP,
+                                    ),
                                 )
                             }
                         },
@@ -281,7 +271,7 @@ internal fun AssistantBasicContent(
                         isError = topPValue == null || topPValue !in 0f..1f,
                         supportingText = {
                             Text("0 - 1")
-                        }
+                        },
                     )
                 }
             }
@@ -291,7 +281,7 @@ internal fun AssistantBasicContent(
             ) {
                 var contextMessageLimitInput by remember(
                     assistant.id,
-                    assistant.contextMessageLimit
+                    assistant.contextMessageLimit,
                 ) {
                     mutableStateOf(assistant.contextMessageLimit.toString())
                 }
@@ -335,17 +325,17 @@ internal fun AssistantBasicContent(
                         },
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
-                        imeAction = ImeAction.Done
+                        imeAction = ImeAction.Done,
                     ),
                     keyboardActions = KeyboardActions(
-                        onDone = { focusManager.clearFocus() }
+                        onDone = { focusManager.clearFocus() },
                     ),
                     singleLine = true,
                     supportingText = {
                         Text(
-                            stringResource(R.string.assistant_page_context_message_limit_hint)
+                            stringResource(R.string.assistant_page_context_message_limit_hint),
                         )
-                    }
+                    },
                 )
 
                 if (assistant.contextMessageLimit > 0) {
@@ -370,8 +360,8 @@ internal fun AssistantBasicContent(
                         }
                         onUpdate(
                             assistant.copy(
-                                maxTokens = tokens
-                            )
+                                maxTokens = tokens,
+                            ),
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -384,19 +374,31 @@ internal fun AssistantBasicContent(
                         } else {
                             Text(stringResource(R.string.assistant_page_max_tokens_no_token_limit))
                         }
-                    }
+                    },
                 )
             }
         }
 
         CardGroup {
             switchItem(
+                checked = assistant.useAssistantAvatar,
+                onCheckedChange = {
+                    onUpdate(
+                        assistant.copy(
+                            useAssistantAvatar = it,
+                        ),
+                    )
+                },
+                supportingContent = { Text(stringResource(R.string.assistant_page_use_assistant_avatar_desc)) },
+                headlineContent = { Text(stringResource(R.string.assistant_page_use_assistant_avatar)) },
+            )
+            switchItem(
                 checked = assistant.useGradientBackground,
                 onCheckedChange = {
                     onUpdate(
                         assistant.copy(
-                            useGradientBackground = it
-                        )
+                            useGradientBackground = it,
+                        ),
                     )
                 },
                 supportingContent = { Text(stringResource(R.string.assistant_page_gradient_background_desc)) },
@@ -414,10 +416,10 @@ internal fun AssistantBasicContent(
                         onUpdate = { background ->
                             onUpdate(
                                 assistant.copy(
-                                    background = background
-                                )
+                                    background = background,
+                                ),
                             )
-                        }
+                        },
                     )
                 }
             }
@@ -431,7 +433,7 @@ internal fun AssistantBasicContent(
                         Text(
                             text = stringResource(
                                 R.string.assistant_page_background_opacity_value,
-                                (backgroundOpacity * 100).roundToInt()
+                                (backgroundOpacity * 100).roundToInt(),
                             ),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
@@ -443,13 +445,13 @@ internal fun AssistantBasicContent(
                         onValueChange = {
                             onUpdate(
                                 assistant.copy(
-                                    backgroundOpacity = it.toFixed(2).toFloatOrNull()?.coerceIn(0f, 1f) ?: 1.0f
-                                )
+                                    backgroundOpacity = it.toFixed(2).toFloatOrNull()?.coerceIn(0f, 1f) ?: 1.0f,
+                                ),
                             )
                         },
                         valueRange = 0f..1f,
                         steps = 19,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }

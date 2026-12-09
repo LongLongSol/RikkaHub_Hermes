@@ -9,13 +9,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.MemoryConsolidationStatus
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -25,7 +25,6 @@ import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.Avatar
-import me.rerere.rikkahub.data.model.Tag
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import kotlin.uuid.Uuid
@@ -41,21 +40,23 @@ class AssistantDetailVM(
     private val skillManager: SkillManager,
     private val workspaceRepository: WorkspaceRepository,
 ) : ViewModel() {
-    private val assistantIdFlow = MutableStateFlow(Uuid.parse(id))
+    private val assistantId: Uuid =
+        runCatching { Uuid.parse(id) }.getOrDefault(DEFAULT_ASSISTANT_ID)
 
     private val _skills = MutableStateFlow<List<SkillMetadata>>(emptyList())
     val skills = _skills.asStateFlow()
-
-    fun bindAssistant(newId: Uuid) {
-        if (assistantIdFlow.value != newId) {
-            assistantIdFlow.value = newId
-        }
-    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             _skills.value = skillManager.listSkills()
         }
+    }
+
+    private fun resolveAssistant(settings: Settings, targetId: Uuid): Assistant {
+        return settings.assistants.find { it.id == targetId }
+            ?: settings.assistants.find { it.id == DEFAULT_ASSISTANT_ID }
+            ?: settings.assistants.firstOrNull()
+            ?: Assistant(id = targetId)
     }
 
     val settings: StateFlow<Settings> =
@@ -68,14 +69,15 @@ class AssistantDetailVM(
             scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
         )
 
-    val assistant: StateFlow<Assistant> = combine(
-        settingsStore.settingsFlow,
-        assistantIdFlow,
-    ) { settings, targetId ->
-        settings.assistants.find { it.id == targetId } ?: Assistant(id = targetId)
-    }.stateIn(
-        scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
-    )
+    val assistant: StateFlow<Assistant> = settingsStore
+        .settingsFlow
+        .map { settings ->
+            resolveAssistant(settings, assistantId)
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = resolveAssistant(settingsStore.settingsFlow.value, assistantId),
+        )
 
     val memories = assistant
         .flatMapLatest { currentAssistant ->
@@ -101,14 +103,6 @@ class AssistantDetailVM(
             scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
         )
 
-    val tags = settingsStore
-        .settingsFlow
-        .map { settings ->
-            settings.assistantTags
-        }.stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
-        )
-
     val workspaces: StateFlow<List<WorkspaceEntity>> = workspaceRepository
         .listFlow()
         .stateIn(
@@ -116,60 +110,6 @@ class AssistantDetailVM(
             started = SharingStarted.Eagerly,
             initialValue = emptyList(),
         )
-
-    fun updateTags(tagIds: List<Uuid>, tags: List<Tag>) {
-        viewModelScope.launch {
-            settingsStore.update { it.copy(assistantTags = tags) }
-            update(
-                assistant.value.copy(
-                    tags = tagIds.toList()
-                )
-            )
-            Log.d(TAG, "updateTags: ${tagIds.joinToString(",")}")
-            cleanupUnusedTags()
-        }
-    }
-
-    fun cleanupUnusedTags() {
-        viewModelScope.launch {
-            settingsStore.update { settings ->
-                val validTagIds = settings.assistantTags.map { it.id }.toSet()
-
-                // 清理 assistant 中的无效 tag id
-                val cleanedAssistants = settings.assistants.map { assistant ->
-                    val validTags = assistant.tags.filter { tagId ->
-                        validTagIds.contains(tagId)
-                    }
-                    if (validTags.size != assistant.tags.size) {
-                        assistant.copy(tags = validTags)
-                    } else {
-                        assistant
-                    }
-                }
-
-                // 获取清理后的 assistant 中使用的 tag id
-                val usedTagIds = cleanedAssistants.flatMap { it.tags }.toSet()
-
-                // 清理未使用的 tags
-                val cleanedTags = settings.assistantTags.filter { tag ->
-                    usedTagIds.contains(tag.id)
-                }
-
-                // 检查是否需要更新
-                val needUpdateAssistants = cleanedAssistants != settings.assistants
-                val needUpdateTags = cleanedTags.size != settings.assistantTags.size
-
-                if (needUpdateAssistants || needUpdateTags) {
-                    settings.copy(
-                        assistants = cleanedAssistants,
-                        assistantTags = cleanedTags
-                    )
-                } else {
-                    settings
-                }
-            }
-        }
-    }
 
     fun update(assistant: Assistant) {
         viewModelScope.launch {
@@ -196,7 +136,7 @@ class AssistantDetailVM(
     private fun memoryIdOf(assistant: Assistant) = if (assistant.useGlobalMemory) {
         MemoryRepository.GLOBAL_MEMORY_ID
     } else {
-        assistantIdFlow.value.toString()
+        assistantId.toString()
     }
 
     /** 当前助手读写的记忆库 */

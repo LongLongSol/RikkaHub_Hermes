@@ -1,10 +1,9 @@
 package me.rerere.rikkahub.ui.pages.assistant
 
 import android.app.Application
-import android.util.Log
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -16,15 +15,15 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.providers.hermes.HermesCredentialStore
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.hermes.HermesChatbotProfile
 import me.rerere.rikkahub.data.hermes.HermesProfileDataSource
 import me.rerere.rikkahub.data.hermes.HermesProfileDirectory
 import me.rerere.rikkahub.data.hermes.HermesProfileFetchResult
 import me.rerere.rikkahub.data.hermes.HermesSessionHub
+import me.rerere.rikkahub.data.model.Avatar
 import okhttp3.OkHttpClient
-import kotlin.uuid.Uuid
-
-private const val TAG = "AssistantVM"
 
 sealed interface HermesProfilesUiState {
     data object Loading : HermesProfilesUiState
@@ -114,28 +113,58 @@ class AssistantVM(
     fun selectHermesProfile(profile: HermesChatbotProfile) {
         val current = _profilesState.value as? HermesProfilesUiState.Ready ?: return
         viewModelScope.launch {
-            var targetAssistantId: Uuid? = null
-            settingsStore.update { old ->
-                val switched = HermesProfileDirectory.switchToProfile(
-                    settings = old,
-                    provider = current.provider,
-                    target = profile,
-                    allProfiles = current.profiles,
+            HermesProfileDirectory.switchAndSyncProfile(
+                settingsStore = settingsStore,
+                hermesSessionHub = hermesSessionHub,
+                provider = current.provider,
+                target = profile,
+                allProfiles = current.profiles,
+            )
+        }
+    }
+
+    fun updateCurrentAssistantName(name: String) {
+        val trimmed = name.trim()
+        viewModelScope.launch {
+            settingsStore.update { settings ->
+                val current = settings.getCurrentAssistant()
+                if (current.name == trimmed) return@update settings
+                settings.copy(
+                    assistants = settings.assistants.map { assistant ->
+                        if (assistant.id == current.id) {
+                            assistant.copy(name = trimmed)
+                        } else {
+                            assistant
+                        }
+                    },
                 )
-                if (switched != null) {
-                    targetAssistantId = switched.second
-                    switched.first
-                } else {
-                    old
-                }
             }
-            val assistantId = targetAssistantId ?: return@launch
-            try {
-                hermesSessionHub.syncSessionsForAssistant(assistantId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed to sync Hermes sessions after profile switch to ${profile.profileName}", e)
+        }
+    }
+
+    fun updateCurrentAssistantAvatar(
+        avatar: Avatar,
+        filesManager: FilesManager,
+    ) {
+        viewModelScope.launch {
+            var oldAvatar: Avatar? = null
+            settingsStore.update { settings ->
+                val current = settings.getCurrentAssistant()
+                if (current.avatar == avatar) return@update settings
+                oldAvatar = current.avatar
+                settings.copy(
+                    assistants = settings.assistants.map { assistant ->
+                        if (assistant.id == current.id) {
+                            assistant.copy(avatar = avatar)
+                        } else {
+                            assistant
+                        }
+                    },
+                )
+            }
+            val previous = oldAvatar
+            if (previous is Avatar.Image && previous != avatar) {
+                filesManager.deleteChatFiles(listOf(previous.url.toUri()))
             }
         }
     }

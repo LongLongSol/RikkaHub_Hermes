@@ -173,7 +173,6 @@
   <string name="assistant_page_tab_memory">Erinnerungen</string>
   <string name="assistant_page_tab_prompt">Prompts</string>
   <string name="assistant_page_tab_request">Benutzerdefinierte Anfrage</string>
-  <string name="assistant_page_tags">Tags</string>
   <string name="assistant_page_temperature">Temperatur</string>
   <string name="assistant_page_temperature_warning">Üblicherweise 1. Für Reasoning-Modelle wird keine Änderung empfohlen.</string>
   <string name="assistant_page_template_preview">Vorschau:</string>
@@ -781,7 +780,6 @@
   <string name="setting_page_about">Über</string>
   <string name="setting_page_about_desc">Über diese App</string>
   <string name="setting_page_assistant">Assistent</string>
-  <string name="setting_page_assistant_desc">Personalisiere Assistenten (Agenten)</string>
   <string name="setting_page_built_in_tools">Integrierte Tools</string>
   <string name="setting_page_built_in_tools_desc">Wähle integrierte Tools aus, die vom Modell unterstützt werden. Diese Tools werden direkt von der API bereitgestellt und erfordern keine App-Unterstützung. Derzeit wird diese Funktion nur von der offiziellen Gemini API unterstützt.</string>
   <string name="setting_page_built_in_tools_image_generation">Bildgenerierung</string>

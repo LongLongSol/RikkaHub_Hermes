@@ -137,7 +137,6 @@
   <string name="assistant_page_tab_memory">الذاكرة</string>
   <string name="assistant_page_tab_prompt">المطالبات</string>
   <string name="assistant_page_tab_request">طلب مخصص</string>
-  <string name="assistant_page_tags">الوسوم</string>
   <string name="assistant_page_temperature">درجة الحرارة</string>
   <string name="assistant_page_temperature_warning">عادةً ما تكون 1. لا يُنصح بتغييرها لنماذج الاستدلال.</string>
   <string name="assistant_page_template_preview">معاينة:</string>
@@ -900,7 +899,6 @@
   <string name="setting_page_asr_silence_duration">مدة الصمت عند نهاية الكلام</string>
   <string name="setting_page_asr_silence_duration_desc">أنهِ الكلام بعد هذه المدة من الصمت المتواصل. الموصى به: 800–1000 مللي ثانية.</string>
   <string name="setting_page_assistant">المساعد</string>
-  <string name="setting_page_assistant_desc">إعداد مساعدين مخصصين (وكلاء)</string>
   <string name="setting_page_built_in_tools">الأدوات المضمنة</string>
   <string name="setting_page_built_in_tools_desc">اختر الأدوات المضمنة التي يدعمها النموذج. يتم توفير هذه الأدوات مباشرةً من API دون الحاجة إلى دعم التطبيق. حاليًا، لا تدعم هذه الميزة إلا Gemini API الرسمي.</string>
   <string name="setting_page_built_in_tools_image_generation">إنشاء الصور</string>

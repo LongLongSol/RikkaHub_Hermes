@@ -126,7 +126,6 @@
   <string name="assistant_page_tab_memory">記憶</string>
   <string name="assistant_page_tab_prompt">提示詞</string>
   <string name="assistant_page_tab_request">自定義請求</string>
-  <string name="assistant_page_tags">標籤</string>
   <string name="assistant_page_temperature">溫度</string>
   <string name="assistant_page_temperature_warning">通常為 1。對於推理模型不建議修改。</string>
   <string name="assistant_page_template_preview">預覽:</string>
@@ -743,7 +742,6 @@
   <string name="setting_page_about">關於</string>
   <string name="setting_page_about_desc">關於本APP</string>
   <string name="setting_page_assistant">助手</string>
-  <string name="setting_page_assistant_desc">設定你的 Hermes Profile 與 Chat Bot</string>
   <string name="setting_page_built_in_tools">內置工具</string>
   <string name="setting_page_built_in_tools_desc">選擇模型支援的內置工具，這些工具直接由API內置，無需APP提供，目前此功能僅支援Gemini官方API。</string>
   <string name="setting_page_built_in_tools_image_generation">圖像生成</string>
