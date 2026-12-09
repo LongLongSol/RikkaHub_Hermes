@@ -258,7 +258,7 @@ class HermesSessionHub(
                 val state = registry.getModelState(convId) ?: return@collect
                 if (!state.pendingModelSync && !state.pendingReasoningSync) return@collect
                 val settings = settingsStore.awaitLoaded()
-                val target = resolveTargetForBinding(settings, binding) ?: return@collect
+                val target = resolveTargetForBinding(settings, binding, fallback = null) ?: return@collect
                 if (!hasCredentials(target.provider)) return@collect
                 launch {
                     getOrCreateHandle(convId).flushPendingSessionConfigIfNeeded(target, binding.serverSessionId)
@@ -2449,7 +2449,7 @@ class HermesSessionHub(
                                     registry.syncServerObservedModel(
                                         conversationId = conversationId,
                                         model = incomingModel,
-                                        provider = incoming.provider,
+                                        provider = incoming?.provider,
                                     )
                                 }
                             }
