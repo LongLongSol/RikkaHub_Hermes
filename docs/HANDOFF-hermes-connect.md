@@ -1,6 +1,6 @@
 # RikkaHub × Hermes 交接文档
 
-> 面向接手这条线的另一个 AI。更新于 2026-12-10，代码基线 `4bd0e0a9`（`feat/hermes-connect`，已出 0.13.0 包、未真机验收）。
+> 面向接手这条线的另一个 AI。更新于 2026-12-10，代码基线见 `git log`（`feat/hermes-connect`，已出 0.13.4 包、未真机验收；分支已推到 fork `LongLongSol/RikkaHub_Hermes`）。
 > 本文是这条线唯一的交接说明。读到与代码不一致的地方，以代码为准，并把本文改对。
 
 > **边界**：本文只覆盖 RikkaHub 客户端这条线。反代池 / magpie / Hermes 主模选型属于另一条线（见 `~/longstation/docs/research/k54|k55`），**不要在这个仓库或这条线里动它们**；这边需要模型时，只关心「RikkaHub 调 Hermes 网关」这一层。
@@ -10,7 +10,7 @@
 ## 0. 一页速览
 
 - **在做的事**：把 RikkaHub（Kotlin + Compose 的 Android 聊天客户端）改造成 LongStation / Hermes 的**内核实客户端**，用原生 JSON-RPC over WebSocket 对接 Hermes 网关，而不是走 OpenAI 兼容的 chat completions。
-- **当前阶段**：登录链路已通（应用内 WebView + 回环回调 + PKCE），引导页动效与设置结构已定稿，正在打磨**抽屉底部的助手切换托盘**。0.13.0 已出包（托盘合并 + 引导页删掉「凭据已验证」停留），等真机验收；托盘观感问题见 §9.1。
+- **当前阶段**：登录链路已通（应用内 WebView + 回环回调 + PKCE），引导页动效与设置结构定稿；**抽屉底部的助手切换托盘已在 0.13.1–0.13.4 收敛**（形态见 §9.1），模型选择改为按会话。0.13.4 已出包，等真机验收。
 - **仓库**：`/home/ants/longstation/F/rikkahub`，分支 `feat/hermes-connect`，**未 push**（上游只接受 collaborator 提 PR，贡献走 issue；第二阶段定制不再提 PR）。
 - **出不了包的地方别试**：编译只能在 `cn-0`；`cn-1` 有物理反编译守护（见 §6）。
 
@@ -177,12 +177,20 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 | 0.12.8 | 脉冲条回到 v3 原版、抽屉候选收紧 | 67,782,260 | `a1c807d2ab735039877af3d3fe0a27e0` |
 | 0.12.9 | 握手卡片整块替换凭据行、候选块宽度收到内容列、左栏下拉刷新 | 67,795,704 | `1650f5b0a5f4df3c3bccb5013c6cd74b` |
 | 0.13.0 | 抽屉底部合成助手切换托盘（候选与当前助手行同容器同色同宽）、引导页删掉「凭据已验证」停留 | 67,793,072 | `728bb2df48ec0a67405a13e113e3abcd` |
+| 0.13.1 | 托盘固定三栏 + 深色 `#302921` 容器色 + 下拉刷新带 profile；模型选择改为按会话（`config.set` 会话级覆盖、草稿建会话后补发） | 67,815,376 | `4f3413e0688816018e07719dd5c16073` |
+| 0.13.2 | 托盘改左下浮层（只占内容列）+ 胶囊圆角 + 列表底部留白 | 67,816,244 | `79afba54ceca7872f4eecb6c2293a8e5` |
+| 0.13.4 | 托盘只认服务端真实 profile（清理幽灵档案 + `hermesValidProfileKeys` 持久化）、候选栏含自己、三点直达设置页 | 67,816,996 | `e36561d7d9e6f6a05061832697f226d1` |
+
+> 0.13.3 未交付（单测抓到新 settings 字段漏注册持久化层，直接跳 0.13.4；网盘上那份已删）。
 
 0.12.9 的 APK：`https://drive.google.com/file/d/1EkNMyYXM61CqN4-QhZbM0gIpCfkCCUj-`
 0.12.9 的 README：`https://drive.google.com/file/d/1Ps0SE2aVU1zblZLWGwVIXDYppmCFjauh`
 
 0.13.0 的 APK：`https://drive.google.com/file/d/1so9pURhVpUwaz8_kHBdOggiAQjC8YMjr`
 0.13.0 的 README：`https://drive.google.com/file/d/1nUy5hHBBCPZWD5mstk0Xwb55KzjkuI-9`
+
+0.13.4 的 APK：`https://drive.google.com/open?id=1fbACup45xw2lkAIYrlBTqHBg1hcosY1c`
+0.13.4 的 README：`https://drive.google.com/open?id=1MyHbwfZrAhlYQ1hUw2JBCxmExCK3YkFq`
 
 ---
 
@@ -221,22 +229,25 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 
 ## 9. 未完成 / 未验证
 
-### 9.1 助手切换托盘：真机观察到的四个问题（本轮唯一待做项）
+### 9.1 助手切换托盘（已收敛，0.13.4）
 
-用户 2026-12-10 发来一段录屏（`Screenrecorder-2026-12-10-00-51-05-96.mp4`，6 秒，1080×2400，深色主题）。抽帧逐帧看过，行为本身是对的（点箭头 → 收起 → 再展开，动画连续、无跳帧），问题全在观感：
+0.13.0 真机反馈的四个观感问题（无容器感、两行平级、收起时列表位移、箭头不像托盘的一部分）加上后续三轮真机反馈，在 0.13.1–0.13.4 里全部改完，形态定稿：
 
-1. **没有容器感**：托盘底色用的是 `DrawerDefaults.modalContainerColor`，和抽屉背景同色，所以「托盘」这个形状在画面上不存在；展开前后唯一区别就是多出一行字。
-2. **两行完全平级**：候选行 `my` 与当前行 `珑` 的字号、头像尺寸、左对齐几乎一致，看不出谁是「当前正在用的、点进去聊天」的那个。
-3. **收起时列表跟着位移**：收起 `my` 之后，上方对话列表整体往下补位（录屏里能看到「万口归一」下面一条露出一半），观感像卡了一下，应改成托盘内部自收放、下方内容不动。
-4. **箭头不像托盘的一部分**：点击时是一个独立圆角方块高亮，且紧挨右侧设置按钮，视觉上像两个并列小按钮。
+- 左下浮层：底部栏恒定 60dp 胶囊 + 右下角设置按钮；展开的候选是 `BoxWithConstraints` 里 `align(BottomStart)` 的浮层，宽度只占内容列，右侧「…」和设置列不绘制、不占位、不拦点击。
+- 固定三栏：候选区 2 栏（超出内部滚动）+ 当前选中行 1 栏钉底。
+- 候选栏 = 服务端真实 profile 全量，**包含当前这个**；底部那一行是「当前选中」的展示位，不是列表项。
+- 形状：`RoundedCornerShape(行高/2)`，收起是正胶囊、展开同半径；深色 `#302921`、浅色 `surfaceContainerHigh`。
+- 候选行的三个点 = 直达该助手设置页（原来的「编辑 / 切换助手」下拉菜单已删）。
 
-建议改法（未执行，接手前先跟用户确认口径）：托盘给一档独立底色并把候选包进同一个 `Surface`；当前行压到底部、右侧只留一个下箭头；候选行降到次级样式（更小字号/头像或降低透明度）；收起时让托盘高度变化不改变外层列表布局。
+排查顺序的教训写在 §8.3：先查布局占位，再怀疑绘制。
 
 ### 9.2 其它未完成
 
-- **0.13.0 尚未真机验收**：真机验收由用户本人做（装包、复现、反馈）。不要自行跑设备测试。
-- **0.13.0 的单测 1053 通过**，但模拟器截图步骤本轮失败（未取到 RouteActivity 前台绘制帧），没有截图证据。
-- **早期 worktree 待清**（`git worktree list` 实测 7 项）：`wt-k30v1`、`wt-k30v2`、`wt-k37`、`wt-k41` 是已废弃的历史分支；`wt-k38`（`feat/k38-settings-flatten`）已全部合入，可删；**本轮主力是主树** `/home/ants/longstation/F/rikkahub` 本身（`feat/hermes-connect`）。另有一个 `wt-cron`（`ui/hermes-cron`，最新 `10ab477e 抽屉接入 Hermes 定时任务`）**尚未合入**，动手前先确认归属。
+- **0.13.4 尚未真机验收**：真机验收由用户本人做（装包、复现、反馈）。不要自行跑设备测试。
+- **真机待验的三处**：`my` 幽灵档案是否消失、候选栏是否只剩真实 profile、三点是否直达设置页；另外「有效 profile 键集合」的写盘→重启读回→过滤生效这条链只做过静态核对，重启一次才能确认。
+- **按会话换模型**（0.13.1 引入）仍未连真网关实测。
+- **worktree 已收束**：只剩主树 `/home/ants/longstation/F/rikkahub`（`feat/hermes-connect`）和 `wt-cron`（`ui/hermes-cron`，最新 `10ab477e`，**未合入**，动手前先确认归属）。已删的 worktree：`wt-k30v1`、`wt-k30v2`、`wt-k37`、`wt-k38`、`wt-k41`、`wt-models`（后者内容已合入）。
+- 本地仍留有未合入分支：`exp/height-only`、`feat/k30v1-onboarding`、`feat/k30v2-onboarding`、`ui/hermes-cron`、`wip/codex-m3-partial`、`pr/inline-preview`。
 - 桌面端的搜索栏合拢动画在平板上是否与手机完全一致，只有手机侧确认过。
 
 ---
