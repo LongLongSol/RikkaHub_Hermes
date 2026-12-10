@@ -52,6 +52,9 @@ fun hermesProfileKey(profileName: String?): String {
     }
 }
 
+fun hermesValidProfileStorageKey(providerId: Uuid, profileKey: String): String =
+    "$providerId|${hermesProfileKey(profileKey)}"
+
 fun normalizeHermesProfileParam(profileName: String?): String? {
     val key = hermesProfileKey(profileName)
     return if (key == HERMES_DEFAULT_PROFILE_KEY) null else key
@@ -276,6 +279,7 @@ fun mergeHermesProfileAssistants(
     provider: ProviderSetting.Hermes,
     profiles: List<HermesProfileSummary>,
     conversationCounts: Map<Uuid, Int> = emptyMap(),
+    pruneStaleWithoutConversations: Boolean = true,
 ): Settings {
     val hermesModel = provider.models.firstOrNull() ?: return settings
     val dedupedBase = dedupeHermesProfileAssistants(settings, conversationCounts).settings
@@ -284,6 +288,9 @@ fun mergeHermesProfileAssistants(
     } else {
         val seenKeys = LinkedHashSet<String>()
         profiles.filter { seenKeys.add(hermesProfileKey(it.name)) }
+    }
+    val validProfileKeysForProvider = normalizedProfiles.mapTo(LinkedHashSet()) {
+        hermesProfileKey(it.name)
     }
 
     val updatedAssistants = dedupedBase.assistants.toMutableList()
@@ -338,10 +345,55 @@ fun mergeHermesProfileAssistants(
         }
     }
 
-    val mergedSettings = if (updatedAssistants == dedupedBase.assistants) {
+    // 对绑定到本 provider 但已不在服务端 profile 列表中的旧助手：无会话则移除，有会话则保留（由 hermesValidProfileKeys 从托盘排除）
+    val prunedAssistants = if (pruneStaleWithoutConversations) {
+        updatedAssistants.filter { assistant ->
+            val bindingKey = resolveHermesBindingKey(dedupedBase, assistant)
+            val isStaleForProvider = bindingKey != null &&
+                bindingKey.providerId == provider.id &&
+                bindingKey.profileKey !in validProfileKeysForProvider
+            if (!isStaleForProvider) {
+                true
+            } else {
+                (conversationCounts[assistant.id] ?: 0) > 0
+            }
+        }
+    } else {
+        updatedAssistants
+    }
+
+    val nextAssistantId = if (prunedAssistants.any { it.id == dedupedBase.assistantId }) {
+        dedupedBase.assistantId
+    } else {
+        prunedAssistants.firstOrNull { assistant ->
+            val key = resolveHermesBindingKey(dedupedBase, assistant)
+            key?.providerId == provider.id && key.profileKey == HERMES_DEFAULT_PROFILE_KEY
+        }?.id ?: prunedAssistants.firstOrNull { assistant ->
+            resolveHermesBindingKey(dedupedBase, assistant)?.providerId == provider.id
+        }?.id ?: prunedAssistants.firstOrNull()?.id ?: dedupedBase.assistantId
+    }
+
+    val providerPrefix = "${provider.id}|"
+    val nextValidProfileKeys = buildSet {
+        dedupedBase.hermesValidProfileKeys
+            .filterNotTo(this) { it.startsWith(providerPrefix) }
+        validProfileKeysForProvider.forEach { key ->
+            add(hermesValidProfileStorageKey(provider.id, key))
+        }
+    }
+
+    val mergedSettings = if (
+        prunedAssistants == dedupedBase.assistants &&
+        nextAssistantId == dedupedBase.assistantId &&
+        nextValidProfileKeys == dedupedBase.hermesValidProfileKeys
+    ) {
         dedupedBase
     } else {
-        dedupedBase.copy(assistants = updatedAssistants)
+        dedupedBase.copy(
+            assistants = prunedAssistants,
+            assistantId = nextAssistantId,
+            hermesValidProfileKeys = nextValidProfileKeys,
+        )
     }
     return dedupeHermesProfileAssistants(mergedSettings, conversationCounts).settings
 }

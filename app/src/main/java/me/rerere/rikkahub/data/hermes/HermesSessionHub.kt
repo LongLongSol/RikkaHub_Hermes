@@ -482,14 +482,20 @@ class HermesSessionHub(
         if (profiles.isEmpty()) return
         profileSyncMutex.withLock {
             migrateDuplicateHermesAssistantsIfNeeded()
-            val counts = runCatching { conversationRepo.countConversationsByAssistant() }
-                .getOrDefault(emptyMap())
+            val countsResult = runCatching { conversationRepo.countConversationsByAssistant() }
+            val counts = countsResult.getOrDefault(emptyMap())
             val summaries = profiles.map { it.toProfileSummary() }
             settingsStore.update { old ->
                 val latestProvider = old.providers
                     .filterIsInstance<ProviderSetting.Hermes>()
                     .firstOrNull { it.id == provider.id } ?: provider
-                mergeHermesProfileAssistants(old, latestProvider, summaries, counts)
+                mergeHermesProfileAssistants(
+                    settings = old,
+                    provider = latestProvider,
+                    profiles = summaries,
+                    conversationCounts = counts,
+                    pruneStaleWithoutConversations = countsResult.isSuccess,
+                )
             }
         }
     }
@@ -526,13 +532,19 @@ class HermesSessionHub(
                 Log.d(TAG, "REST profile fetch fallback to WS profiles.list: ${e.message}")
                 sessionsFor(effectiveProvider).profiles()
             }
-            val counts = runCatching { conversationRepo.countConversationsByAssistant() }
-                .getOrDefault(emptyMap())
+            val countsResult = runCatching { conversationRepo.countConversationsByAssistant() }
+            val counts = countsResult.getOrDefault(emptyMap())
             settingsStore.update { old ->
                 val latestProvider = old.providers
                     .filterIsInstance<ProviderSetting.Hermes>()
                     .firstOrNull { it.id == effectiveProvider.id } ?: effectiveProvider
-                mergeHermesProfileAssistants(old, latestProvider, profiles, counts)
+                mergeHermesProfileAssistants(
+                    settings = old,
+                    provider = latestProvider,
+                    profiles = profiles,
+                    conversationCounts = counts,
+                    pruneStaleWithoutConversations = countsResult.isSuccess,
+                )
             }
         }
     }

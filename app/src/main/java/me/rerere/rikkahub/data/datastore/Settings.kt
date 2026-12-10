@@ -94,6 +94,8 @@ data class Settings(
     val hermesFavoriteModels: Map<String, List<String>> = emptyMap(),
     // 写回网关 config.set(models.favorites) 失败待补传的 profile key 集合
     val hermesFavoriteModelsDirty: Set<String> = emptySet(),
+    // 最近一次成功同步到的有效 Hermes profile 键集合（格式："$providerId|$profileKey"）；空集合表示尚未同步过
+    val hermesValidProfileKeys: Set<String> = emptySet(),
     // 是否已完成首次安装 Hermes 网关引导（新装默认 false；老用户升级若已有可用网关配置则视为已完成）
     val onboardingCompleted: Boolean = false,
 ) {
