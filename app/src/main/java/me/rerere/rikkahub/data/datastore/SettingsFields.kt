@@ -210,6 +210,20 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
                     .orEmpty()
             },
         ),
+        // Hermes 服务端当前真实存在的 profile 键集合（providerId|profileKey）
+        SettingsField(
+            HERMES_VALID_PROFILE_KEYS,
+            Settings::hermesValidProfileKeys,
+            { copy(hermesValidProfileKeys = it) },
+            encode = { set ->
+                set.takeIf { it.isNotEmpty() }?.let { JsonInstant.encodeToString<Set<String>>(it) }
+            },
+            decode = { raw ->
+                runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }
+                    .getOrNull()
+                    .orEmpty()
+            },
+        ),
         SettingsField(
             HERMES_FAVORITE_MODELS_DIRTY,
             Settings::hermesFavoriteModelsDirty,

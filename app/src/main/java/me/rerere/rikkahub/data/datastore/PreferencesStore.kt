@@ -198,6 +198,8 @@ class SettingsStore internal constructor(
         // Hermes 模型收藏本地缓存与待补传标记（按 providerId|profileKey 映射）
         val HERMES_FAVORITE_MODELS = stringPreferencesKey("hermes_favorite_models")
         val HERMES_FAVORITE_MODELS_DIRTY = stringPreferencesKey("hermes_favorite_models_dirty")
+        // Hermes 服务端当前真实存在的 profile 键集合（providerId|profileKey），用于过滤已消失档案的候选
+        val HERMES_VALID_PROFILE_KEYS = stringPreferencesKey("hermes_valid_profile_keys")
 
         // 首次安装引导完成标记
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
