@@ -107,7 +107,6 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Clock01
 import me.rerere.hugeicons.stroke.Delete01
-import me.rerere.hugeicons.stroke.Edit03
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderAdd
 import me.rerere.hugeicons.stroke.ImageToVideo
@@ -130,7 +129,9 @@ import me.rerere.rikkahub.data.hermes.HermesProjectFolder
 import me.rerere.rikkahub.data.hermes.HermesProjectGroup
 import me.rerere.rikkahub.data.hermes.HermesProjectSession
 import me.rerere.rikkahub.data.hermes.dedupeHermesProfileAssistants
+import me.rerere.rikkahub.data.hermes.hermesValidProfileStorageKey
 import me.rerere.rikkahub.data.hermes.resolveAssistantDisplayName
+import me.rerere.rikkahub.data.hermes.resolveHermesBindingKey
 import me.rerere.rikkahub.data.hermes.resolveHermesTarget
 import me.rerere.rikkahub.data.hermes.toNativeConversationStub
 import me.rerere.rikkahub.data.model.Assistant
@@ -2477,7 +2478,16 @@ private fun DrawerAssistantTray(
     val dedupedSettings = remember(settings) { dedupeHermesProfileAssistants(settings).settings }
     val currentAssistant = remember(dedupedSettings) { dedupedSettings.getCurrentAssistant() }
     val candidates = remember(dedupedSettings, currentAssistant.id) {
-        dedupedSettings.assistants.filter { it.id != currentAssistant.id }
+        val validKeys = dedupedSettings.hermesValidProfileKeys
+        dedupedSettings.assistants.filter { assistant ->
+            if (assistant.id == currentAssistant.id) return@filter false
+            if (validKeys.isEmpty()) return@filter true
+            val bindingKey = resolveHermesBindingKey(dedupedSettings, assistant) ?: return@filter true
+            val providerPrefix = "${bindingKey.providerId}|"
+            val hasValidKeysForProvider = validKeys.any { it.startsWith(providerPrefix) }
+            !hasValidKeysForProvider ||
+                hermesValidProfileStorageKey(bindingKey.providerId, bindingKey.profileKey) in validKeys
+        }
     }
     val hasCandidates = candidates.isNotEmpty()
     val effectiveExpanded = expanded && hasCandidates
@@ -2555,7 +2565,6 @@ private fun DrawerAssistantTray(
                     Column(modifier = listModifier) {
                         candidates.forEach { assistant ->
                             val itemDisplayName = displayNameOf(assistant)
-                            var menuExpanded by remember(assistant.id) { mutableStateOf(false) }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2594,51 +2603,18 @@ private fun DrawerAssistantTray(
                                         )
                                     }
                                 }
-                                Box {
-                                    IconButton(
-                                        onClick = { menuExpanded = true },
-                                        modifier = Modifier.size(40.dp),
-                                        colors = IconButtonDefaults.iconButtonColors(
-                                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        ),
-                                    ) {
-                                        Icon(
-                                            imageVector = HugeIcons.MoreVertical,
-                                            contentDescription = stringResource(R.string.setting_page_model_and_services),
-                                            modifier = Modifier.size(DrawerTrailingIconSize),
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = menuExpanded,
-                                        onDismissRequest = { menuExpanded = false },
-                                    ) {
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.edit)) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = HugeIcons.Edit03,
-                                                    contentDescription = null,
-                                                )
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                onOpenAssistantSettings(assistant)
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text(stringResource(R.string.setting_page_assistant_switch)) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    imageVector = HugeIcons.ArrowRight01,
-                                                    contentDescription = null,
-                                                )
-                                            },
-                                            onClick = {
-                                                menuExpanded = false
-                                                onSwitchAssistant(assistant)
-                                            },
-                                        )
-                                    }
+                                IconButton(
+                                    onClick = { onOpenAssistantSettings(assistant) },
+                                    modifier = Modifier.size(40.dp),
+                                    colors = IconButtonDefaults.iconButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    ),
+                                ) {
+                                    Icon(
+                                        imageVector = HugeIcons.MoreVertical,
+                                        contentDescription = stringResource(R.string.setting_page_model_and_services),
+                                        modifier = Modifier.size(DrawerTrailingIconSize),
+                                    )
                                 }
                             }
                         }
