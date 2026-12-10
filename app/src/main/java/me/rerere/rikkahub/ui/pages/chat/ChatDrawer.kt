@@ -15,9 +15,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -160,6 +163,7 @@ private const val HERMES_BOT_NAME = "珑"
 private const val MAX_GREETING_LENGTH = 24
 private val DRAWER_ASSISTANT_TRAY_CONTAINER = Color(0xFF302921)
 private val DRAWER_ASSISTANT_ROW_HEIGHT = 60.dp
+private val DRAWER_ASSISTANT_CAPSULE_RADIUS = DRAWER_ASSISTANT_ROW_HEIGHT / 2
 private val DRAWER_ASSISTANT_CURRENT_AVATAR_SIZE = 40.dp
 private val DRAWER_ASSISTANT_ARROW_TOUCH_WIDTH = 44.dp
 private val DRAWER_ASSISTANT_CANDIDATE_AVATAR_SIZE = 34.dp
@@ -691,30 +695,41 @@ fun ChatDrawerContent(
             val pullToRefreshState = rememberPullToRefreshState()
             var assistantCandidatesExpanded by remember { mutableStateOf(false) }
             val openBot = { openHermesBot() }
-            PullToRefreshBox(
-                isRefreshing = pullRefreshing,
-                onRefresh = {
-                    if (pullRefreshing) return@PullToRefreshBox
-                    scope.launch {
-                        pullRefreshing = true
-                        try {
-                            drawerVm.refreshConversations()
-                            conversations.refresh()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Throwable) {
-                            Log.w("ChatDrawer", "Pull-to-refresh conversations failed", e)
-                        } finally {
-                            pullRefreshing = false
-                        }
-                    }
-                },
-                state = pullToRefreshState,
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
+                // 托盘宽度严格止于内容列，排除左右内边距 + 右侧「…」/设置列 + 间距
+                val trayContentWidth = (
+                    maxWidth -
+                        DrawerTrailingEndPadding * 2 -
+                        DrawerTrailingButtonSize -
+                        DRAWER_BOTTOM_BAR_SPACING
+                    ).coerceAtLeast(0.dp)
+
+                PullToRefreshBox(
+                    isRefreshing = pullRefreshing,
+                    onRefresh = {
+                        if (pullRefreshing) return@PullToRefreshBox
+                        scope.launch {
+                            pullRefreshing = true
+                            try {
+                                drawerVm.refreshConversations()
+                                conversations.refresh()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                Log.w("ChatDrawer", "Pull-to-refresh conversations failed", e)
+                            } finally {
+                                pullRefreshing = false
+                            }
+                        }
+                    },
+                    state = pullToRefreshState,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
                     ConversationList(
                         conversations = conversations,
                         listState = conversationListState,
@@ -940,6 +955,10 @@ fun ChatDrawerContent(
                             )
                         }
                     }
+                    // 底部留白等于收起态胶囊高度，确保最后一条对话能完整滚出到胶囊上方
+                    item(key = "drawer_bottom_capsule_spacer") {
+                        Spacer(modifier = Modifier.height(DRAWER_ASSISTANT_ROW_HEIGHT))
+                    }
                 },
             ) { conversation, modifier ->
                 val remoteSession = remotePins[conversation.id]?.first
@@ -1029,15 +1048,34 @@ fun ChatDrawerContent(
                 }
             }
                 }
-            }
+                }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(DRAWER_BOTTOM_BAR_SPACING),
-                verticalAlignment = Alignment.Bottom,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = DrawerTrailingEndPadding),
-            ) {
+                // 底部设置按钮固定在右下角（高度恒定 1 栏），不随托盘展开抬高或阻挡右侧对话行
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = DrawerTrailingEndPadding)
+                        .width(DrawerTrailingButtonSize)
+                        .height(DRAWER_ASSISTANT_ROW_HEIGHT),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DrawerAction(
+                        icon = {
+                            Icon(
+                                HugeIcons.Settings03,
+                                stringResource(R.string.settings),
+                                modifier = Modifier.size(DrawerTrailingIconSize),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.settings)) },
+                        onClick = {
+                            assistantCandidatesExpanded = false
+                            navController.navigate(Screen.Setting)
+                        },
+                    )
+                }
+
+                // 左下浮层托盘：收起为 1 栏胶囊，展开向上叠在列表左下内容列，右侧不绘制、不占位、不拦点击
                 DrawerAssistantTray(
                     settings = settings,
                     openingBot = openingHermes,
@@ -1072,30 +1110,11 @@ fun ChatDrawerContent(
                         SettingPageNavigationHint.requestFocusModelServices()
                         navController.navigate(Screen.Setting)
                     },
-                    modifier = Modifier.weight(1f),
-                )
-
-                Box(
                     modifier = Modifier
-                        .width(DrawerTrailingButtonSize)
-                        .height(DRAWER_ASSISTANT_ROW_HEIGHT),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DrawerAction(
-                        icon = {
-                            Icon(
-                                HugeIcons.Settings03,
-                                stringResource(R.string.settings),
-                                modifier = Modifier.size(DrawerTrailingIconSize),
-                            )
-                        },
-                        label = { Text(stringResource(R.string.settings)) },
-                        onClick = {
-                            assistantCandidatesExpanded = false
-                            navController.navigate(Screen.Setting)
-                        },
-                    )
-                }
+                        .align(Alignment.BottomStart)
+                        .padding(start = DrawerTrailingEndPadding)
+                        .width(trayContentWidth),
+                )
             }
         }
     }
@@ -2490,11 +2509,20 @@ private fun DrawerAssistantTray(
 
     Surface(
         modifier = modifier,
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(DRAWER_ASSISTANT_CAPSULE_RADIUS),
         color = trayContainerColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                // 吸收浮层区域内（如仅 1 个候选时的空位）点击，避免穿透到背后被遮住的对话行
+                .clickable(
+                    interactionSource = null,
+                    indication = null,
+                    onClick = {},
+                ),
+        ) {
             androidx.compose.animation.AnimatedVisibility(
                 visible = effectiveExpanded,
                 enter = expandVertically(
