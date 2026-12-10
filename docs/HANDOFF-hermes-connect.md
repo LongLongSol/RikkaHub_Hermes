@@ -199,7 +199,14 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 - **`AnimatedVisibility` 作用域**：在同时存在 `ColumnScope` 与 `BoxScope` 的嵌套里直接调用会报「不能带隐式接收者调用」。用全限定名 `androidx.compose.animation.AnimatedVisibility(...)` 消歧。
 - 搬老代码只搬函数体容易漏 import（`Canvas`、`fillMaxWidth`、`CornerRadius` 之类），搬完先对一遍 import。
 
-### 8.3 子 agent（agy / codex）
+### 8.3 抽屉底部托盘（改过五个版本才收敛）
+
+- **症状看起来像绘制问题，根因永远先查布局占位**：底色看不出边界、看起来「压着对话」「越界」「右侧选项被挡住」，这几轮全是同一类错误——托盘被放进底部某个 `Row`/`Column` 里当子元素，展开时长高就把整行/整列的布局高度吃掉，右侧或身后内容跟着被挤没。判据：把它画在哪，跟它占了多大地方，是两件事。
+- 收敛后的形态：底部只有恒定 60dp 的胶囊 + 右下角设置按钮；展开的候选是 `BoxWithConstraints` 里 `align(BottomStart)` 的浮层，宽度按内容列算（`maxWidth - 左右内边距 - 设置列 - 间距`），浮层之外不绘制、不占位、不拦点击；列表靠 footer 里的 60dp `Spacer` 留白，最后一条能滚出来。
+- 形状与配色：`RoundedCornerShape(DRAWER_ASSISTANT_ROW_HEIGHT / 2)`（收起正胶囊、展开同半径），深色 `#302921`、浅色 `surfaceContainerHigh`。
+- 别再回到「整行一起长高」的写法，哪怕它在截图里看着没问题。
+
+### 8.4 子 agent（agy / codex）
 
 - 命令形态见 `~/longstation/AGENTS.md` §8.2。要点：
   - `agyt -s <slot> -m <gear>`，**不能加 `HOME=` 前缀**（否则「未知账号」、任务不启动）；
