@@ -154,12 +154,12 @@ cd /home/ants/longstation/F/rikkahub && bash /home/ants/.hermes/scripts/rk-loop.
 
 ### 6.4 出包与交付
 
-1. cn-0 侧把 `app-github-universal-debug.apk` 拷到 `C:/Users/ants/rk-vXXXX.apk`；
-2. `scp` 回 jp-1 到 `/home/ants/dl7/`，核 `stat` 与 `md5sum`；
-3. 拷到 **`/gdrive/A_LongHome/disk/apk/`**（不是 Drive 根）；
-4. 同目录写 `README-vX.Y.Z.md`：是什么、怎么装、**md5 + sha256**；
-5. `rclone lsjson gdrive:A_LongHome/disk/apk --hash` 复核哈希一致，再取 `ID` 拼 `https://drive.google.com/file/d/<ID>` 给用户；
-6. **>10 MB 一律走网盘**，小文件才 scp。
+1. cn-0 侧把 `app-github-universal-debug.apk` 拷到 `C:/Users/ants/rk-vXXXX.apk`（WSL 里就是 `cp` 到 `/mnt/c/Users/ants/`）；
+2. **直接从 cn-0 写云盘，不要 scp 回 jp-1**：cn-0 的 Windows 侧挂着 Google Drive（`G:\我的云端硬盘`），用 PowerShell `Copy-Item 'C:\Users\ants\rk-vXXXX.apk' 'G:\我的云端硬盘\A_LongHome\disk\apk\rk-vXXXX.apk'` 落盘即可。WSL 里看不到 G:（只挂了 C:），`\\wsl.localhost\...` 这条路也不通，所以走「WSL → C: → G:」两跳本地拷贝。67 MB 走 mesh 要十几分钟，绕 jp-1 纯属浪费；
+3. 同目录写 `README-vX.Y.Z.md`：是什么、怎么装、**md5 + sha256**；
+4. jp-1 侧复核：`rclone md5sum gdrive:A_LongHome/disk/apk/rk-vXXXX.apk` 与本地/Windows 侧哈希一致，`rclone lsjson --hash` 确认对象已在远端；
+5. 取链接：`rclone link gdrive:A_LongHome/disk/apk/<file>`（或 `lsjson` 里的 `ID` 拼 `https://drive.google.com/file/d/<ID>`）；
+6. **>10 MB 一律走网盘**，只有小文件（README、截图小图）才 scp。
 
 ---
 
