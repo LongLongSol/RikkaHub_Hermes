@@ -2477,10 +2477,9 @@ private fun DrawerAssistantTray(
 ) {
     val dedupedSettings = remember(settings) { dedupeHermesProfileAssistants(settings).settings }
     val currentAssistant = remember(dedupedSettings) { dedupedSettings.getCurrentAssistant() }
-    val candidates = remember(dedupedSettings, currentAssistant.id) {
+    val candidates = remember(dedupedSettings) {
         val validKeys = dedupedSettings.hermesValidProfileKeys
         dedupedSettings.assistants.filter { assistant ->
-            if (assistant.id == currentAssistant.id) return@filter false
             if (validKeys.isEmpty()) return@filter true
             val bindingKey = resolveHermesBindingKey(dedupedSettings, assistant) ?: return@filter true
             val providerPrefix = "${bindingKey.providerId}|"
